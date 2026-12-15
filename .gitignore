@@ -1,6 +1,7 @@
 # Secrets, credentials, SSH keys, and runtime configs (NEVER commit!)
 *.env
 .env.*
+!.env.example
 !*.example.env
 !config.example.env
 config.env
