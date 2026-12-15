@@ -135,12 +135,23 @@ orca-claude pull . --ref runs/<run_id> --merge
 
 ---
 
+## 可选模块：UsageHub 跨设备用量与全账号额度看板（`usage-hub/`）
+
+仓库内置零依赖的 **UsageHub** 可选看板（Node.js 22+ / 内置 SQLite WAL，仅绑定 `127.0.0.1:18790`）：
+- **默认今日花费 + 多厂商聚合**：自动汇总远端隔离集群（宿主机只读挂载，零容器出网）与本地 Claude / OpenAI Codex / Google Gemini & Antigravity 真实 Token 消耗与成本；
+- **全账号「刷新额度」**：远端节点经宿主机 `0660` Unix Socket 刷新桥（`timingSafeEqual` + singleflight + 15s TTL，容器无需挂载 `docker.sock`），本机账号经 `cusage quota-bridge` + SSH 反向隧道实时刷新。
+
+详细部署与客户端接入教程见 **[docs/DASHBOARD.md](docs/DASHBOARD.md)**。
+
+---
+
 ## 文档导航
 
 - **[docs/QUICKSTART.md](docs/QUICKSTART.md)** — 小白 15 分钟从零搭建到跑通第一条命令
+- **[docs/DASHBOARD.md](docs/DASHBOARD.md)** — UsageHub 跨设备用量与全账号额度看板部署指南（服务端 + 三端客户端）
 - **[docs/WINDOWS.md](docs/WINDOWS.md)** — Windows 专属保姆教程（WSL2 路线 vs 原生 PowerShell 路线 + 避坑手册）
 - **[docs/ANTI-BAN.md](docs/ANTI-BAN.md)** — 账号隔离、Kill-Switch 与防封红线说明
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 架构设计、V2 五维优化原理解析与排障 FAQ
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 架构设计、V2/V2.1 优化原理解析与排障 FAQ
 
 ---
 

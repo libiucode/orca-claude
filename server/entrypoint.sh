@@ -43,8 +43,26 @@ RC_EOF
 chown coder:coder /home/coder/.bashrc
 
 # 3. Per-container egress proxy bridge (hides upstream credentials from coder env AND argv)
-PROXY_RAW="${EGRESS_PROXY_URL:-}"
-unset EGRESS_PROXY_URL
+# Preferred: EGRESS_PROXY_URL_FILE (compose `secrets:` -> /run/secrets/..., root:root 0400)
+# so proxy URLs never remain in container Config.Env (docker inspect / docker exec).
+PROXY_RAW=""
+if [ -n "${EGRESS_PROXY_URL_FILE:-}" ]; then
+  if [ -f "${EGRESS_PROXY_URL_FILE}" ] && [ ! -L "${EGRESS_PROXY_URL_FILE}" ]; then
+    IFS= read -r PROXY_RAW < "${EGRESS_PROXY_URL_FILE}" || true
+  else
+    echo "[ERROR] EGRESS_PROXY_URL_FILE is not a regular file" >&2
+    exit 1
+  fi
+fi
+if [ -z "${PROXY_RAW}" ]; then
+  PROXY_RAW="${EGRESS_PROXY_URL:-}"
+  if [ -n "${PROXY_RAW}" ]; then
+    case "${PROXY_RAW}" in
+      *://*:*@*) echo "[orca-node] WARNING: proxy credentials supplied via env (visible to docker inspect / docker exec); prefer EGRESS_PROXY_URL_FILE" >&2 ;;
+    esac
+  fi
+fi
+unset EGRESS_PROXY_URL EGRESS_PROXY_URL_FILE
 GOST_LOG_LEVEL="${GOST_LOG_LEVEL:-warn}"
 case "${GOST_LOG_LEVEL}" in debug|info|warn|error) ;; *) GOST_LOG_LEVEL=warn ;; esac
 
@@ -113,6 +131,9 @@ PY
     echo "[ERROR] gost config rejected; refusing to start without egress bridge" >&2
     exit 1
   fi
+  # gost logs carry upstream host:port and error details: keep root-only (0600).
+  ( umask 077; touch /var/log/gost-proxy.log /var/log/gost-proxy.stderr )
+  chmod 600 /var/log/gost-proxy.log /var/log/gost-proxy.stderr
   /usr/local/bin/gost -C "${GOST_CFG}" >>/var/log/gost-proxy.stderr 2>&1 &
   GOST_PID=$!
   for _ in $(seq 1 25); do

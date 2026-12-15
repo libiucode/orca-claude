@@ -1,0 +1,32 @@
+# Optional UsageHub dashboard container (binds loopback 127.0.0.1:18790 only; access via SSH tunnel).
+# Zero docker.sock mount: live fleet quota refresh uses a 0660 Unix socket served by host systemd service.
+services:
+  usage-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: orca-usage-hub
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 18790
+      DB_PATH: /data/usage-hub.db
+      FLEET_INSTANCES_DIR: /instances
+      FLEET_STATE_DIR: /state
+      FLEET_SCAN_INTERVAL_MS: 60000
+      FLEET_QUOTA_REFRESH_SOCK: /run-bridge/quota-refresh.sock
+      # Forward local Mac/Linux cusage quota-bridge over host bridge Unix socket (via SSH -R 127.0.0.1:18791)
+      LOCAL_QUOTA_REFRESH_URLS: unix:/run-bridge/quota-refresh.sock#/local
+    ports:
+      - "127.0.0.1:18790:18790"
+    volumes:
+      - ./data:/data
+      # Read-only mounts of fleet instances & state: zero write access, zero credentials read
+      - /opt/orca-fleet/instances:/instances:ro
+      - /opt/orca-fleet/state:/state:ro
+      - ./run:/run-bridge
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m

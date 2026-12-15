@@ -35,18 +35,30 @@ FLEET_EXTRA_PORTS="${ORCA_FLEET_EXTRA_PORTS:-}"
 FLEET_PORTS_EXPLICIT="${ORCA_FLEET_PORTS:-}"
 SSH_TEST_HOOK="${ORCA_CLAUDE_SSH:-${US_CLAUDE_SSH:-}}"
 
-# --- SSH multiplexing (ControlMaster) ----------------------------------------
+# --- SSH multiplexing (ControlMaster + V2.1 self-heal + 0700 safety) ---------
 # Persistent ControlMaster shared by ssh_us and git push/fetch (~1 RTT after warm).
 # Kept separate from tunnel daemons so CLI/git bulk transfers never cause HoL
 # blocking on Orca WebSockets. Set ORCA_SSH_MUX=0 to disable.
 US_SSH_MUX="${ORCA_SSH_MUX:-${US_SSH_MUX:-1}}"
-US_SSH_PERSIST="${ORCA_SSH_PERSIST:-${US_SSH_PERSIST:-600}}"
-US_SSH_CTL_DIR="${ORCA_SSH_CTL_DIR:-${US_SSH_CTL_DIR:-/tmp/orca-claude-cm-$(id -u)}}"
+US_SSH_PERSIST="${ORCA_SSH_PERSIST:-${US_SSH_PERSIST:-7200}}"
+US_SSH_PROBE_AFTER="${ORCA_SSH_PROBE_AFTER:-${US_SSH_PROBE_AFTER:-300}}"
+US_SSH_PROBE_TIMEOUT="${ORCA_SSH_PROBE_TIMEOUT:-${US_SSH_PROBE_TIMEOUT:-3}}"
+US_SSH_MAX_SESSIONS="${ORCA_SSH_MAX_SESSIONS:-${US_SSH_MAX_SESSIONS:-10}}"
+# Prefer private 0700 dir under $US_CLAUDE_HOME (out of shared /tmp) when <= 42 chars.
+US_SSH_CTL_DIR="${ORCA_SSH_CTL_DIR:-${US_SSH_CTL_DIR:-${US_CLAUDE_HOME}/cm}}"
 # macOS caps unix socket paths at 104 bytes; %C is 40 hex chars + OpenSSH appends
 # a 17-char temp suffix during bind(), so dir must be <= 42 chars.
 if [ "${#US_SSH_CTL_DIR}" -gt 42 ]; then
   US_SSH_CTL_DIR="/tmp/orca-claude-cm-$(id -u)"
 fi
+
+ctl_dir_safe() {
+  local d="$1" owner mode
+  [ -d "$d" ] && [ ! -L "$d" ] || return 1
+  owner="$(stat -c %u "$d" 2>/dev/null || stat -f %u "$d" 2>/dev/null)" || return 1
+  mode="$(stat -c %a "$d" 2>/dev/null || stat -f %Lp "$d" 2>/dev/null)" || return 1
+  [ "${owner}" = "$(id -u)" ] && [ "${mode}" = "700" ]
+}
 
 build_ssh_opts() {
   SSH_BASE_OPTS=(
@@ -59,17 +71,101 @@ build_ssh_opts() {
     -o ServerAliveCountMax=3
     -o "IPQoS=af21 af21"
     -o Compression=no
+    -o IdentitiesOnly=yes
+    -o PreferredAuthentications=publickey
+    -o GSSAPIAuthentication=no
   )
   if [ "${US_SSH_MUX}" = "1" ] && [ -z "${SSH_TEST_HOOK}" ]; then
-    if [ ! -d "${US_SSH_CTL_DIR}" ]; then
-      mkdir -p "${US_SSH_CTL_DIR}"
-      chmod 700 "${US_SSH_CTL_DIR}"
+    if [ ! -e "${US_SSH_CTL_DIR}" ] && [ ! -L "${US_SSH_CTL_DIR}" ]; then
+      (umask 077; mkdir -p "${US_SSH_CTL_DIR}") 2>/dev/null || true
     fi
+    if ! ctl_dir_safe "${US_SSH_CTL_DIR}"; then
+      printf '[orca-claude] WARN: unsafe ssh mux dir %s (owner/mode/symlink); multiplexing disabled\n' "${US_SSH_CTL_DIR}" >&2
+      US_SSH_MUX=0
+    fi
+  fi
+  if [ "${US_SSH_MUX}" = "1" ] && [ -z "${SSH_TEST_HOOK}" ]; then
     SSH_BASE_OPTS+=(
       -o ControlMaster=auto
       -o "ControlPath=${US_SSH_CTL_DIR}/%C"
       -o "ControlPersist=${US_SSH_PERSIST}"
     )
+  fi
+}
+
+MUX_STAMP="${US_SSH_CTL_DIR}/.last-ok"
+MUX_NET_FILE="${US_SSH_CTL_DIR}/.net"
+
+with_deadline() {
+  local sec="$1"
+  shift
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "${sec}" "$@"
+  else
+    "$@"
+  fi
+}
+
+file_mtime() {
+  local m
+  m="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || true)"
+  case "${m}" in ''|*[!0-9]*) echo 0 ;; *) echo "${m}" ;; esac
+}
+
+last_wake_epoch() {
+  local w
+  w="$(sysctl -n kern.waketime 2>/dev/null || true)"
+  w="${w#*sec = }"
+  w="${w%%,*}"
+  case "${w}" in ''|*[!0-9]*) echo 0 ;; *) echo "${w}" ;; esac
+}
+
+net_fingerprint() {
+  { route -n get default 2>/dev/null || ip route show default 2>/dev/null; } \
+    | awk '/interface:|gateway:|default via/ {printf "%s ", $0}' | tr -s ' '
+}
+
+mux_mark_ok() {
+  [ -d "${US_SSH_CTL_DIR}" ] || return 0
+  (umask 077; : > "${MUX_STAMP}"; net_fingerprint > "${MUX_NET_FILE}") 2>/dev/null || true
+}
+
+mux_suspect() {
+  [ -f "${MUX_STAMP}" ] || return 0
+  local now last wake
+  now="$(date +%s)"
+  last="$(file_mtime "${MUX_STAMP}")"
+  [ $(( now - last )) -gt "${US_SSH_PROBE_AFTER}" ] && return 0
+  wake="$(last_wake_epoch)"
+  [ "${wake}" -gt "${last}" ] && return 0
+  [ "$(net_fingerprint)" != "$(cat "${MUX_NET_FILE}" 2>/dev/null)" ] && return 0
+  return 1
+}
+
+mux_heal() {
+  say "[orca-claude mux] master looks stale (sleep/wake or network change) → re-dialing"
+  with_deadline 2 ssh "${SSH_BASE_OPTS[@]}" -O stop "${REMOTE_HOST}" >/dev/null 2>&1 || true
+  local sock
+  for sock in "${US_SSH_CTL_DIR}"/*; do
+    [ -S "${sock}" ] && rm -f "${sock}"
+  done
+  rm -f "${MUX_STAMP}"
+}
+
+MUX_ENSURED=0
+mux_ensure() {
+  [ "${MUX_ENSURED}" = "1" ] && return 0
+  MUX_ENSURED=1
+  [ "${US_SSH_MUX}" = "1" ] && [ -z "${SSH_TEST_HOOK}" ] || return 0
+  if ! with_deadline 2 ssh "${SSH_BASE_OPTS[@]}" -O check "${REMOTE_HOST}" >/dev/null 2>&1; then
+    rm -f "${MUX_STAMP}"
+    return 0
+  fi
+  mux_suspect || return 0
+  if with_deadline "${US_SSH_PROBE_TIMEOUT}" ssh "${SSH_BASE_OPTS[@]}" "${REMOTE_HOST}" true >/dev/null 2>&1; then
+    mux_mark_ok
+  else
+    mux_heal
   fi
 }
 
@@ -141,7 +237,11 @@ ssh_us() {
     return $?
   fi
   require_config || return 1
-  ssh "${SSH_BASE_OPTS[@]}" "${REMOTE_HOST}" "$@"
+  mux_ensure
+  local rc=0
+  ssh "${SSH_BASE_OPTS[@]}" "${REMOTE_HOST}" "$@" || rc=$?
+  [ "${rc}" -ne 255 ] && [ "${US_SSH_MUX}" = "1" ] && mux_mark_ok
+  return "${rc}"
 }
 
 mux_ctl() {
@@ -154,14 +254,24 @@ mux_ctl() {
     warm)
       ssh_us true && echo "MUX_READY: ${US_SSH_CTL_DIR}"
       ;;
+    heal)
+      MUX_ENSURED=1
+      mux_heal
+      ssh_us true && echo "MUX_READY: ${US_SSH_CTL_DIR}"
+      ;;
     *)
-      echo "Usage: orca-claude mux <check|warm|exit|stop>" >&2
+      echo "Usage: orca-claude mux <check|warm|heal|exit|stop>" >&2
       return 1
       ;;
   esac
 }
 
 say()  { printf '%s\n' "$*" >&2; }
+safe_tmpdir() {
+  local d="${TMPDIR:-/tmp}"
+  [ -d "$d" ] && [ -w "$d" ] || d="/tmp"
+  printf '%s' "${d%/}"
+}
 step() {
   if [ -t 2 ]; then printf '\n\033[1m▶ %s\033[0m\n' "$*" >&2; else printf '\n▶ %s\n' "$*" >&2; fi
 }
@@ -170,7 +280,8 @@ now_tag() { date +%Y%m%d-%H%M%S; }
 
 journal_add() {
   # kind repo top ref env local_branch sha status
-  mkdir -p "${US_CLAUDE_HOME}" 2>/dev/null || return 0
+  (umask 077; mkdir -p "${US_CLAUDE_HOME}") 2>/dev/null || return 0
+  [ -e "${JOURNAL}" ] || (umask 077; : >> "${JOURNAL}") 2>/dev/null || true
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$@" >> "${JOURNAL}" 2>/dev/null || true
 }
 
@@ -329,10 +440,22 @@ git_ssh_cmd() {
 
 relay_url() { printf '%s/%s.git' "${RELAY_URL_PREFIX}" "$1"; }
 
+with_post() {
+  if [ -n "${PUSH_POST_CMD:-}" ]; then
+    printf '%s; %s' "${PUSH_POST_CMD}" "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 git_relay() {
   # git with the fleet SSH identity: git_relay <top> <git args...>
   local top="$1"
   shift
+  if [ -z "${SSH_TEST_HOOK}" ]; then
+    require_config || return 1
+    mux_ensure
+  fi
   GIT_SSH_COMMAND="$(git_ssh_cmd)" git -C "${top}" "$@"
 }
 
@@ -414,6 +537,7 @@ run_auto() {
 # ---------------------------------------------------------------------------
 LAST_PUSH_SHA=""
 LAST_PUSH_WIP=0
+PUSH_POST_CMD=""
 
 sync_push() {
   local LOCAL_DIR="."
@@ -447,7 +571,7 @@ sync_push() {
       # Clean single-parent snapshot of tracked edits via a throwaway index:
       # the working tree, the real index and the stash list are never touched.
       local TMP_INDEX TREE
-      TMP_INDEX="$(mktemp "${TMPDIR:-/tmp}/us-claude-index.XXXXXX")"
+      TMP_INDEX="$(mktemp "$(safe_tmpdir)/us-claude-index.XXXXXX")"
       local REAL_INDEX
       REAL_INDEX="$(cd "${TOP_DIR}" && git rev-parse --git-path index)"
       case "${REAL_INDEX}" in /*) ;; *) REAL_INDEX="${TOP_DIR}/${REAL_INDEX}" ;; esac
@@ -473,26 +597,34 @@ sync_push() {
   local REMOTE_URL
   REMOTE_URL="$(relay_url "${REPO_NAME}")"
 
-  # [node1-transport] One round trip instead of two: ensure bare relay exists
-  # AND read refs/heads/fleet/latest in the same remote exec (compatible with Git 2.25).
-  # Safety check: refuse to overwrite unpulled remote commits unless --force.
-  # If the relay still points at what *we* pushed last time, it is not unpulled work.
-  local REMOTE_SHA LAST_MINE
-  REMOTE_SHA="$(ssh_us "mkdir -p ${RELAY_DIR} && if [ ! -d '${REMOTE_BARE}' ]; then git init --bare '${REMOTE_BARE}' >/dev/null && git --git-dir='${REMOTE_BARE}' symbolic-ref HEAD refs/heads/fleet/latest && chown -R 1001:1001 '${REMOTE_BARE}'; fi; git --git-dir='${REMOTE_BARE}' rev-parse -q --verify refs/heads/fleet/latest 2>/dev/null || true")"
-  REMOTE_SHA="$(printf '%s' "${REMOTE_SHA}" | tail -n 1 | tr -d '[:space:]')"
+  local REMOTE_SHA LAST_MINE PUSHED=0
   LAST_MINE="$(git -C "${TOP_DIR}" rev-parse -q --verify "refs/us-fleet/last-push/${REPO_NAME}" 2>/dev/null || true)"
-  if [ -n "${REMOTE_SHA}" ] && [ "${FORCE_PUSH}" -eq 0 ] && [ "${REMOTE_SHA}" != "${LAST_MINE}" ]; then
-    if ! git -C "${TOP_DIR}" cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev/null; then
-      git_relay "${TOP_DIR}" fetch -q "${REMOTE_URL}" refs/heads/fleet/latest:refs/remotes/us-fleet/latest >/dev/null 2>&1 || true
-    fi
-    if ! git -C "${TOP_DIR}" merge-base --is-ancestor "${REMOTE_SHA}" "${PUSH_REF}" 2>/dev/null; then
-      echo "ERROR: US cluster '${REPO_NAME}' (fleet/latest @ ${REMOTE_SHA:0:7}) has commits not in your local HEAD!" >&2
-      echo "Run \`us-claude pull '${TOP_DIR}' --repo '${REPO_NAME}'\` to review/merge first, or pass --force to overwrite." >&2
-      return 2
+
+  if [ "${US_PUSH_FASTPATH:-1}" = "1" ]; then
+    local LEASE="--force-with-lease=refs/heads/fleet/latest:${LAST_MINE}"
+    [ "${FORCE_PUSH}" -eq 1 ] && LEASE="--force"
+    if git_relay "${TOP_DIR}" push -q "${LEASE}" "${REMOTE_URL}" \
+        "${PUSH_REF}:refs/heads/fleet/latest" "+${PUSH_REF}:refs/heads/local/${CUR_BRANCH}" >/dev/null 2>&1; then
+      PUSHED=1
     fi
   fi
 
-  git_relay "${TOP_DIR}" push -q --force "${REMOTE_URL}" "${PUSH_REF}:refs/heads/fleet/latest" "${PUSH_REF}:refs/heads/local/${CUR_BRANCH}"
+  if [ "${PUSHED}" -eq 0 ]; then
+    REMOTE_SHA="$(ssh_us "mkdir -p ${RELAY_DIR} && if [ ! -d '${REMOTE_BARE}' ]; then git init --bare '${REMOTE_BARE}' >/dev/null && git --git-dir='${REMOTE_BARE}' symbolic-ref HEAD refs/heads/fleet/latest && chown -R -P -h 1001:1001 '${REMOTE_BARE}'; fi; git --git-dir='${REMOTE_BARE}' rev-parse -q --verify refs/heads/fleet/latest 2>/dev/null || true")"
+    REMOTE_SHA="$(printf '%s' "${REMOTE_SHA}" | tail -n 1 | tr -d '[:space:]')"
+    if [ -n "${REMOTE_SHA}" ] && [ "${FORCE_PUSH}" -eq 0 ] && [ "${REMOTE_SHA}" != "${LAST_MINE}" ]; then
+      if ! git -C "${TOP_DIR}" cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev/null; then
+        git_relay "${TOP_DIR}" fetch -q "${REMOTE_URL}" refs/heads/fleet/latest:refs/remotes/us-fleet/latest >/dev/null 2>&1 || true
+      fi
+      if ! git -C "${TOP_DIR}" merge-base --is-ancestor "${REMOTE_SHA}" "${PUSH_REF}" 2>/dev/null; then
+        echo "ERROR: US cluster '${REPO_NAME}' (fleet/latest @ ${REMOTE_SHA:0:7}) has commits not in your local HEAD!" >&2
+        echo "Run \`us-claude pull '${TOP_DIR}' --repo '${REPO_NAME}'\` to review/merge first, or pass --force to overwrite." >&2
+        return 2
+      fi
+    fi
+
+    git_relay "${TOP_DIR}" push -q --force "${REMOTE_URL}" "${PUSH_REF}:refs/heads/fleet/latest" "${PUSH_REF}:refs/heads/local/${CUR_BRANCH}"
+  fi
   git -C "${TOP_DIR}" update-ref "refs/us-fleet/last-push/${REPO_NAME}" "${PUSH_REF}"
 
   local PUSH_FULL PUSH_SHORT PUSH_SUBJ
@@ -501,9 +633,9 @@ sync_push() {
   PUSH_SUBJ="$(git -C "${TOP_DIR}" log -1 --pretty=%s "${PUSH_REF}")"
   LAST_PUSH_SHA="${PUSH_FULL}"
 
-  # Keep container UID 1001 writeable (only newly written files) + update sync metadata
-  ssh_us "find '${REMOTE_BARE}' ! -uid 1001 -exec chown 1001:1001 {} + && python3 -c '
-import json, os, sys, time, datetime
+  # Keep container UID 1001 writeable (symlink-safe -h) + atomic symlink-safe .sync.json update
+  PUSH_POST_CMD="{ find '${REMOTE_BARE}' ! -uid 1001 -exec chown -h 1001:1001 {} + && python3 -c '
+import json, os, sys, time, datetime, tempfile
 meta = {
     \"repo\": sys.argv[1],
     \"last_writer\": \"mac-local\",
@@ -514,10 +646,31 @@ meta = {
     \"updated_at\": datetime.datetime.utcnow().strftime(\"%Y-%m-%dT%H:%M:%SZ\"),
     \"updated_ts\": int(time.time()),
 }
-p = \"${RELAY_DIR}/\" + sys.argv[1] + \".sync.json\"
-open(p, \"w\").write(json.dumps(meta, indent=2, ensure_ascii=False) + \"\n\")
-os.chown(p, 1001, 1001)
-' $(printf '%q ' "${REPO_NAME}" "${CUR_BRANCH}" "${PUSH_SHORT}" "${PUSH_FULL}" "${PUSH_SUBJ}")"
+d = \"${RELAY_DIR}\"
+p = os.path.join(d, sys.argv[1] + \".sync.json\")
+fd, tmp = tempfile.mkstemp(prefix=\".sync-\", suffix=\".tmp\", dir=d)
+try:
+    os.fchmod(fd, 0o640)
+    try: os.fchown(fd, 1001, 1001)
+    except OSError: pass
+    with os.fdopen(fd, \"w\", encoding=\"utf-8\") as f:
+        fd = -1
+        f.write(json.dumps(meta, indent=2, ensure_ascii=False) + \"\n\")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    if fd >= 0:
+        try: os.close(fd)
+        except OSError: pass
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+' $(printf '%q ' "${REPO_NAME}" "${CUR_BRANCH}" "${PUSH_SHORT}" "${PUSH_FULL}" "${PUSH_SUBJ}"); } >/dev/null 2>&1"
+  if [ "${PUSH_DEFER_POST:-0}" != "1" ]; then
+    ssh_us "${PUSH_POST_CMD}"
+    PUSH_POST_CMD=""
+  fi
 
   echo "PUSH_OK: ${REPO_NAME} (${CUR_BRANCH} @ ${PUSH_SHORT}) -> US /git-relay (fleet/latest)"
   echo "Next: us-claude work '${TOP_DIR}' \"你的开发需求\"   (or: us-claude --repo ${REPO_NAME} \"你的开发需求\")"
@@ -613,8 +766,13 @@ sync_pull() {
 # parse_run_json <json-file> -> prints shell-safe KEY=VALUE lines; result text -> <json-file>.txt
 parse_run_json() {
   python3 - "$1" <<'PY'
-import json, shlex, sys
+import json, re, shlex, sys
 p = sys.argv[1]
+def redact(s):
+    s = re.sub(r"(?i)\b((?:https?|socks5h?|socks4a?|ftp|ssh|wss?)://)[^\s/@:\"'`]+:[^\s/@\"'`]+@", r"\1<REDACTED>@", str(s or ""))
+    s = re.sub(r"(?i)\b(Bearer\s+)[^\s\"',;\}]+", r"\1<REDACTED>", s)
+    s = re.sub(r"\bsk-ant-[A-Za-z0-9_-]{8,}\b", "<REDACTED>", s)
+    return s
 try:
     raw = open(p, encoding="utf-8").read()
     d = json.loads(raw[raw.index("{"):]) if "{" in raw else {}
@@ -628,7 +786,7 @@ out = {
     "J_FAILOVERS": str(d.get("failovers") or 0),
     "J_DURATION": str(d.get("duration_sec") or 0),
     "J_ERROR": d.get("error") or ("" if d else "invalid_json"),
-    "J_DETAIL": str(d.get("detail") or "")[:300],
+    "J_DETAIL": redact(str(d.get("detail") or ""))[:300],
     "J_EARLIEST": str(d.get("earliest_resume_at") or ""),
     "J_EARLIEST_ISO": d.get("earliest_resume_iso") or "",
     "J_CHANGED": "1" if rs.get("changed") else "0",
@@ -728,7 +886,7 @@ cmd_work() {
   [ "${WIP}" -eq 1 ] && push_args+=(--wip)
   [ "${FORCE}" -eq 1 ] && push_args+=(--force)
   local rc=0
-  sync_push "${push_args[@]}" >&2 || rc=$?
+  PUSH_DEFER_POST=1 sync_push "${push_args[@]}" >&2 || rc=$?
   if [ "${rc}" -ne 0 ]; then
     if [ "${rc}" -eq 2 ]; then
       say "防呆: relay 上有你尚未拉回的提交（通常是上一次 work/dispatch 的结果）。"
@@ -741,14 +899,17 @@ cmd_work() {
 
   # 2. run with live progress on stderr; auto failover is inside fleet-run.py
   local TMP OUT
-  TMP="$(mktemp -d "${TMPDIR:-/tmp}/us-claude-work.XXXXXX")"
+  TMP="$(mktemp -d "$(safe_tmpdir)/us-claude-work.XXXXXX")"
+  trap 'rm -rf "${TMP:-}"' EXIT
+  trap 'rm -rf "${TMP:-}"; exit 130' INT TERM
   OUT="${TMP}/run.json"
   local tries=0
   while :; do
     tries=$((tries + 1))
     step "2/3 run on best idle account (auto 5H/7D failover)…"
     rc=0
-    printf '%s' "${PROMPT}" | ssh_us "${REMOTE_CMD}" > "${OUT}" || rc=$?
+    printf '%s' "${PROMPT}" | ssh_us "$(with_post "${REMOTE_CMD}")" > "${OUT}" || rc=$?
+    PUSH_POST_CMD=""
     eval "$(parse_run_json "${OUT}")"
     if [ "${J_OK}" != "1" ] && [ "${J_ERROR}" = "all_accounts_exhausted" ] && [ "${WAIT_MIN}" -gt 0 ] && [ "${tries}" -eq 1 ] && [ -n "${J_EARLIEST}" ]; then
       local wait_s=$(( J_EARLIEST - $(date +%s) + 60 ))
@@ -917,13 +1078,14 @@ PY
   local push_args=("${TOP}" --repo "${NAME}")
   [ "${WIP}" -eq 1 ] && push_args+=(--wip)
   [ "${FORCE}" -eq 1 ] && push_args+=(--force)
-  sync_push "${push_args[@]}" >&2 || rc=$?
+  PUSH_DEFER_POST=1 sync_push "${push_args[@]}" >&2 || rc=$?
   [ "${rc}" -ne 0 ] && { say "fanout aborted at push (see above)."; return "${rc}"; }
+  case " ${RUN_ARGS[*]:-} " in *" --pick-mode "*) ;; *) RUN_ARGS+=(--pick-mode batch) ;; esac
   local BASE="${LAST_PUSH_SHA}"
 
-  # Eligible accounts, best first
+  # Eligible accounts, best first (batch mode balances 7D across accounts)
   local CANDS
-  CANDS="$(ssh_us "/opt/orca-fleet/bin/fleet-pick.sh --json --repo $(q "${NAME}")" 2>/dev/null | python3 -c '
+  CANDS="$(ssh_us "$(with_post "/opt/orca-fleet/bin/fleet-pick.sh --json --mode batch --repo $(q "${NAME}")")" 2>/dev/null | python3 -c '
 import sys, json
 try:
     d = json.loads(sys.stdin.read())
@@ -931,6 +1093,7 @@ except Exception:
     d = {}
 print(" ".join(c["instance"] for c in (d.get("candidates") or [])))
 ' || true)"
+  PUSH_POST_CMD=""
   # shellcheck disable=SC2206
   local CAND_ARR=(${CANDS})
   local NC=${#CAND_ARR[@]}
@@ -940,12 +1103,18 @@ print(" ".join(c["instance"] for c in (d.get("candidates") or [])))
   fi
   local P="${NC}"
   [ "${MAXP}" -gt 0 ] && [ "${MAXP}" -lt "${P}" ] && P="${MAXP}"
+  local MUX_CAP=$(( US_SSH_MAX_SESSIONS - 3 ))
+  [ "${MUX_CAP}" -lt 1 ] && MUX_CAP=1
+  if [ "${US_SSH_MUX}" = "1" ] && [ "${P}" -gt "${MUX_CAP}" ]; then
+    say "NOTE: capping parallel=${P} -> ${MUX_CAP} (sshd MaxSessions=${US_SSH_MAX_SESSIONS} on shared mux)"
+    P="${MUX_CAP}"
+  fi
   [ "${N}" -lt "${P}" ] && P="${N}"
   say "eligible accounts: ${CANDS}  → parallel=${P}"
   [ "${N}" -gt "${P}" ] && say "NOTE: ${N} tasks > ${P} slots; later waves start from relay fleet/latest as left by earlier waves."
 
   local TMP TAG
-  TMP="$(mktemp -d "${TMPDIR:-/tmp}/us-claude-fanout.XXXXXX")"
+  TMP="$(mktemp -d "$(safe_tmpdir)/us-claude-fanout.XXXXXX")"
   TAG="$(now_tag)"
   local PIDS=""
   trap 'for p in ${PIDS}; do kill "$p" 2>/dev/null || true; done' INT TERM
@@ -1058,6 +1227,32 @@ git checkout -q -B fleet-work FETCH_HEAD
 echo "ALIGNED:$(git rev-parse --short HEAD)"
 '
 
+# Single-RTT dispatch --sync: (deferred push post-step ;) pick ; align in picked container.
+DISPATCH_PREP_SCRIPT='
+set -uo pipefail
+REPO_PATH="$1"; RELAY_BARE="$2"; shift 2
+PJ="$(/opt/orca-fleet/bin/fleet-pick.sh --json "$@")" || true
+printf "%s\n@@US_CLAUDE_PICK_END@@\n" "$PJ"
+INST="$(printf "%s" "$PJ" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+print((d.get(\"selected\") or {}).get(\"instance\", \"\"))
+")"
+case "$INST" in ""|*[!A-Za-z0-9._-]*) exit 0 ;; esac
+if OUT="$(docker exec -i -u coder -e EGRESS_PROXY_URL= -e REPO_PATH="$REPO_PATH" -e RELAY_BARE="$RELAY_BARE" "orca-$INST" bash -s <<"__US_CLAUDE_ALIGN__"
+'
+DISPATCH_PREP_TAIL='
+__US_CLAUDE_ALIGN__
+)"; then
+  printf "%s\n" "$OUT" | tail -n 1
+else
+  echo ALIGN_FAILED
+fi
+'
+
 dispatch_orca_worker() {
   local REPO=""
   local SPEC_TEXT=""
@@ -1127,16 +1322,25 @@ dispatch_orca_worker() {
     local push_args=("${TOP}" --repo "${REPO}")
     [ "${WIP}" -eq 1 ] && push_args+=(--wip)
     [ "${FORCE}" -eq 1 ] && push_args+=(--force)
-    sync_push "${push_args[@]}" >&2 || return $?
+    PUSH_DEFER_POST=1 sync_push "${push_args[@]}" >&2 || return $?
   fi
 
-  local PICK_CMD="/opt/orca-fleet/bin/fleet-pick.sh --json"
-  [ -n "${REPO}" ] && PICK_CMD+=" --repo $(q "${REPO}")"
-  [ -n "${PREFER}" ] && PICK_CMD+=" --prefer $(q "${PREFER}")"
-  [ -n "${EXCLUDE}" ] && PICK_CMD+=" --exclude $(q "${EXCLUDE}")"
+  local PICK_ARGS=""
+  [ -n "${REPO}" ] && PICK_ARGS+=" --repo $(q "${REPO}")"
+  [ -n "${PREFER}" ] && PICK_ARGS+=" --prefer $(q "${PREFER}")"
+  [ -n "${EXCLUDE}" ] && PICK_ARGS+=" --exclude $(q "${EXCLUDE}")"
 
-  local PICK_JSON
-  PICK_JSON="$(ssh_us "${PICK_CMD}" || true)"
+  local PICK_JSON ALIGN=""
+  if [ "${SYNC}" -eq 1 ] && [ -n "${REPO}" ]; then
+    local PREP_OUT PREP_SCRIPT
+    PREP_SCRIPT="${DISPATCH_PREP_SCRIPT}${REMOTE_ALIGN_SCRIPT}${DISPATCH_PREP_TAIL}"
+    PREP_OUT="$(printf '%s' "${PREP_SCRIPT}" | ssh_us "$(with_post "bash -s -- $(q "${REMOTE_WS}/${REPO}") $(q "/git-relay/${REPO}.git")${PICK_ARGS}")" || true)"
+    PUSH_POST_CMD=""
+    PICK_JSON="$(printf '%s\n' "${PREP_OUT}" | sed '/^@@US_CLAUDE_PICK_END@@$/,$d')"
+    ALIGN="$(printf '%s\n' "${PREP_OUT}" | sed '1,/^@@US_CLAUDE_PICK_END@@$/d' | tail -n 1)"
+  else
+    PICK_JSON="$(ssh_us "/opt/orca-fleet/bin/fleet-pick.sh --json${PICK_ARGS}" || true)"
+  fi
   local TARGET_ENV="" TARGET_INST="" HAS_REPO="0"
   read -r TARGET_ENV TARGET_INST HAS_REPO < <(python3 -c '
 import sys, json
@@ -1160,11 +1364,13 @@ else:
   if [ -n "${REPO}" ]; then
     REPO_PATH="${REMOTE_WS}/${REPO}"
     if [ "${SYNC}" -eq 1 ]; then
-      local ALIGN
-      ALIGN="$(printf '%s' "${REMOTE_ALIGN_SCRIPT}" | ssh_us "docker exec -i -u coder -e REPO_PATH=$(q "${REPO_PATH}") -e RELAY_BARE=$(q "/git-relay/${REPO}.git") $(q "orca-${TARGET_INST}") bash -s" | tail -n 1)" || {
-        echo "ERROR: could not align ${REPO_PATH} on ${TARGET_ENV}" >&2
-        return 1
-      }
+      case "${ALIGN}" in
+        ALIGNED:*) ;;
+        *)
+          echo "ERROR: could not align ${REPO_PATH} on ${TARGET_ENV}" >&2
+          return 1
+          ;;
+      esac
       [ "${JSON_MODE}" -eq 0 ] && say "[us-claude dispatch] ${TARGET_ENV}: ${REPO_PATH} ${ALIGN}"
       HAS_REPO=1
     fi
@@ -1234,16 +1440,31 @@ print("id:" + wts[0]["id"])
 }
 
 # ---------------------------------------------------------------------------
-# board — one screen global progress
+# board — one screen global progress (single SSH round trip; host status || runs;
+# local tunnel port scan overlapped with network wait)
 # ---------------------------------------------------------------------------
+BOARD_REMOTE='t=$(mktemp) || exit 1; trap "rm -f \"$t\"" EXIT
+/opt/orca-fleet/bin/fleet-runs.sh 8 '"'"'@@J@@'"'"' >"$t" 2>/dev/null &
+/opt/orca-fleet/bin/fleet-status.sh '"'"'@@J@@'"'"' 2>/dev/null || echo "@@US_CLAUDE_STATUS_FAILED@@"
+wait
+echo "@@US_CLAUDE_RUNS@@"
+if [ -s "$t" ]; then cat "$t"; else echo "@@US_CLAUDE_RUNS_FAILED@@"; fi'
+
+board_remote_cmd() {
+  local s="${BOARD_REMOTE//@@J@@/$1}"
+  printf 'bash -c %q' "${s}"
+}
+
 cmd_board() {
   local JSON=0
   for a in "$@"; do [ "$a" = "--json" ] && JSON=1; done
+  local T
+  T="$(mktemp -d "$(safe_tmpdir)/us-claude-board.XXXXXX")"
+  trap 'rm -rf "${T:-}"' EXIT
   if [ "${JSON}" -eq 1 ]; then
-    local T
-    T="$(mktemp -d "${TMPDIR:-/tmp}/us-claude-board.XXXXXX")"
-    ssh_us "/opt/orca-fleet/bin/fleet-status.sh --json" > "${T}/status.json" 2>/dev/null || true
-    ssh_us "/opt/orca-fleet/bin/fleet-runs.sh 8 --json" > "${T}/runs.json" 2>/dev/null || true
+    ssh_us "$(board_remote_cmd --json)" > "${T}/all.txt" 2>/dev/null || true
+    sed '/^@@US_CLAUDE_RUNS@@$/,$d' "${T}/all.txt" > "${T}/status.json"
+    sed '1,/^@@US_CLAUDE_RUNS@@$/d' "${T}/all.txt" > "${T}/runs.json"
     python3 - "${T}/status.json" "${T}/runs.json" "${JOURNAL}" <<'PY'
 import json, os, sys
 def load(p):
@@ -1262,21 +1483,36 @@ PY
     rm -rf "${T}"
     return 0
   fi
-  local PORTS_UP
-  PORTS_UP="$(list_tunnel_ports)"
-  echo "=== Local SSH Tunnel ports: ${PORTS_UP:-DOWN!} ==="
+  ( list_tunnel_ports > "${T}/ports" ) &
+  local LSOF_PID=$!
+  local MUX_LINE=""
   if [ "${US_SSH_MUX}" = "1" ] && [ -z "${SSH_TEST_HOOK}" ] && [ -n "${REMOTE_HOST}" ]; then
     build_ssh_opts
-    if ssh "${SSH_BASE_OPTS[@]}" -O check "${REMOTE_HOST}" >/dev/null 2>&1; then
-      echo "=== CLI SSH mux: warm (${US_SSH_CTL_DIR}) ==="
+    if with_deadline 2 ssh "${SSH_BASE_OPTS[@]}" -O check "${REMOTE_HOST}" >/dev/null 2>&1; then
+      MUX_LINE="=== CLI SSH mux: warm (${US_SSH_CTL_DIR}) ==="
     else
-      echo "=== CLI SSH mux: cold (first call opens it) ==="
+      MUX_LINE="=== CLI SSH mux: cold (first call opens it) ==="
     fi
   fi
-  ssh_us "/opt/orca-fleet/bin/fleet-status.sh" || echo "(fleet status unavailable)"
+  ssh_us "$(board_remote_cmd "")" > "${T}/all.txt" 2>/dev/null || true
+  wait "${LSOF_PID}" 2>/dev/null || true
+  local PORTS_UP
+  PORTS_UP="$(cat "${T}/ports" 2>/dev/null || true)"
+  echo "=== Local SSH Tunnel ports: ${PORTS_UP:-DOWN!} ==="
+  [ -n "${MUX_LINE}" ] && echo "${MUX_LINE}"
+  if [ -s "${T}/all.txt" ]; then
+    sed '/^@@US_CLAUDE_RUNS@@$/,$d' "${T}/all.txt" | sed 's/^@@US_CLAUDE_STATUS_FAILED@@$/(fleet status unavailable)/'
+  else
+    echo "(fleet status unavailable)"
+  fi
   echo
   echo "=== Recent fleet runs ==="
-  ssh_us "/opt/orca-fleet/bin/fleet-runs.sh 8" || echo "(run history unavailable)"
+  if grep -q '^@@US_CLAUDE_RUNS@@$' "${T}/all.txt" 2>/dev/null; then
+    sed '1,/^@@US_CLAUDE_RUNS@@$/d' "${T}/all.txt" | sed 's/^@@US_CLAUDE_RUNS_FAILED@@$/(run history unavailable)/'
+  else
+    echo "(run history unavailable)"
+  fi
+  rm -rf "${T}"
   echo
   echo "=== My recent work / dispatch / fanout (local journal) ==="
   if [ -s "${JOURNAL}" ]; then
@@ -1364,11 +1600,19 @@ case "${CMD}" in
 
   add-node)
     if [ $# -lt 4 ]; then
-      echo "Usage: $0 add-node <claude-N> <port> <tz> <proxy-url>" >&2
+      echo "Usage: $0 add-node <claude-N> <port> <tz> <proxy-url|->   ('-' = hidden prompt, keeps creds off argv)" >&2
       exit 1
     fi
     NAME="$1"; PORT="$2"; TZ_VAL="$3"; PROXY_VAL="$4"
-    ssh_us "/opt/orca-fleet/bin/add-instance.sh $(printf '%q ' "${NAME}" "${PORT}" "${TZ_VAL}" "${PROXY_VAL}") && /opt/orca-fleet/bin/check-egress.sh $(printf '%q' "${NAME}")"
+    if [ "${PROXY_VAL}" = "-" ]; then
+      if [ -t 0 ]; then
+        printf 'proxy-url: ' >&2; IFS= read -rs PROXY_VAL; printf '\n' >&2
+      else
+        IFS= read -r PROXY_VAL || true
+      fi
+    fi
+    printf '%s\n' "${PROXY_VAL}" | ssh_us "/opt/orca-fleet/bin/add-instance.sh $(printf '%q ' "${NAME}" "${PORT}" "${TZ_VAL}") - && /opt/orca-fleet/bin/check-egress.sh $(printf '%q' "${NAME}")"
+    unset PROXY_VAL
     "$0" pair "${NAME}"
     ;;
 

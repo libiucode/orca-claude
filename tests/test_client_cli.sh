@@ -71,7 +71,19 @@ AFTER_FANOUT_LATEST="$(git --git-dir="$FAKE_RELAY/demo.git" rev-parse refs/heads
 check "fanout rc0" "[ $RC -eq 0 ]"
 check "fanout JSON has 2 OK branches" "python3 -c 'import json; t=json.load(open(\"$T/f.json\"))[\"tasks\"]; assert len(t)==2 and all(x[\"status\"]==\"OK\" and x[\"local_branch\"] for x in t)'"
 check "fanout passes --no-latest so relay fleet/latest stays unchanged" "grep -q -- '--no-latest' '$FAKE_LOG' && [ '$BEFORE_FANOUT_LATEST' != '' ]"
+BEFORE_BOARD_LINES="$(wc -l < "$FAKE_LOG" | tr -d ' ')"
 check "board --json works" "bash '$CLI' board --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d[\"journal\"])>=2'"
+AFTER_BOARD_LINES="$(wc -l < "$FAKE_LOG" | tr -d ' ')"
+check "board --json uses single SSH round trip" "[ $(( AFTER_BOARD_LINES - BEFORE_BOARD_LINES )) -eq 1 ]"
+
+# add-node transmits proxy URL on stdin, never in remote command argv
+ADD_STDIN="$T/add-stdin.txt"
+BEFORE_ADD_LINES="$(wc -l < "$FAKE_LOG" | tr -d ' ')"
+TEST_PROXY="http://user:pass@proxy.example.invalid:8080"
+FAKE_ADD_NODE_STDIN="$ADD_STDIN" ORCA_CLI_COMMAND=true bash "$CLI" add-node claude-9 16779 UTC - <<< "${TEST_PROXY}" >/dev/null 2>&1 || true
+ADD_CMD_LINE="$(tail -n +$(( BEFORE_ADD_LINES + 1 )) "$FAKE_LOG" | head -n 1)"
+check "add-node keeps proxy creds off remote argv" "! grep -q 'user:pass' <<< \"\$ADD_CMD_LINE\" && grep -q 'add-instance.sh.* - ' <<< \"\$ADD_CMD_LINE\""
+check "add-node delivers proxy url on stdin" "[ \"\$(cat '$ADD_STDIN')\" = '${TEST_PROXY}' ]"
 
 echo ""
 echo "CLIENT_CLI_TESTS: ${PASS} passed, ${FAIL} failed"

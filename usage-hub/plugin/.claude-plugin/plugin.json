@@ -1,0 +1,13 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "usage-hub",
+  "version": "2.0.0",
+  "description": "Cross-device, multi-provider (Claude / OpenAI Codex / Google Gemini & Antigravity) usage sync plugin and cusage CLI (strictly sanitized token & cost telemetry).",
+  "license": "MIT",
+  "author": {
+    "name": "UsageHub"
+  },
+  "skills": [
+    "./"
+  ]
+}

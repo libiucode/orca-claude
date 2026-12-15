@@ -5,7 +5,7 @@ set -euo pipefail
 NAME="${1:-claude-1}"
 CONTAINER="orca-${NAME}"
 echo "=== Container: ${CONTAINER} ==="
-docker exec -u coder "${CONTAINER}" bash -lc '
+docker exec -u coder -e EGRESS_PROXY_URL= "${CONTAINER}" bash -lc '
 echo "User: $(id -un) | TZ: $(cat /etc/timezone 2>/dev/null || echo $TZ) | Time: $(date)"
 echo "HTTP_PROXY: ${HTTP_PROXY:-<DIRECT_VPS_WARNING>}"
 echo "IPv6 disabled: $(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo unknown)"

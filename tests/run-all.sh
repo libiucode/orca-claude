@@ -3,8 +3,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
 
-echo "=== 1/5 Shell syntax checks (bash -n) ==="
+echo "=== 1/6 Shell syntax checks (bash -n) ==="
 bash -n \
   "${ROOT}"/server/entrypoint.sh \
   "${ROOT}"/server/setup-server.sh \
@@ -29,7 +30,7 @@ bash -n \
   "${ROOT}"/tests/test_client_cli.sh
 echo "ok   - all shell scripts passed bash -n"
 
-echo "=== 2/5 Python bytecode compilation (py_compile) ==="
+echo "=== 2/6 Python bytecode compilation (py_compile) ==="
 python3 -m py_compile \
   "${ROOT}/server/bin/fleet_probe.py" \
   "${ROOT}/server/bin/fleet-run.py" \
@@ -39,15 +40,22 @@ python3 -m py_compile \
   "${ROOT}/tests/test_windows_ps_lint.py"
 echo "ok   - all Python scripts compiled cleanly"
 
-echo "=== 3/5 Fleet probe V2 + RTT weighting unit tests ==="
-python3 -m unittest "${ROOT}/tests/test_fleet_probe_rtt.py" -v
+echo "=== 3/6 Fleet probe V2.1 + RTT + worker/workspace unit tests ==="
+python3 -m unittest tests/test_fleet_probe_rtt.py -v
 
-echo "=== 4/5 Fleet runtime & streaming engine tests (37+ tests) ==="
-python3 -W error::ResourceWarning -m unittest "${ROOT}/tests/test_fleet_run.py"
+echo "=== 4/6 Fleet runtime, secrets hygiene & signal cleanup tests ==="
+python3 -W error::ResourceWarning -m unittest tests/test_fleet_run.py
 
-echo "=== 5/5 Client CLI closed-loop tests & Windows PowerShell lint ==="
+echo "=== 5/6 Client CLI closed-loop tests & Windows PowerShell lint ==="
 bash "${ROOT}/tests/test_client_cli.sh"
 python3 "${ROOT}/tests/test_windows_ps_lint.py"
+
+echo "=== 6/6 UsageHub dashboard & quota-bridge unit tests (npm test) ==="
+if command -v node >/dev/null 2>&1 && [ -d "${ROOT}/usage-hub" ]; then
+  (cd "${ROOT}/usage-hub" && npm test)
+else
+  echo "SKIP: node not installed"
+fi
 
 echo ""
 echo "ALL_OFFLINE_TESTS_PASSED"

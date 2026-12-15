@@ -32,9 +32,13 @@ RUN mkdir -p /opt/orca-server \
   && rm -f /tmp/orca-server.tar.gz
 
 # Create isolated non-root coder user
+# Passwordless sudo is OFF by default so coder cannot read root-only secret boundaries
+# (/etc/gost/gost.yaml 0600, /run/secrets/*). Opt in explicitly with --build-arg ORCA_CODER_SUDO=1.
+ARG ORCA_CODER_SUDO=0
 RUN useradd -m -u 1001 -s /bin/bash coder \
-  && echo "coder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/coder \
-  && chmod 440 /etc/sudoers.d/coder
+  && if [ "${ORCA_CODER_SUDO}" = "1" ]; then \
+       echo "coder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/coder && chmod 440 /etc/sudoers.d/coder; \
+     else rm -f /etc/sudoers.d/coder; fi
 
 # Install official native Claude Code CLI into /opt/claude-code (never shadowed by /home/coder volume)
 RUN mkdir -p /tmp/claude-install-home /opt/claude-code \

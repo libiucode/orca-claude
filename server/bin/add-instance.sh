@@ -1,36 +1,57 @@
 #!/usr/bin/env bash
 # add-instance.sh — Create and start a new isolated Claude + Orca node container.
 #
-# Usage: add-instance.sh <name> <port> [timezone] [proxy-url]
-# Example: add-instance.sh claude-2 16769 America/New_York http://mihomo:10012
+# Usage: add-instance.sh <name> <port> [timezone] [proxy-url|-]
+#   proxy-url '-' (recommended) reads the URL from stdin so credentials never appear in
+#   ps/argv/shell history; EGRESS_PROXY_URL in the environment is also accepted.
+# Example: printf '%s\n' 'http://mihomo:10012' | add-instance.sh claude-2 16769 America/New_York -
 set -euo pipefail
+umask 077
 
 FLEET_ROOT="${FLEET_ROOT:-/opt/orca-fleet}"
 IMAGE_NAME="${ORCA_NODE_IMAGE:-orca-claude-node:v2}"
 
 if [ $# -lt 2 ]; then
-  echo "Usage: $0 <name> <port> [timezone] [proxy-url]" >&2
-  echo "Example: $0 claude-2 16769 America/New_York http://mihomo:10012" >&2
+  echo "Usage: $0 <name> <port> [timezone] [proxy-url|-]" >&2
+  echo "  proxy-url '-' (recommended) reads the URL from stdin so credentials stay off argv." >&2
+  echo "Example: printf '%s\n' 'http://mihomo:10012' | $0 claude-2 16769 America/New_York -" >&2
   exit 1
 fi
 
 NAME="$1"
 PORT="$2"
 TZ_VAL="${3:-America/Los_Angeles}"
-PROXY_VAL="${4:-}"
+PROXY_VAL="${4:-${EGRESS_PROXY_URL:-}}"
+if [ "${PROXY_VAL}" = "-" ]; then
+  IFS= read -r PROXY_VAL || true
+elif [ -n "${4:-}" ]; then
+  case "${PROXY_VAL}" in
+    *://*:*@*) echo "[WARN] proxy credentials passed on argv are visible in ps; prefer '-' + stdin" >&2 ;;
+  esac
+fi
 
-if [[ ! "${NAME}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-  echo "ERROR: invalid instance name '${NAME}' (use lowercase letters, digits, hyphens, e.g. claude-1)" >&2
+if [[ ! "${NAME}" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+  echo "ERROR: invalid instance name '${NAME}' (use lowercase letters, digits, hyphens/underscores)" >&2
   exit 1
 fi
-if [[ ! "${PORT}" =~ ^[0-9]+$ ]] || [ "${PORT}" -lt 1024 ] || [ "${PORT}" -gt 65535 ]; then
+if [[ ! "${PORT}" =~ ^[0-9]{2,5}$ ]] || [ "${PORT}" -lt 1024 ] || [ "${PORT}" -gt 65535 ]; then
   echo "ERROR: invalid port '${PORT}' (must be 1024..65535)" >&2
+  exit 1
+fi
+if [[ ! "${TZ_VAL}" =~ ^[A-Za-z0-9_+/-]{1,64}$ ]]; then
+  echo "ERROR: invalid timezone '${TZ_VAL}'" >&2
   exit 1
 fi
 if [ -z "${PROXY_VAL}" ]; then
   echo "ERROR: proxy-url is required (fail-closed anti-ban rule). Example: http://mihomo:10011" >&2
   exit 1
 fi
+case "${PROXY_VAL}" in
+  *$'\n'*|*$'\r'*|*' '*|*'"'*|*"'"*)
+    echo "ERROR: invalid proxy url (whitespace/quotes not allowed)" >&2
+    exit 1
+    ;;
+esac
 
 DIR="${FLEET_ROOT}/instances/${NAME}"
 if [ -d "${DIR}" ]; then
@@ -39,12 +60,15 @@ if [ -d "${DIR}" ]; then
 fi
 
 mkdir -p "${DIR}/home"
-chown 1001:1001 "${DIR}/home"
-cat > "${DIR}/.env" <<EOF
+chown -h 1001:1001 "${DIR}/home"
+# noclobber + umask 077: created 0600 atomically, never through a pre-existing file/symlink.
+( set -o noclobber; cat > "${DIR}/.env" <<ENV_EOF
 ORCA_PORT=${PORT}
 TZ=${TZ_VAL}
 EGRESS_PROXY_URL=${PROXY_VAL}
-EOF
+ENV_EOF
+)
+unset PROXY_VAL EGRESS_PROXY_URL
 chmod 600 "${DIR}/.env"
 
 cat >> "${FLEET_ROOT}/docker-compose.yml" <<EOF
@@ -79,4 +103,5 @@ EOF
 cd "${FLEET_ROOT}"
 docker compose up -d "${NAME}"
 sleep 5
-docker logs --tail 25 "orca-${NAME}"
+# Filter the pairing code (a bearer credential) out of the echoed log tail.
+docker logs --tail 25 "orca-${NAME}" 2>&1 | sed -E 's#(orca://pair\?code=)[A-Za-z0-9._-]+#\1<redacted: use orca-claude pair>#g'

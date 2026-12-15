@@ -32,8 +32,23 @@ AUTH_CACHE = STATE_DIR / "auth-probe-cache.json"
 RTT_CACHE = STATE_DIR / "egress_rtt.json"
 RTT_BASE_MS = 150.0
 RTT_CAP = 40.0
-RTT_STALE_SEC = 3600
+# V2.1: Egress topology is static, so samples stay meaningful for hours.
+# Longer TTL = 4x fewer unauthenticated HEAD probes per egress IP, and pick
+# never blocks on a probe (stale-while-revalidate async refresh).
+RTT_STALE_SEC = 6 * 3600
+RTT_DEFAULT_TTL_SEC = 3600
 RTT_FAIL_BACKOFF_SEC = 180
+RTT_SPAWN_DEBOUNCE_SEC = 60
+# Mode-aware routing weights:
+#   interactive: short turns are RTT-bound -> fast nodes win unless 5H is ~47%+ higher
+#   batch: multi-minute jobs are quota-bound -> RTT barely matters, 7D balanced 2x harder
+PICK_MODES = {
+    "interactive": {"rtt_k": 2.0, "rtt_cap": 60.0, "fh_w": 0.8, "sd_w": 0.3},
+    "batch": {"rtt_k": 0.3, "rtt_cap": 15.0, "fh_w": 0.8, "sd_w": 0.6},
+}
+UI_ACTIVE_SEC = int(os.environ.get("FLEET_UI_ACTIVE_SEC", "60"))
+WORKER_ACTIVE_SEC = int(os.environ.get("FLEET_WORKER_ACTIVE_SEC", "180"))
+REPO_QUIET_SEC = int(os.environ.get("FLEET_REPO_QUIET_SEC", "120"))
 
 PROXY_PORT_HEX = "46A0"  # 18080
 CPU_SAMPLE_SEC = 0.1
@@ -46,9 +61,10 @@ TZ_VAL=$(cat /etc/timezone 2>/dev/null || echo "$TZ")
 PROXY_OK=0
 (echo -n >/dev/tcp/127.0.0.1/18080) >/dev/null 2>&1 && PROXY_OK=1
 PRINT_CLAUDE=$(ps -eo comm=,args= | awk '($1=="claude" || $2 ~ /(^|\/)claude$/) && ($0 ~ /(^|[[:space:]])(-p|--print)([[:space:]]|$)/) {c++} END{print c+0}')
-TUI_CLAUDE=$(ps -eo comm=,args= | awk '($1=="claude" || $2 ~ /(^|\/)claude$/) && ($0 !~ /(^|[[:space:]])(-p|--print)([[:space:]]|$)/) {c++} END{print c+0}')
+WORKER_CLAUDE=$(ps -eo comm=,args= | awk '($1 ~ /^orca-provider-e/ || $0 ~ /orca-provider-exec/) || (($1=="claude" || $2 ~ /(^|\/)claude$/) && ($0 ~ /--input-format/)) {c++} END{print c+0}')
+TUI_CLAUDE=$(ps -eo comm=,args= | awk '($1=="claude" || $2 ~ /(^|\/)claude$/) && ($0 !~ /(^|[[:space:]])(-p|--print)([[:space:]]|$)/) && ($0 !~ /--input-format/) {c++} END{print c+0}')
 LAST_JSONL_AGE=999999
-if [ "$TUI_CLAUDE" -gt 0 ]; then
+if [ "$TUI_CLAUDE" -gt 0 ] || [ "$WORKER_CLAUDE" -gt 0 ]; then
   NEWEST_TS=$(find /home/coder/.claude/projects -name "*.jsonl" -printf "%T@\n" 2>/dev/null | sort -rn | head -n 1 | cut -d. -f1)
   if [ -n "$NEWEST_TS" ]; then
     NOW_TS=$(date +%s)
@@ -57,8 +73,8 @@ if [ "$TUI_CLAUDE" -gt 0 ]; then
 fi
 REPOS=$(find /home/coder/workspaces -mindepth 1 -maxdepth 2 -name .git -type d 2>/dev/null | sed 's|/.git$||; s|^/home/coder/workspaces/||' | sort | tr '\n' ',' | sed 's/,$//')
 AUTH_JSON=$(claude auth status --json 2>/dev/null || echo "{}")
-printf "TZ=%s\nPROXY_OK=%s\nPRINT_CLAUDE=%s\nTUI_CLAUDE=%s\nLAST_JSONL_AGE=%s\nREPOS=%s\nAUTH_JSON=%s\n" \
-  "$TZ_VAL" "$PROXY_OK" "$PRINT_CLAUDE" "$TUI_CLAUDE" "$LAST_JSONL_AGE" "$REPOS" "$(echo "$AUTH_JSON" | tr -d "\n")"
+printf "TZ=%s\nPROXY_OK=%s\nPRINT_CLAUDE=%s\nWORKER_CLAUDE=%s\nTUI_CLAUDE=%s\nLAST_JSONL_AGE=%s\nREPOS=%s\nAUTH_JSON=%s\n" \
+  "$TZ_VAL" "$PROXY_OK" "$PRINT_CLAUDE" "$WORKER_CLAUDE" "$TUI_CLAUDE" "$LAST_JSONL_AGE" "$REPOS" "$(echo "$AUTH_JSON" | tr -d "\n")"
 """
 
 EGRESS_CMD = ("curl -4 -fsSL --max-time 10 "
@@ -74,6 +90,9 @@ class Uncertain(Exception):
 
 
 def run(cmd, timeout=12):
+    # Blank EGRESS_PROXY_URL on every docker exec so Config.Env proxy creds never reach exec children.
+    if list(cmd[:2]) == ["docker", "exec"] and "EGRESS_PROXY_URL=" not in cmd:
+        cmd = list(cmd[:2]) + ["-e", "EGRESS_PROXY_URL="] + list(cmd[2:])
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, text=True, timeout=timeout)
@@ -314,6 +333,67 @@ def newest_jsonl_age(rootfd):
     return 999999 if newest is None else int(time.time()) - int(newest)
 
 
+def repo_activity_check(rootfd, repo):
+    """Return (has_git_lock: bool, newest_age_sec: int) for /home/coder/workspaces/<repo>.
+    Uses open_beneath (O_NOFOLLOW) and bounded shallow inspection (<1ms) to detect active
+    interactive edits or running git operations before fleet-run touches the workspace."""
+    if not repo or not re.match(r"^[A-Za-z0-9._-]+$", repo):
+        return False, 999999
+    base = "/home/coder/workspaces/{}".format(repo)
+    try:
+        rfd = open_beneath(rootfd, base, os.O_RDONLY | os.O_DIRECTORY)
+    except Uncertain:
+        return False, 999999
+    if rfd is None:
+        return False, 999999
+    now = int(time.time())
+    has_git_lock = False
+    newest = None
+    try:
+        try:
+            gfd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=rfd)
+        except OSError:
+            gfd = -1
+        if gfd >= 0:
+            try:
+                try:
+                    os.stat("index.lock", dir_fd=gfd, follow_symlinks=False)
+                    has_git_lock = True
+                except OSError:
+                    pass
+                for name in ("index", "HEAD", "FETCH_HEAD"):
+                    try:
+                        mt = os.stat(name, dir_fd=gfd, follow_symlinks=False).st_mtime
+                        newest = mt if newest is None else max(newest, mt)
+                    except OSError:
+                        pass
+            finally:
+                os.close(gfd)
+        # Shallow scan of top-level entries (and dir mtime itself) for recent file edits.
+        try:
+            mt = os.fstat(rfd).st_mtime
+            newest = mt if newest is None else max(newest, mt)
+        except OSError:
+            pass
+        try:
+            with os.scandir(rfd) as it:
+                for i, e in enumerate(it):
+                    if i >= 200:
+                        break
+                    if e.name == ".git":
+                        continue
+                    try:
+                        mt = e.stat(follow_symlinks=False).st_mtime
+                        newest = mt if newest is None else max(newest, mt)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    finally:
+        os.close(rfd)
+    return has_git_lock, (999999 if newest is None else max(0, now - int(newest)))
+
+
 # ---------------------------------------------------------- /proc and cgroupfs
 
 def read_proc(*parts):
@@ -322,26 +402,67 @@ def read_proc(*parts):
 
 
 PRINT_FLAG_RE = re.compile(r"(^|\s)(-p|--print)(\s|$)")
+INPUT_FMT_RE = re.compile(r"(^|\s)--input-format(\s|=|$)")
 CTRL = {c: "?" for c in list(range(1, 32)) + [127]}
 CTRL[0] = " "
 
 
+def _read_ppid(pid):
+    try:
+        stat_s = read_proc(pid, "stat")
+        rp = stat_s.rfind(")")
+        if rp > 0:
+            parts = stat_s[rp + 2:].split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return parts[1]
+    except OSError:
+        pass
+    return ""
+
+
 def scan_claude_procs():
-    """One pass over the host process table -> [(cgroup_text, is_print_mode)]."""
-    found = []
+    """One pass over /proc -> [(cgroup_text, kind, has_tool_child)].
+    kind is one of: 'print' (claude -p), 'worker' (orca-provider-exec / claude --input-format),
+    or 'tui' (interactive terminal claude). Also detects whether any claude process has an
+    active non-wrapper child process (e.g. bash/pytest/npm/git)."""
+    claude_pids = {}   # pid -> (cgroup_text, kind)
+    ppid_children = {}  # ppid -> list of child comm
     for pid in os.listdir(PROC):
         if not pid.isdigit():
             continue
         try:
             comm = read_proc(pid, "comm").rstrip("\n").translate(CTRL)
+            ppid = _read_ppid(pid)
+            if ppid:
+                ppid_children.setdefault(ppid, []).append(comm)
             args = read_proc(pid, "cmdline").rstrip("\0").translate(CTRL) or "[{}]".format(comm)
             line = comm + " " + args
             f = line.split()
-            if not f or not (f[0] == "claude" or (len(f) > 1 and re.search(r"(^|/)claude$", f[1]))):
+            if not f:
                 continue
-            found.append((read_proc(pid, "cgroup"), bool(PRINT_FLAG_RE.search(line))))
-        except (FileNotFoundError, ProcessLookupError):
+            is_claude = (f[0] == "claude" or (len(f) > 1 and re.search(r"(^|/)claude$", f[1])))
+            is_provider = (comm.startswith("orca-provider-e") or "orca-provider-exec" in args)
+            if not is_claude and not is_provider:
+                continue
+            cg = read_proc(pid, "cgroup")
+            if is_claude and PRINT_FLAG_RE.search(line):
+                kind = "print"
+            elif is_provider or (is_claude and INPUT_FMT_RE.search(line)):
+                kind = "worker"
+            else:
+                kind = "tui"
+            claude_pids[pid] = (cg, kind, is_claude)
+        except (FileNotFoundError, ProcessLookupError, OSError):
             continue
+    found = []
+    for pid, (cg, kind, is_claude) in claude_pids.items():
+        has_tool_child = False
+        if is_claude:
+            for ch_comm in ppid_children.get(pid, ()):
+                if not ch_comm.startswith("orca-provider-e"):
+                    has_tool_child = True
+                    break
+        found.append((cg, kind, has_tool_child))
     return found
 
 
@@ -495,23 +616,67 @@ def cache_ttl():
         return 0.0
 
 
-def save_auth_cache(entries):
-    """Atomic, 0600, best effort. Contains no tokens."""
+def atomic_locked_json_merge(target_path, lock_name, updates, mode=0o600):
+    """Acquire flock(LOCK_EX) on an O_NOFOLLOW 0600 lock file, merge updates into existing JSON,
+    and write atomically via mkstemp + fchmod + fsync + os.replace."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_DIR / lock_name
+    lfd = -1
     tmp = None
+    fd = -1
     try:
-        fd, tmp = tempfile.mkstemp(prefix=".auth-probe-", dir=str(STATE_DIR))
-        with os.fdopen(fd, "w") as f:
-            json.dump(entries, f)
-        os.replace(tmp, str(AUTH_CACHE))
+        lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(lfd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        current = {}
+        if target_path.exists():
+            try:
+                raw = json.loads(target_path.read_text(encoding="utf-8") or "{}")
+                if isinstance(raw, dict):
+                    current = raw
+            except Exception:
+                current = {}
+        current.update(updates)
+        fd, tmp = tempfile.mkstemp(prefix=".{}.".format(target_path.name), suffix=".tmp", dir=str(STATE_DIR))
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            json.dump(current, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(target_path))
         tmp = None
     except OSError:
         pass
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+        if lfd >= 0:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
+
+
+def save_auth_cache(entries):
+    """Locked, atomic, 0600, best effort. Contains no tokens."""
+    atomic_locked_json_merge(AUTH_CACHE, "auth-probe-cache.lock", entries, mode=0o600)
 
 
 # ------------------------------------------------------------------ collection
@@ -575,9 +740,13 @@ def exec_probe(c):
         "tz": kv.get("TZ", ""),
         "proxy": kv.get("PROXY_OK") == "1",
         "print": int(kv.get("PRINT_CLAUDE") or 0),
+        "worker": int(kv.get("WORKER_CLAUDE") or 0),
         "tui": int(kv.get("TUI_CLAUDE") or 0),
+        "has_tool_child": False,
         "age": int(kv.get("LAST_JSONL_AGE") or 999999),
         "repos": [r for r in kv.get("REPOS", "").strip().split(",") if r],
+        "repo_git_lock": False,
+        "repo_recent_age": 999999,
         "auth": parse_auth(kv.get("AUTH_JSON", "{}")),
     }
 
@@ -608,7 +777,7 @@ def cache_hit(hit, key, ttl):
         return False
 
 
-def probe_container(c, procs, cache, ttl):
+def probe_container(c, procs, cache, ttl, target_repo=""):
     try:
         if c.why:
             raise Uncertain(c.why)
@@ -618,15 +787,28 @@ def probe_container(c, procs, cache, ttl):
             tz = read_beneath(c.rootfd, "/etc/timezone")[0]
             if tz is None or not tz.strip():
                 raise Uncertain("no /etc/timezone")
-            mine = [is_print for cg, is_print in procs if c.cid in cg]
-            tui = mine.count(False)
+            mine = [(kind, has_child) for cg, kind, has_child in procs if c.cid in cg]
+            n_print = sum(1 for k, _ in mine if k == "print")
+            n_worker = sum(1 for k, _ in mine if k == "worker")
+            n_tui = sum(1 for k, _ in mine if k == "tui")
+            has_tool_child = any(hc for _, hc in mine)
+            repos = list_repos(c.rootfd)
+            repo_git_lock, repo_recent_age = (
+                repo_activity_check(c.rootfd, target_repo)
+                if target_repo and target_repo in repos
+                else (False, 999999)
+            )
             c.probe = {
                 "tz": tz.strip().splitlines()[0],
                 "proxy": proxy_listening(str(c.pid)),
-                "print": mine.count(True),
-                "tui": tui,
-                "age": newest_jsonl_age(c.rootfd) if tui else 999999,
-                "repos": list_repos(c.rootfd),
+                "print": n_print,
+                "worker": n_worker,
+                "tui": n_tui,
+                "has_tool_child": has_tool_child,
+                "age": newest_jsonl_age(c.rootfd) if (n_tui or n_worker) else 999999,
+                "repos": repos,
+                "repo_git_lock": repo_git_lock,
+                "repo_recent_age": repo_recent_age,
             }
         except (OSError, ValueError) as e:
             raise Uncertain(str(e))
@@ -638,9 +820,62 @@ def probe_container(c, procs, cache, ttl):
 
 def rtt_ttl():
     try:
-        return max(0, int(os.environ.get("ORCA_RTT_TTL_SEC", "900")))
+        return max(0, int(os.environ.get("ORCA_RTT_TTL_SEC", str(RTT_DEFAULT_TTL_SEC))))
     except ValueError:
-        return 900
+        return RTT_DEFAULT_TTL_SEC
+
+
+def spawn_rtt_refresh(skip=()):
+    """Stale-while-revalidate: refresh RTT samples in a detached process so a pick
+    never blocks 2-5s on egress probes. Debounced; child holds flock so two refreshes
+    never overlap; skips the instance just selected."""
+    marker = STATE_DIR / ".rtt-refresh.spawned"
+    try:
+        if time.time() - marker.stat().st_mtime < RTT_SPAWN_DEBOUNCE_SEC:
+            return False
+    except OSError:
+        pass
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        mfd = os.open(str(marker), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(mfd, 0o600)
+            os.utime(mfd, None)
+        finally:
+            os.close(mfd)
+        here = str(pathlib.Path(__file__).resolve().parent)
+        subprocess.Popen(
+            [sys.executable, "-I", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); import fleet_probe; "
+             "fleet_probe.refresh_rtt(sys.argv[2:])", here] + [s for s in skip if s],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True, env=dict(os.environ, ORCA_RTT_ASYNC="0"))
+        return True
+    except OSError:
+        return False
+
+
+def refresh_rtt(skip=()):
+    lock = STATE_DIR / ".rtt-refresh.lock"
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return 1
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return 0
+    try:
+        collect(want_cpu=False, check_rtt=True, rtt_skip=set(skip))
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+    return 0
 
 
 def probe_egress_rtt(c):
@@ -650,7 +885,7 @@ def probe_egress_rtt(c):
         try:
             script = script_path.read_text(encoding="utf-8")
             p = subprocess.run(
-                ["docker", "exec", "-i", "-u", "coder", c.name, "bash", "-s", "--", "4"],
+                ["docker", "exec", "-e", "EGRESS_PROXY_URL=", "-i", "-u", "coder", c.name, "bash", "-s", "--", "4"],
                 input=script, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, timeout=50,
             )
@@ -669,27 +904,13 @@ def probe_egress_rtt(c):
     return r if isinstance(r, dict) else {"ok": False}
 
 
-def save_rtt_cache(rtt_cache):
-    try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".egress-rtt.", dir=str(STATE_DIR))
-        try:
-            os.fchmod(fd, 0o644)
-            with os.fdopen(fd, "w") as fh:
-                json.dump(rtt_cache, fh, indent=2)
-                fh.write("\n")
-            os.replace(tmp, str(RTT_CACHE))
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except OSError:
-        pass
+def save_rtt_cache(rtt_updates):
+    """Locked, atomic, 0600 merge into egress_rtt.json."""
+    atomic_locked_json_merge(RTT_CACHE, "egress_rtt.lock", rtt_updates, mode=0o600)
 
 
-def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, deep=False):
+def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, deep=False,
+            rtt_async=False, rtt_skip=(), target_repo=""):
     now = int(time.time())
     ks_wait = background(lambda: run(["iptables", "-L", "ORCA-KILLSWITCH", "-n"]))
     stats_wait = background(docker_stats) if deep else None
@@ -731,7 +952,7 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
         procs = None if deep else scan_claude_procs()
     except OSError:
         procs = None
-    parallel(lambda c: probe_container(c, procs, cache, ttl), running)
+    parallel(lambda c: probe_container(c, procs, cache, ttl, target_repo=target_repo), running)
 
     if want_cpu and any(c.cpu0 for c in live):
         last = max(c.cpu0[0] for c in live if c.cpu0)
@@ -782,6 +1003,8 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
         for c, info in zip(conts, instances):
             if not (info["running"] and not info["busy"] and info["proxy_bridge_ok"]):
                 continue
+            if c.inst in rtt_skip:
+                continue
             prev = rtt_cache.get(c.inst) if isinstance(rtt_cache.get(c.inst), dict) else {}
             last_ok = int(prev.get("ts") or 0)
             last_try = int(prev.get("last_probe_ts") or 0)
@@ -791,26 +1014,30 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
                 if last_try and (now - last_try) < RTT_FAIL_BACKOFF_SEC:
                     continue
             to_probe.append((c, info, prev))
+        if to_probe and rtt_async:
+            # Serve cached sample now and refresh asynchronously in the background.
+            rtt_async(tuple(c.inst for c, _, _ in to_probe))
+            to_probe = []
         if to_probe:
             results = parallel(lambda item: probe_egress_rtt(item[0]), to_probe)
-            rtt_dirty = False
+            rtt_updates = {}
             for (c, info, prev), r in zip(to_probe, results):
                 if r.get("ok"):
                     old = prev.get("warm_rtt_ms") if prev.get("ok") else None
                     if old and r.get("warm_rtt_ms") is not None:
                         r["warm_rtt_ms"] = int(0.5 * r["warm_rtt_ms"] + 0.5 * old)
                     rtt_cache[c.inst] = r
+                    rtt_updates[c.inst] = r
                     info["egress_rtt"] = r
-                    rtt_dirty = True
                 else:
                     # Keep prior good sample if any, record backoff timestamp so flaky nodes don't stall pick.
                     updated = dict(prev) if prev else {"ok": False}
                     updated["last_probe_ts"] = now
                     rtt_cache[c.inst] = updated
+                    rtt_updates[c.inst] = updated
                     info["egress_rtt"] = updated
-                    rtt_dirty = True
-            if rtt_dirty:
-                save_rtt_cache(rtt_cache)
+            if rtt_updates:
+                save_rtt_cache(rtt_updates)
 
     return {
         "timestamp": now,
@@ -866,14 +1093,33 @@ def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egre
     }
     p = c.probe
     if p:
-        tui_active = p["tui"] > 0 and p["age"] <= 20
+        n_worker = int(p.get("worker") or 0)
+        has_tool_child = bool(p.get("has_tool_child"))
+        worker_active = n_worker > 0 and (p["age"] <= WORKER_ACTIVE_SEC or has_tool_child)
+        tui_active = p["tui"] > 0 and (p["age"] <= UI_ACTIVE_SEC or has_tool_child)
+        repo_git_lock = bool(p.get("repo_git_lock"))
+        repo_active = (n_worker > 0 or p["tui"] > 0) and int(p.get("repo_recent_age", 999999)) <= REPO_QUIET_SEC
         info["tz"] = p["tz"]
         info["proxy_bridge_ok"] = p["proxy"]
-        info["active_claude_procs"] = p["print"] + (1 if tui_active else 0)
+        info["active_claude_procs"] = p["print"] + (1 if (worker_active or tui_active) else 0)
+        info["active_worker_procs"] = n_worker
         info["idle_tui_procs"] = 0 if tui_active else p["tui"]
-        if not lock_active and (p["print"] > 0 or tui_active):
-            info["busy"] = True
-            info["busy_reason"] = "busy(cli)" if p["print"] > 0 else "busy(ui)"
+        if not lock_active:
+            if p["print"] > 0:
+                info["busy"] = True
+                info["busy_reason"] = "busy(cli)"
+            elif worker_active:
+                info["busy"] = True
+                info["busy_reason"] = "busy(worker)"
+            elif repo_git_lock:
+                info["busy"] = True
+                info["busy_reason"] = "busy(git_lock)"
+            elif repo_active:
+                info["busy"] = True
+                info["busy_reason"] = "busy(repo_active)"
+            elif tui_active:
+                info["busy"] = True
+                info["busy_reason"] = "busy(ui)"
         info["repos"] = p["repos"]
         info["claude_logged_in"] = p["auth"]["loggedIn"]
         info["claude_email"] = p["auth"]["email"]
@@ -912,7 +1158,9 @@ def dump(obj):
 def cmd_status(argv):
     check_egress = "--check-egress" in argv
     check_rtt = "--check-rtt" in argv
-    summary = collect(check_egress=check_egress, check_rtt=check_rtt, fresh="--fresh" in argv, deep="--deep" in argv)
+    # Text table never shows CPU -> skip 100ms CPU sampling sleep; --json keeps full payload.
+    summary = collect(want_cpu="--json" in argv, check_egress=check_egress, check_rtt=check_rtt,
+                      fresh="--fresh" in argv, deep="--deep" in argv)
     if "--json" in argv:
         dump(summary)
         return 0
@@ -960,23 +1208,63 @@ def mem_pct_num(s):
     return float(m.group(1)) if m else 0.0
 
 
-def rtt_penalty(inst, now, weight):
+def rtt_sample(inst, now):
+    """(warm_ms, cold_ms) of a fresh-enough sample, else None."""
     r = inst.get("egress_rtt") or {}
-    if not r.get("ok") or now - int(r.get("ts") or 0) > RTT_STALE_SEC:
+    if not r.get("ok") or r.get("warm_rtt_ms") is None or now - int(r.get("ts") or 0) > RTT_STALE_SEC:
+        return None
+    return float(r.get("warm_rtt_ms") or 0), float(r.get("cold_tls_ms") or 0)
+
+
+def rtt_penalty(inst, now, weight):
+    """Legacy absolute curve (kept for V2 callers/tests)."""
+    smp = rtt_sample(inst, now)
+    if smp is None:
         return 0.0, None
-    warm = float(r.get("warm_rtt_ms") or 0)
-    cold = float(r.get("cold_tls_ms") or 0)
+    warm, cold = smp
     pen = max(0.0, (warm - RTT_BASE_MS) / 10.0) + max(0.0, (cold - 3 * RTT_BASE_MS) / 100.0)
     return round(min(RTT_CAP, pen) * weight, 2), int(warm)
 
 
+def rtt_penalties(eligible, now, mode):
+    """Penalty RELATIVE to the fastest eligible node.
+    Keeps the fastest node at 0 and scales the gap per mode. Unprobed nodes use a
+    pessimistic prior in interactive mode and mean gap in batch mode."""
+    w = PICK_MODES.get(mode, PICK_MODES["interactive"])
+    samples = {i["instance"]: rtt_sample(i, now) for i in eligible}
+    known = [v for v in samples.values() if v is not None]
+    if not known:
+        return {k: (0.0, None) for k in samples}
+    best_w = min(v[0] for v in known)
+    best_c = min(v[1] for v in known)
+    gaps = {k: max(0.0, v[0] - best_w) / 10.0 + max(0.0, v[1] - best_c) / 100.0
+            for k, v in samples.items() if v is not None}
+    if mode == "interactive":
+        try:
+            prior = float(os.environ.get("ORCA_RTT_UNKNOWN_MS", "460"))
+        except ValueError:
+            prior = 460.0
+        unknown_gap = max(max(gaps.values()), max(0.0, prior - best_w) / 10.0)
+    else:
+        unknown_gap = sum(gaps.values()) / len(gaps)
+    out = {}
+    for k, v in samples.items():
+        gap = gaps.get(k, unknown_gap)
+        out[k] = (round(min(w["rtt_cap"], gap * w["rtt_k"]), 2), int(v[0]) if v else None)
+    return out
+
+
 def select(data, repo, exclude_raw, prefer_raw, mode="interactive"):
-    """Scoring rules: original affinity/quota/LRU/memory + Node-4 mode-aware RTT weighting."""
+    """Scoring rules: original affinity/quota/LRU/memory + V2.1 mode-aware relative RTT weighting."""
     now = int(data.get("timestamp") or time.time())
     mode = (mode or "interactive").strip() or "interactive"
-    rtt_weight = {"interactive": 1.0, "batch": 0.25}.get(mode, 1.0)
+    if mode not in PICK_MODES:
+        mode = "interactive"
+    weights = PICK_MODES[mode]
     excludes = {norm(i) for i in exclude_raw.split(",") if norm(i)}
     prefer = norm(prefer_raw)
+    eligible = [i for i in data.get("instances", []) if i["eligible"] and i["instance"] not in excludes]
+    pens = rtt_penalties(eligible, now, mode)
     candidates, rejected, earliest_resume = [], [], None
     for inst in data.get("instances", []):
         name = inst["instance"]
@@ -1019,10 +1307,10 @@ def select(data, repo, exclude_raw, prefer_raw, mode="interactive"):
             score += 25.0
             notes.append("preferred")
         if fh_pct > 0:
-            score -= round(fh_pct * 0.8, 2)
+            score -= round(fh_pct * weights["fh_w"], 2)
             notes.append("5h={}pct".format(int(round(fh_pct))))
         if sd_pct > 0:
-            score -= round(sd_pct * 0.3, 2)
+            score -= round(sd_pct * weights["sd_w"], 2)
             notes.append("7d={}pct".format(int(round(sd_pct))))
         if last_used == 0:
             score += 10.0
@@ -1035,10 +1323,10 @@ def select(data, repo, exclude_raw, prefer_raw, mode="interactive"):
         if inst.get("in_warmup"):
             score -= 50.0
             notes.append("in_48h_warmup")
-        pen, warm_ms = rtt_penalty(inst, now, rtt_weight)
+        pen, warm_ms = pens.get(name, (0.0, None))
         if pen > 0:
             score -= pen
-            notes.append("rtt={}ms(-{})".format(warm_ms, pen))
+            notes.append("rtt={}(-{})".format("{}ms".format(warm_ms) if warm_ms is not None else "unknown", pen))
         score -= round(mem_pct_num(inst.get("mem_pct")) * 0.3, 2)
         candidates.append({
             "instance": name,
@@ -1071,8 +1359,20 @@ def cmd_pick(argv):
     repo, exclude, prefer, json_mode, fresh, deep = argv[:6]
     mode = argv[6] if len(argv) > 6 else "interactive"
     check_rtt = (argv[7] == "1") if len(argv) > 7 else True
-    data = collect(want_cpu=False, check_rtt=check_rtt, fresh=fresh == "1", deep=deep == "1")
+    # V2.1: Never block a pick on egress probes (unless --fresh asks for it).
+    pending = []
+    use_async = fresh != "1" and os.environ.get("ORCA_RTT_ASYNC", "1") == "1"
+    data = collect(
+        want_cpu=False,
+        check_rtt=check_rtt,
+        fresh=fresh == "1",
+        deep=deep == "1",
+        rtt_async=pending.extend if use_async else False,
+        target_repo=repo.strip(),
+    )
     res = select(data, repo.strip(), exclude.strip(), prefer.strip(), mode=mode)
+    if pending:
+        spawn_rtt_refresh(skip=[(res.get("selected") or {}).get("instance", "")])
     if json_mode == "1":
         dump(res)
     elif not res["ok"]:

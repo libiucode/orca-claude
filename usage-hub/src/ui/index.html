@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>UsageHub 用量总账</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23171614'/%3E%3Crect x='6' y='18' width='5' height='8' rx='1' fill='%23b5742c'/%3E%3Crect x='13.5' y='12' width='5' height='14' rx='1' fill='%232e7d62'/%3E%3Crect x='21' y='6' width='5' height='20' rx='1' fill='%233d63dd'/%3E%3C/svg%3E" />
+  <script>
+    // Apply saved theme before first paint to avoid a flash.
+    try {
+      var t = localStorage.getItem("cuh.theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/ui/styles.css" />
+  <script type="module" src="/ui/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <!-- Login -->
+  <section id="loginView" class="login" hidden aria-labelledby="loginTitle">
+    <form id="loginForm" class="login-form" novalidate>
+      <h1 id="loginTitle" class="wordmark">UsageHub</h1>
+      <p class="login-lede">你的多模型用量与成本总账。输入访问密钥后查看。</p>
+      <label for="tokenInput">访问密钥</label>
+      <input id="tokenInput" type="password" autocomplete="current-password" required spellcheck="false" />
+      <p class="hint">服务端的 DASHBOARD_TOKEN，未单独设置时与 INGEST_TOKEN 相同。</p>
+      <button type="submit" class="btn btn-ink">登录</button>
+      <p id="loginError" class="form-error" role="alert"></p>
+    </form>
+  </section>
+
+  <!-- App -->
+  <div id="appView" class="app" hidden>
+    <header class="masthead">
+      <div class="masthead-id">
+        <h1 class="wordmark">UsageHub</h1>
+        <p id="syncLine" class="sync-line" aria-live="polite">正在加载…</p>
+      </div>
+      <div class="masthead-actions">
+        <button id="themeBtn" type="button" class="btn btn-quiet" aria-label="切换深浅主题">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M10 2.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm0 1.5v12a6 6 0 0 1 0-12Z" fill="currentColor"/></svg>
+          <span id="themeLabel">深色</span>
+        </button>
+        <button id="logoutBtn" type="button" class="btn btn-quiet">退出</button>
+      </div>
+    </header>
+
+    <nav class="controls" aria-label="筛选与操作">
+      <div class="control-group" role="radiogroup" aria-label="厂商" id="providerSeg"></div>
+      <label class="select-wrap">
+        <span class="visually-hidden">客户端来源</span>
+        <select id="clientSelect" aria-label="客户端来源"><option value="">全部客户端</option></select>
+      </label>
+      <div class="control-group" role="radiogroup" aria-label="时间范围" id="rangeSeg"></div>
+      <div class="control-group control-group-tight" role="radiogroup" aria-label="币种" id="currencySeg"></div>
+      <div class="controls-end">
+        <button id="refreshBtn" type="button" class="btn btn-line">
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.76-4.24M16 3.5V7h-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          刷新
+        </button>
+        <a id="exportCsv" class="btn btn-line" href="/api/v1/export.csv" download>导出 CSV</a>
+        <a id="exportJson" class="btn btn-line" href="/api/v1/export.json" download>导出 JSON</a>
+      </div>
+    </nav>
+
+    <main id="main" tabindex="-1">
+      <p id="errorBanner" class="banner" role="alert" hidden></p>
+
+      <!-- Hero: the ledger strip -->
+      <section class="ledger" aria-labelledby="ledgerTitle">
+        <div class="ledger-head">
+          <div>
+            <h2 id="ledgerTitle" class="ledger-title">今天花费</h2>
+            <p class="ledger-total" id="totalCost" aria-live="polite">
+              <span class="cur"></span><span class="int">—</span><span class="dec"></span>
+            </p>
+            <p class="ledger-alt" id="totalCostAlt"></p>
+          </div>
+          <dl class="ledger-facts">
+            <div><dt>Token 总量</dt><dd id="totalTokens">—</dd></div>
+            <div><dt>请求数</dt><dd id="totalRequests">—</dd></div>
+            <div><dt>缓存命中</dt><dd id="cacheHit">—</dd></div>
+          </dl>
+        </div>
+
+        <div class="strip-block">
+          <div class="strip-caption">
+            <span>按厂商拆分</span>
+            <div class="mini-seg" role="radiogroup" aria-label="拆分口径" id="stripMetricSeg"></div>
+          </div>
+          <div class="strip strip-cost" id="providerStrip" role="img" aria-label="各厂商占比"></div>
+          <ul class="strip-legend" id="providerLegend"></ul>
+        </div>
+
+        <div class="strip-block strip-block-thin">
+          <div class="strip-caption"><span>Token 构成</span></div>
+          <div class="strip strip-thin" id="tokenStrip" role="img" aria-label="Token 构成"></div>
+          <ul class="strip-legend strip-legend-tokens" id="tokenLegend"></ul>
+        </div>
+      </section>
+
+      <div class="split">
+        <!-- Trend -->
+        <section class="panel trend" aria-labelledby="trendTitle">
+          <header class="panel-head">
+            <h2 id="trendTitle">每日走势</h2>
+            <div class="mini-seg" role="radiogroup" aria-label="图表口径" id="chartMetricSeg"></div>
+          </header>
+          <div class="chart-wrap" id="chartWrap">
+            <svg id="trendChart" class="chart" role="img" aria-label="按厂商堆叠的每日走势图" aria-describedby="chartHelp" tabindex="0"></svg>
+            <div id="chartTip" class="chart-tip" aria-live="polite" hidden></div>
+          </div>
+          <ul class="chart-legend" id="chartLegend"></ul>
+          <p id="chartHelp" class="visually-hidden">悬停或聚焦图表后用左右方向键查看每天的厂商明细。</p>
+        </section>
+
+        <!-- All callable account quotas -->
+        <section class="panel fleet" aria-labelledby="fleetTitle">
+          <header class="panel-head quota-head">
+            <div>
+              <h2 id="fleetTitle">全部可调用账号额度</h2>
+              <p class="fleet-sub" id="fleetSub">美服集群、本机 Orca 账号与网关的实时窗口</p>
+            </div>
+            <button id="quotaRefreshBtn" type="button" class="btn btn-ink btn-sm" aria-describedby="quotaFeedback">
+              <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.76-4.24M16 3.5V7h-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span id="quotaRefreshLabel">刷新额度</span>
+            </button>
+          </header>
+          <dl class="quota-tally" id="quotaTally"></dl>
+          <p class="quota-feedback" id="quotaFeedback" role="status" aria-live="polite"></p>
+          <div class="quota-groups" id="fleetList"></div>
+        </section>
+      </div>
+
+      <!-- Drilldown -->
+      <section class="panel drill" aria-labelledby="drillTitle">
+        <header class="panel-head">
+          <h2 id="drillTitle" class="visually-hidden">明细</h2>
+          <div class="tabs" role="tablist" aria-label="明细维度" id="drillTabs"></div>
+        </header>
+        <div id="drillPanel" role="tabpanel" tabindex="0" class="drill-body"></div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <p>只统计用量元数据，不保存对话内容。费用按公开价目折算，人民币按 <span id="fxRate">7.25</span> 汇率换算。</p>
+    </footer>
+  </div>
+</body>
+</html>

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-STATE_FILE="/opt/orca-fleet/state/cooldowns.json"
+umask 077
+STATE_FILE="${FLEET_COOLDOWNS_FILE:-/opt/orca-fleet/state/cooldowns.json}"
 mkdir -p "$(dirname "$STATE_FILE")"
-[ -f "$STATE_FILE" ] || echo "{}" > "$STATE_FILE"
 
 CMD="${1:-list}"
 shift || true
 
 python3 - "$STATE_FILE" "$CMD" "$@" <<'PY'
-import sys, os, json, time, fcntl, pathlib
+import sys, os, json, time, fcntl, pathlib, tempfile
 from datetime import datetime, timezone
 
 state_path = pathlib.Path(sys.argv[1])
@@ -28,18 +28,45 @@ def iso(ts):
 
 now = int(time.time())
 
-with open(str(lock_path), "w") as lf:
-    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+try:
     try:
-        data = json.loads(state_path.read_text() or "{}")
+        os.fchmod(lfd, 0o600)
+    except OSError:
+        pass
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    try:
+        data = json.loads(state_path.read_text() or "{}") if state_path.exists() else {}
     except Exception:
         data = {}
 
     def save():
-        tmp = state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-        os.chmod(str(tmp), 0o600)
-        os.replace(str(tmp), str(state_path))
+        fd, tmp = tempfile.mkstemp(prefix=".cooldowns.", suffix=".tmp", dir=str(state_path.parent))
+        try:
+            mode = 0o640 if os.geteuid() == 0 else 0o600
+            os.fchmod(fd, mode)
+            if os.geteuid() == 0:
+                try:
+                    os.fchown(fd, 0, 1001)
+                except OSError:
+                    os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, str(state_path))
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     if cmd == "set":
         if len(args) < 2:
@@ -134,4 +161,10 @@ with open(str(lock_path), "w") as lf:
         print(json.dumps(out, indent=2, ensure_ascii=False))
     else:
         raise SystemExit("Unknown command: " + cmd)
+finally:
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lfd)
 PY

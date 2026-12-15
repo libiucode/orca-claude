@@ -28,15 +28,18 @@ Node-3 runtime/streaming revision (proposals/node3-runtime-streaming):
 
 import argparse
 import datetime
+import errno
 import fcntl
 import json
 import os
 import pathlib
 import random
 import re
+import signal
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -50,6 +53,40 @@ BIN_DIR = pathlib.Path(os.environ.get("FLEET_BIN_DIR") or "/opt/orca-fleet/bin")
 
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 PID_MARKER = "__FLEET_PID__="
+
+_REDACT_RULES = [
+    # URLs with embedded user:pass@host
+    (re.compile(r"\b((?:https?|socks5h?|socks4a?|ftp|ssh|wss?)://)[^\s/@:\"'`]+:[^\s/@\"'`]+@", re.I), r"\1<REDACTED>@"),
+    # Sensitive HTTP headers & Bearer tokens
+    (re.compile(r"\b((?:Authorization\s*[:=]\s*(?:Bearer\s+|Basic\s+)?|(?:X-Refresh-Secret|X-Usage-Token)\s*[:=]\s*))[^\s\"',;\}]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\b(Bearer\s+)[^\s\"',;\}]+", re.I), r"\1<REDACTED>"),
+    # Provider / OAuth / JWT tokens
+    (re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|xox[abp]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"), "<REDACTED>"),
+    # Key-value secrets
+    (re.compile(r"\b((?:access_token|refresh_token|oauth_token|api[_-]?key|refresh_secret|password|passwd|EGRESS_PROXY_URL)\s*[:=]\s*[\"']?)[^\s\"',;\}]+", re.I), r"\1<REDACTED>"),
+]
+
+
+def redact_secrets(text, max_len=0):
+    """Strip credentials, tokens, headers, and URL userinfo from logs/errors/records."""
+    if text is None:
+        return ""
+    s = str(text)
+    for rx, repl in _REDACT_RULES:
+        s = rx.sub(repl, s)
+    return s[:max_len] if max_len and len(s) > max_len else s
+
+
+class InterruptedBySignal(BaseException):
+    """Raised on SIGTERM/SIGHUP/SIGINT so try/finally cleanup always kills child PIDs before unlocking."""
+
+    def __init__(self, signum):
+        self.signum = int(signum)
+        try:
+            self.sig_name = signal.Signals(self.signum).name
+        except Exception:
+            self.sig_name = "SIG{}".format(self.signum)
+        super().__init__(self.sig_name)
 
 RATE_LIMIT_PATTERNS = [
     r"5[- ]hour\s+limit",
@@ -77,13 +114,15 @@ class Progress:
     --quiet suppresses stages/heartbeats but NOT an explicitly requested --stream.
     """
 
-    def __init__(self, quiet=False, fmt="text", stream=False, run_id="", t0=None, out=None):
+    def __init__(self, quiet=False, fmt="text", stream=False, run_id="", t0=None, out=None, on_pipe_broken=None):
         self.quiet = quiet
         self.fmt = fmt
         self.stream = stream
         self.run_id = run_id
         self.t0 = t0 if t0 is not None else time.time()
         self.out = out or sys.stderr
+        self.on_pipe_broken = on_pipe_broken
+        self.pipe_broken = False
         self._lock = threading.Lock()
         self._mid_line = False
 
@@ -91,26 +130,47 @@ class Progress:
         return time.time() - self.t0
 
     def _write(self, s):
+        broken_cb = None
         with self._lock:
+            if self.pipe_broken:
+                return
             try:
                 self.out.write(s)
                 self.out.flush()
+            except BrokenPipeError:
+                self.pipe_broken = True
+                broken_cb = self.on_pipe_broken
+            except OSError as e:
+                if getattr(e, "errno", None) == errno.EPIPE:
+                    self.pipe_broken = True
+                    broken_cb = self.on_pipe_broken
+            except Exception:
+                pass
+        if broken_cb:
+            try:
+                broken_cb()
             except Exception:
                 pass
 
     def stage(self, name, msg="", **kv):
         if self.quiet:
             return
+        safe_msg = redact_secrets(msg) if msg else ""
+        safe_kv = {
+            k: (redact_secrets(v) if isinstance(v, str) else v)
+            for k, v in kv.items()
+            if v is not None
+        }
         if self.fmt == "ndjson":
             rec = {"ev": "stage", "stage": name, "t": round(self.elapsed(), 3), "run_id": self.run_id}
-            if msg:
-                rec["msg"] = msg
-            rec.update({k: v for k, v in kv.items() if v is not None})
+            if safe_msg:
+                rec["msg"] = safe_msg
+            rec.update(safe_kv)
             self._write(json.dumps(rec, ensure_ascii=False) + "\n")
             return
-        extras = " ".join("{}={}".format(k, v) for k, v in kv.items() if v is not None and v != "")
+        extras = " ".join("{}={}".format(k, v) for k, v in safe_kv.items() if v != "")
         line = "[fleet-run +{:.1f}s] {}{}{}\n".format(
-            self.elapsed(), name, (" " + msg) if msg else "", (" " + extras) if extras else ""
+            self.elapsed(), name, (" " + safe_msg) if safe_msg else "", (" " + extras) if extras else ""
         )
         prefix = "\n" if self._mid_line else ""
         self._mid_line = False
@@ -153,22 +213,70 @@ def make_run_id():
     return "run-{}-{}".format(ts, rnd)
 
 
+EXEC_ENV_SCRUB = ("EGRESS_PROXY_URL=",)
+
+
+def scrub_exec_argv(cmd):
+    """Insert `-e EGRESS_PROXY_URL=` right after `docker exec` (idempotent)."""
+    cmd = list(cmd)
+    if len(cmd) >= 2 and cmd[0] == "docker" and cmd[1] == "exec":
+        extra = []
+        for kv in EXEC_ENV_SCRUB:
+            if kv not in cmd:
+                extra += ["-e", kv]
+        cmd = cmd[:2] + extra + cmd[2:]
+    return cmd
+
+
+def atomic_write_text(path, text, mode=0o600, uid=None, gid=None):
+    """Symlink-safe atomic write via mkstemp (O_CREAT|O_EXCL) + fd-level fchmod/fchown + fsync + replace."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".{}.".format(path.name), suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        if uid is not None or gid is not None:
+            try:
+                os.fchown(fd, -1 if uid is None else uid, -1 if gid is None else gid)
+            except (PermissionError, OSError):
+                pass  # non-root offline tests; production runs as root
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(path))
+        tmp = None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def run_cmd(cmd, input_text=None, timeout=60, env=None):
-    return subprocess.run(
-        cmd,
-        input=input_text,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
+    cmd = scrub_exec_argv(cmd)
+    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, env=env)
+    if input_text is None:
+        kw["stdin"] = subprocess.DEVNULL
+    else:
+        kw["input"] = input_text
+    return subprocess.run(cmd, **kw)
 
 
 def log_err(msg, quiet=False):
     if not quiet:
-        sys.stderr.write("[fleet-run] {}\n".format(msg))
-        sys.stderr.flush()
+        try:
+            sys.stderr.write("[fleet-run] {}\n".format(redact_secrets(msg)))
+            sys.stderr.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
 
 class InstanceLock:
@@ -211,8 +319,13 @@ class InstanceLock:
 def update_quota_state(inst, rate_limit_info=None, touch_last_used=False):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
-    with open(str(QUOTA_LOCK), "w") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    lfd = os.open(str(QUOTA_LOCK), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            os.fchmod(lfd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lfd, fcntl.LOCK_EX)
         try:
             data = json.loads(QUOTA_FILE.read_text() or "{}") if QUOTA_FILE.exists() else {}
         except Exception:
@@ -250,15 +363,20 @@ def update_quota_state(inst, rate_limit_info=None, touch_last_used=False):
                     entry["seven_day_status"] = str(rate_limit_info["status"])
             entry["updated_at"] = now
         data[inst] = entry
-        tmp = QUOTA_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-        try:
-            os.chown(str(tmp), 0, 1001)
-        except PermissionError:
-            pass  # only reachable in non-root offline tests; production runs as root
-        os.chmod(str(tmp), 0o640)
-        os.replace(str(tmp), str(QUOTA_FILE))
+        atomic_write_text(
+            QUOTA_FILE,
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            mode=0o640,
+            uid=0,
+            gid=1001,
+        )
         return entry
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lfd)
 
 
 def parse_reset_timestamp(text, container_tz, now):
@@ -416,7 +534,7 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
             "failover": True,
             "cooldown_until": until_ts,
             "cooldown_reason": st,
-            "detail": (combined[:300] or st),
+            "detail": (redact_secrets(combined, 300) or st),
         }
 
     # 2. Upstream overload / transient network/proxy blip
@@ -441,7 +559,7 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
             "failover": True,
             "cooldown_until": now + 5 * 60,
             "cooldown_reason": "overloaded_transient",
-            "detail": (combined[:300] or "overloaded_transient"),
+            "detail": (redact_secrets(combined, 300) or "overloaded_transient"),
         }
 
     # 3. Auth / account suspended
@@ -460,7 +578,7 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
             "failover": True,
             "cooldown_until": now + 12 * 3600,
             "cooldown_reason": "auth_error_check_account",
-            "detail": (combined[:300] or "auth_or_ban"),
+            "detail": (redact_secrets(combined, 300) or "auth_or_ban"),
         }
 
     # 4. Non-retryable CLI / task error
@@ -469,7 +587,7 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
         "failover": False,
         "cooldown_until": 0,
         "cooldown_reason": "",
-        "detail": (combined[:400] or "exit_code={}".format(returncode)),
+        "detail": (redact_secrets(combined, 400) or "exit_code={}".format(returncode)),
     }
 
 
@@ -487,7 +605,7 @@ def pick_instance(repo, excludes, prefer, pick_mode=""):
     try:
         data = json.loads(p.stdout)
     except Exception:
-        return None, {"ok": False, "error": "pick_parse_failed", "raw": p.stdout[:300], "stderr": p.stderr[:300]}
+        return None, {"ok": False, "error": "pick_parse_failed", "raw": redact_secrets(p.stdout, 300), "stderr": redact_secrets(p.stderr, 300)}
     if p.returncode != 0 or not data.get("ok"):
         return None, data
     return data["selected"], data
@@ -499,7 +617,8 @@ def init_relay_bare(repo):
     if not relay_bare_host.exists():
         run_cmd(["git", "init", "--bare", str(relay_bare_host)], timeout=15)
         run_cmd(["git", "--git-dir", str(relay_bare_host), "symbolic-ref", "HEAD", "refs/heads/fleet/latest"], timeout=10)
-        run_cmd(["chown", "-R", "1001:1001", str(relay_bare_host)], timeout=15)
+        # -P -h: never dereference symlinks planted in shared relay dir.
+        run_cmd(["chown", "-R", "-P", "-h", "1001:1001", str(relay_bare_host)], timeout=15)
     return relay_bare_host
 
 
@@ -507,14 +626,13 @@ def write_sync_meta(repo, meta):
     try:
         RELAY_HOST_DIR.mkdir(parents=True, exist_ok=True)
         meta_path = RELAY_HOST_DIR / "{}.sync.json".format(repo)
-        tmp = RELAY_HOST_DIR / "{}.sync.json.tmp".format(repo)
-        tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
-        try:
-            os.chown(str(tmp), 1001, 1001)
-        except PermissionError:
-            pass
-        os.chmod(str(tmp), 0o644)
-        os.replace(str(tmp), str(meta_path))
+        atomic_write_text(
+            meta_path,
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
+            mode=0o640,
+            uid=1001,
+            gid=1001,
+        )
     except Exception:
         pass
 
@@ -622,7 +740,7 @@ def ensure_repo_on_instance(inst, repo, git_url, quiet=False):
     present, tag = parse_prep_output(sp.stdout)
     if present:
         if sp.returncode != 0:
-            log_err("Pre-run sync warning on us-{}: {}".format(inst, (sp.stderr or "")[:180]), quiet)
+            log_err("Pre-run sync warning on us-{}: {}".format(inst, redact_secrets(sp.stderr, 180)), quiet)
             return True, repo_path, "already_present"
         if tag.startswith("SYNCED:"):
             log_err("Synced '{}' on us-{} to relay fleet/latest ({})".format(repo, inst, tag.split(":", 1)[1]), quiet)
@@ -677,19 +795,21 @@ fi
         )
         if p.returncode == 0:
             return True, repo_path, "cloned_from_relay"
-        return False, "", "Failed cloning from relay: {}".format(p.stderr[:200])
+        return False, "", "Failed cloning from relay: {}".format(redact_secrets(p.stderr, 200))
 
-    # 4. Clone from --git-url via container's isolated proxy
+    # 4. Clone from --git-url via container's isolated proxy (deliver URL on stdin, never argv)
     if git_url:
         log_err("Cloning '{}' from remote URL via us-{} isolated proxy".format(repo, inst), quiet)
         p = run_cmd(
-            ["docker", "exec", "-u", "coder", "-e", "GIT_URL={}".format(git_url), "-e", "REPO_PATH={}".format(repo_path),
-             cont, "bash", "-lc", 'unset EGRESS_PROXY_URL; mkdir -p /home/coder/workspaces && git clone "$GIT_URL" "$REPO_PATH"'],
+            ["docker", "exec", "-i", "-u", "coder", "-e", "REPO_PATH={}".format(repo_path), "-e", "GIT_TERMINAL_PROMPT=0",
+             cont, "bash", "-lc",
+             'unset EGRESS_PROXY_URL; IFS= read -r GIT_URL; mkdir -p /home/coder/workspaces && git clone -q "$GIT_URL" "$REPO_PATH"'],
+            input_text=git_url + "\n",
             timeout=180,
         )
         if p.returncode == 0:
             return True, repo_path, "cloned_from_url"
-        return False, "", "Failed cloning git_url: {}".format(p.stderr[:300])
+        return False, "", "Failed cloning git_url: {}".format(redact_secrets(p.stderr, 300))
 
     return False, "", "Repo '{}' not found in any container or /git-relay (run `us-claude push <dir>` or pass --git-url)".format(repo)
 
@@ -787,8 +907,9 @@ def sync_repo_to_relay(inst, repo, repo_path, run_id, quiet=False, no_latest=Fal
         timeout=90,
     )
     if p.returncode != 0:
-        log_err("Post-run relay sync warning on us-{}: {}".format(inst, p.stderr[:220]), quiet)
-        return {"synced": False, "error": p.stderr[:220]}
+        err_s = redact_secrets(p.stderr, 220)
+        log_err("Post-run relay sync warning on us-{}: {}".format(inst, err_s), quiet)
+        return {"synced": False, "error": err_s}
     info = parse_post_sync(p.stdout, run_id=run_id, no_latest=no_latest)
     if info is None or not info.get("synced"):
         return info
@@ -866,7 +987,7 @@ def describe_tool(blk):
         target = inp.get("file_path") or inp.get("path") or inp.get("command") or inp.get("pattern") or ""
     if not isinstance(target, str):
         target = ""
-    target = target.replace("\n", " ")
+    target = redact_secrets(target.replace("\n", " "))
     if len(target) > 60:
         target = target[:57] + "..."
     return "{}({})".format(tname, target) if target else tname
@@ -1073,24 +1194,48 @@ KILL_IN_CONTAINER = (
 
 def kill_attempt(proc, cont, pid_holder):
     """Stop the claude process INSIDE the container (TERM, then KILL after 3s), then the docker client."""
-    pid = pid_holder[0] if pid_holder else None
-    if pid:
+    # Shield synchronous kill cleanup from nested SIGINT/SIGTERM/SIGHUP so container PID
+    # is always terminated before flock is released.
+    saved = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                saved[sig] = signal.getsignal(sig)
+                signal.signal(sig, signal.SIG_IGN)
+            except Exception:
+                pass
+    try:
+        # If interrupted in the first milliseconds before stderr yielded __FLEET_PID__, wait briefly.
+        if pid_holder and pid_holder[0] is None and proc.poll() is None:
+            deadline = time.time() + 0.5
+            while pid_holder[0] is None and proc.poll() is None and time.time() < deadline:
+                time.sleep(0.02)
+        pid = pid_holder[0] if pid_holder else None
+        if pid:
+            try:
+                run_cmd(["docker", "exec", "-u", "coder", cont, "bash", "-c", KILL_IN_CONTAINER, "--", str(pid)], timeout=10)
+            except Exception:
+                pass
         try:
-            run_cmd(["docker", "exec", "-u", "coder", cont, "bash", "-c", KILL_IN_CONTAINER, "--", str(pid)], timeout=10)
+            proc.kill()
         except Exception:
             pass
-    try:
-        proc.kill()
-    except Exception:
-        pass
+    finally:
+        for sig, prev in saved.items():
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
 
 
 def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, timeout_sec, quiet=False,
                        progress=None, stream=False, heartbeat_sec=20, abort_grace_sec=3.0,
-                       retry_abort_after=4, first_event_timeout_sec=90, on_rate=None):
+                       retry_abort_after=4, first_event_timeout_sec=90, on_rate=None, stop_event=None):
     """
     Executes native `claude -p --output-format stream-json --verbose` inside orca-<inst>.
     Delivers prompt via stdin (zero shell injection risk). Streams progress live.
+    Synchronously terminates the in-container claude PID on timeout, abort, signal, or broken pipe
+    BEFORE returning (and therefore strictly before InstanceLock.release()).
     """
     cont = "orca-{}".format(inst)
     progress = progress or Progress(quiet=True)
@@ -1105,11 +1250,11 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
         claude_args.extend(["--effort", effort])
 
     # The wrapper prints its PID (== claude's PID after exec) on stderr so the engine can
-    # terminate the in-container process on abort/timeout. No secrets involved.
-    docker_cmd = [
+    # terminate the in-container process on abort/timeout/signal. No secrets involved.
+    docker_cmd = scrub_exec_argv([
         "docker", "exec", "-i", "-u", "coder", "-w", cwd, cont,
         "bash", "-lc", 'unset EGRESS_PROXY_URL; echo "{}$$" >&2; exec "$@"'.format(PID_MARKER), "--",
-    ] + claude_args
+    ] + claude_args)
 
     t_spawn = time.time()
     proc = subprocess.Popen(
@@ -1126,7 +1271,9 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
     pid_holder = [None]
     timed_out_flag = [False]
     abort_at = [None]
-    killed = [False]
+    kill_lock = threading.Lock()
+    kill_started = [False]
+    kill_done = threading.Event()
     done = threading.Event()
 
     state = StreamState(
@@ -1154,9 +1301,18 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
             pass
 
     def do_kill():
-        if not killed[0]:
-            killed[0] = True
-            kill_attempt(proc, cont, pid_holder)
+        should_run = False
+        with kill_lock:
+            if not kill_started[0]:
+                kill_started[0] = True
+                should_run = True
+        if should_run:
+            try:
+                kill_attempt(proc, cont, pid_holder)
+            finally:
+                kill_done.set()
+        else:
+            kill_done.wait(timeout=15)
 
     def monitor():
         deadline = t_spawn + timeout_sec
@@ -1164,6 +1320,9 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
         while not done.wait(0.25):
             now = time.time()
             if proc.poll() is not None:
+                continue
+            if (stop_event is not None and stop_event.is_set()) or progress.pipe_broken:
+                do_kill()
                 continue
             if now >= deadline:
                 timed_out_flag[0] = True
@@ -1195,25 +1354,43 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
     t_mon = threading.Thread(target=monitor, daemon=True)
     t_mon.start()
 
+    aborted_exc = False
     # Feed prompt safely via stdin and close stdin so claude -p begins immediately
     try:
         proc.stdin.write(prompt_text)
         proc.stdin.close()
-    except Exception:
+    except BaseException:
         pass
 
     try:
         for line in proc.stdout:
+            if (stop_event is not None and stop_event.is_set()) or progress.pipe_broken:
+                aborted_exc = True
+                do_kill()
+                raise BrokenPipeError("client disconnected")
             state.feed(line)
+    except BaseException:
+        aborted_exc = True
+        do_kill()
+        raise
     finally:
-        try:
-            proc.wait(timeout=15)
-        except Exception:
+        if aborted_exc or (stop_event is not None and stop_event.is_set()) or progress.pipe_broken:
             do_kill()
             try:
                 proc.wait(timeout=5)
             except Exception:
                 pass
+        else:
+            try:
+                proc.wait(timeout=15)
+            except BaseException:
+                do_kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            if kill_started[0]:
+                kill_done.wait(timeout=15)
         done.set()
         t_mon.join(timeout=2)
         t_err.join(timeout=5)
@@ -1225,12 +1402,12 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
     progress.end_text()
     t_end = time.time()
 
-    stderr_text = "".join(stderr_chunks).strip()
+    stderr_text = redact_secrets("".join(stderr_chunks).strip())
     if state.raw_non_json and not stderr_text:
-        stderr_text = "\n".join(state.raw_non_json[:10])
+        stderr_text = redact_secrets("\n".join(state.raw_non_json[:10]))
     extra = state.synthesized_stderr()
     if extra:
-        stderr_text = (stderr_text + "\n" + extra).strip()
+        stderr_text = redact_secrets((stderr_text + "\n" + extra).strip())
 
     return {
         "returncode": proc.returncode,
@@ -1280,9 +1457,12 @@ def build_continuation_prompt(original_prompt, prior_attempts, handoff_info):
 
 def save_run_record(record):
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(RUNS_DIR), 0o700)
+    except OSError:
+        pass
     path = RUNS_DIR / "{}.json".format(record["run_id"])
-    path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
-    os.chmod(str(path), 0o600)
+    atomic_write_text(path, json.dumps(record, indent=2, ensure_ascii=False) + "\n", mode=0o600)
     # Prune beyond latest 100 run logs
     files = sorted(RUNS_DIR.glob("run-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old in files[100:]:
@@ -1382,8 +1562,29 @@ def main(argv=None):
     t0 = time.time()
     started_at = int(t0)
     sim_map = parse_simulate_map(args.simulate_rate_limit)
-    progress = Progress(quiet=args.quiet, fmt=args.progress, stream=args.stream, run_id=run_id, t0=t0)
+    stop_event = threading.Event()
+    progress = Progress(
+        quiet=args.quiet,
+        fmt=args.progress,
+        stream=args.stream,
+        run_id=run_id,
+        t0=t0,
+        on_pipe_broken=stop_event.set,
+    )
     progress.stage("start", run_id, repo=args.repo or None, stream=("on" if args.stream else None))
+
+    saved_handlers = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(signum, _frame):
+            stop_event.set()
+            raise InterruptedBySignal(signum)
+
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            try:
+                saved_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+            except Exception:
+                pass
 
     excludes = set()
     if args.exclude:
@@ -1398,295 +1599,337 @@ def main(argv=None):
     final_result = None
     preselected = None        # successor chosen during the previous fail-over (reused, saves one fleet-pick)
     preselected_data = None   # its pick payload (used directly when nobody is left)
+    interrupted_code = None
 
     max_attempts = max(1, args.max_attempts)
     pick_guard = 0
-    while len(attempts) < max_attempts and pick_guard < max_attempts + 10:
-        pick_guard += 1
-        attempt_no = len(attempts) + 1
-        timings = {}
-        # 1. Pick best eligible idle container
-        t_pick = time.time()
-        if preselected is not None or preselected_data is not None:
-            selected, pick_data = preselected, (preselected_data or {})
-            preselected, preselected_data = None, None
-            reused = True
-        else:
-            selected, pick_data = pick_instance(args.repo, excludes, next_prefer, pick_mode=args.pick_mode)
-            reused = False
-        next_prefer = ""
-        timings["pick"] = _ms(time.time() - t_pick)
-        if selected:
-            progress.stage("pick", "-> {}".format(selected.get("env_name")), ms=timings["pick"],
-                           score=selected.get("score"), reused=("yes" if reused else None))
-        if not selected:
-            earliest = pick_data.get("earliest_resume_at")
-            progress.stage("pick", "no eligible account", ms=timings["pick"])
-            final_result = {
-                "ok": False,
-                "run_id": run_id,
-                "error": "all_accounts_exhausted",
-                "attempts": attempts,
-                "failovers": max(0, len(attempts) - 1),
-                "rejected": pick_data.get("rejected", []),
-                "earliest_resume_at": earliest,
-                "earliest_resume_iso": utc_iso(earliest) if earliest else None,
-                "duration_sec": int(time.time()) - started_at,
-            }
-            break
-
-        inst = selected["instance"]
-        env_name = selected["env_name"]
-        email = selected["email"]
-        container_tz = selected.get("tz") or "UTC"
-
-        # 2. Acquire atomic per-account lock (strictly 1 concurrent session per Claude account)
-        lock = InstanceLock(inst, run_id)
-        if not lock.acquire():
-            log_err("us-{} busy (lock contested), trying next candidate...".format(inst), args.quiet)
-            excludes.add(inst)
-            continue
-        progress.stage("lock", "acquired us-{}".format(inst))
-
-        try:
-            # 3. Ensure target repo / workspace ready
-            t_repo = time.time()
-            ok_repo, cwd, repo_msg = ensure_repo_on_instance(inst, args.repo, args.git_url, quiet=args.quiet)
-            timings["repo_prep"] = _ms(time.time() - t_repo)
-            if args.repo:
-                progress.stage("git_align", repo_msg if ok_repo else "failed", ms=timings["repo_prep"])
-            if not ok_repo:
+    try:
+        while len(attempts) < max_attempts and pick_guard < max_attempts + 10:
+            pick_guard += 1
+            attempt_no = len(attempts) + 1
+            timings = {}
+            # 1. Pick best eligible idle container
+            t_pick = time.time()
+            if preselected is not None or preselected_data is not None:
+                selected, pick_data = preselected, (preselected_data or {})
+                preselected, preselected_data = None, None
+                reused = True
+            else:
+                selected, pick_data = pick_instance(args.repo, excludes, next_prefer, pick_mode=args.pick_mode)
+                reused = False
+            next_prefer = ""
+            timings["pick"] = _ms(time.time() - t_pick)
+            if selected:
+                progress.stage("pick", "-> {}".format(selected.get("env_name")), ms=timings["pick"],
+                               score=selected.get("score"), reused=("yes" if reused else None))
+            if not selected:
+                earliest = pick_data.get("earliest_resume_at")
+                progress.stage("pick", "no eligible account", ms=timings["pick"])
                 final_result = {
                     "ok": False,
                     "run_id": run_id,
-                    "error": "repo_prepare_failed",
-                    "detail": repo_msg,
-                    "instance": env_name,
+                    "error": "all_accounts_exhausted",
                     "attempts": attempts,
                     "failovers": max(0, len(attempts) - 1),
+                    "rejected": pick_data.get("rejected", []),
+                    "earliest_resume_at": earliest,
+                    "earliest_resume_iso": utc_iso(earliest) if earliest else None,
                     "duration_sec": int(time.time()) - started_at,
                 }
                 break
 
-            effective_prompt = (
-                prompt_text
-                if not attempts
-                else build_continuation_prompt(prompt_text, attempts, last_handoff)
-            )
+            inst = selected["instance"]
+            env_name = selected["env_name"]
+            email = selected["email"]
+            container_tz = selected.get("tz") or "UTC"
 
-            log_err(
-                "attempt {}/{} -> {} ({}, score={}, cwd={})".format(
-                    attempt_no, args.max_attempts, env_name, email, selected.get("score"), cwd
-                ),
-                args.quiet,
-            )
+            # 2. Acquire atomic per-account lock (strictly 1 concurrent session per Claude account)
+            lock = InstanceLock(inst, run_id)
+            if not lock.acquire():
+                log_err("us-{} busy (lock contested), trying next candidate...".format(inst), args.quiet)
+                excludes.add(inst)
+                continue
+            progress.stage("lock", "acquired us-{}".format(inst))
 
-            att_start = int(time.time())
-            update_quota_state(inst, touch_last_used=True)
-
-            # 4. Run native Claude CLI inside the isolated container (or controlled test simulation)
-            if inst in sim_map:
-                sim_msg = sim_map[inst]
-                log_err("[SIMULATE] injecting rate limit on {}: {}".format(env_name, sim_msg), args.quiet)
-                exec_res = {
-                    "returncode": 1,
-                    "timed_out": False,
-                    "result_ev": {"is_error": True, "result": sim_msg, "api_error_status": 429, "subtype": "error_rate_limit"},
-                    "rate_ev": None,
-                    "assistant_texts": ["[simulated partial work before 5h rate limit]"],
-                    "tools_used": ["SimulatedWork"],
-                    "model": args.model or "simulated",
-                    "stderr": sim_msg,
-                    "abort_reason": None,
-                    "timings_ms": {},
-                }
-            else:
-                exec_res = run_claude_attempt(
-                    inst=inst,
-                    cwd=cwd,
-                    prompt_text=effective_prompt,
-                    model=args.model,
-                    effort=args.effort,
-                    permission_mode=args.permission_mode,
-                    timeout_sec=args.timeout_sec,
-                    quiet=args.quiet,
-                    progress=progress,
-                    stream=args.stream,
-                    heartbeat_sec=args.heartbeat_sec,
-                    abort_grace_sec=args.abort_grace_sec,
-                    retry_abort_after=args.retry_abort_after,
-                    first_event_timeout_sec=args.first_event_timeout_sec,
-                    on_rate=lambda rli, _i=inst: update_quota_state(_i, rli, touch_last_used=True),
-                )
-            timings.update({k: v for k, v in (exec_res.get("timings_ms") or {}).items() if v is not None})
-
-            now = int(time.time())
-            verdict = classify_outcome(
-                returncode=exec_res["returncode"],
-                result_ev=exec_res["result_ev"],
-                rate_ev=exec_res["rate_ev"],
-                stderr_text=exec_res["stderr"],
-                timed_out=exec_res["timed_out"],
-                container_tz=container_tz,
-                now=now,
-            )
-            progress.stage("claude_done", verdict["status"], ms=timings.get("claude_total"),
-                           ttfb_ms=timings.get("ttfb"), abort=exec_res.get("abort_reason"))
-
-            res_ev = exec_res["result_ev"] or {}
-            partial_text = "\n".join(exec_res["assistant_texts"]).strip()
-            att_record = {
-                "attempt": attempt_no,
-                "instance": inst,
-                "env_name": env_name,
-                "email": email,
-                "model": exec_res["model"],
-                "cwd": cwd,
-                "duration_sec": now - att_start,
-                "num_turns": res_ev.get("num_turns"),
-                "cost_usd": res_ev.get("total_cost_usd"),
-                "status": verdict["status"],
-                "detail": verdict["detail"],
-                "tools_used": exec_res["tools_used"][-15:],
-                "partial_text": partial_text[-2500:] if verdict["status"] != "success" else "",
-                "cooldown_until_iso": utc_iso(verdict["cooldown_until"]) if verdict["cooldown_until"] else None,
-                "abort_reason": exec_res.get("abort_reason"),
-                "timings_ms": timings,
-            }
-
-            # Proactive soft-drain: if succeeded but 5H utilization >= 98%, mark cooldown for NEXT runs
-            if verdict["status"] == "success":
-                q_after = update_quota_state(inst, touch_last_used=True)
-                fh_pct = q_after.get("five_hour_pct")
-                fh_reset = int(q_after.get("five_hour_resets_at") or 0)
-                if fh_pct is not None and fh_pct >= 98.0 and fh_reset > now:
-                    set_cooldown_until(inst, fh_reset + 60, "quota_near_limit_5h")
-                    att_record["proactive_cooldown_iso"] = utc_iso(fh_reset + 60)
-
-                # Closed-loop post-run sync: push any new commits / uncommitted edits to /git-relay
-                t_sync = time.time()
-                relay_sync = (
-                    sync_repo_to_relay(inst, args.repo, cwd, run_id, quiet=args.quiet, no_latest=args.no_latest)
-                    if args.repo else None
-                )
+            try:
+                # 3. Ensure target repo / workspace ready
+                t_repo = time.time()
+                ok_repo, cwd, repo_msg = ensure_repo_on_instance(inst, args.repo, args.git_url, quiet=args.quiet)
+                timings["repo_prep"] = _ms(time.time() - t_repo)
                 if args.repo:
-                    timings["post_sync"] = _ms(time.time() - t_sync)
-                    progress.stage("relay_push", "changed" if (relay_sync or {}).get("changed") else "no-op",
-                                   ms=timings["post_sync"], sha=(relay_sync or {}).get("sha"))
+                    progress.stage("git_align", repo_msg if ok_repo else "failed", ms=timings["repo_prep"])
+                if not ok_repo:
+                    final_result = {
+                        "ok": False,
+                        "run_id": run_id,
+                        "error": "repo_prepare_failed",
+                        "detail": redact_secrets(repo_msg, 300),
+                        "instance": env_name,
+                        "attempts": attempts,
+                        "failovers": max(0, len(attempts) - 1),
+                        "duration_sec": int(time.time()) - started_at,
+                    }
+                    break
 
-                attempts.append(att_record)
-                final_text = str(res_ev.get("result") or partial_text or "")
-                final_result = {
-                    "ok": True,
-                    "run_id": run_id,
-                    "final_env": env_name,
-                    "final_email": email,
-                    "model": exec_res["model"],
-                    "repo": args.repo or None,
-                    "cwd": cwd,
-                    "handoff_branch": last_handoff.get("wip_branch") if last_handoff else None,
-                    "relay_sync": relay_sync,
-                    "failovers": len(attempts) - 1,
-                    "attempts": attempts,
-                    "quota_after": q_after,
-                    "result": final_text,
-                    "duration_sec": int(time.time()) - started_at,
-                }
-                break
-
-            # Non-retryable error -> stop cleanly
-            if not verdict["failover"]:
-                attempts.append(att_record)
-                final_result = {
-                    "ok": False,
-                    "run_id": run_id,
-                    "error": verdict["status"],
-                    "detail": verdict["detail"],
-                    "final_env": env_name,
-                    "failovers": len(attempts) - 1,
-                    "attempts": attempts,
-                    "duration_sec": int(time.time()) - started_at,
-                }
-                break
-
-            # Retryable failure (rate limit / overload / auth) -> cooldown + automatic handoff!
-            excludes.add(inst)
-            until_ts = verdict["cooldown_until"] or (now + 15 * 60)
-            cd_mins = max(1, int(round((until_ts - now) / 60.0)))
-            log_err(
-                "{} hit {} (cooldown {}m until {}) -> initiating auto-failover...".format(
-                    env_name, verdict["status"], cd_mins, utc_iso(until_ts)
-                ),
-                args.quiet,
-            )
-
-            # Stamp the exact cooldown FIRST (so concurrent pickers skip this account immediately)
-            # while pre-selecting the successor in parallel.
-            t_fo = time.time()
-            excl_snapshot = set(excludes)
-            par = run_parallel(
-                lambda: set_cooldown_until(inst, until_ts, verdict["cooldown_reason"] or verdict["status"]),
-                lambda: pick_instance(args.repo, excl_snapshot, "", pick_mode=args.pick_mode),
-            )
-            next_sel, next_data = par[1] if par[1] else (None, {})
-            next_inst = next_sel["instance"] if next_sel else ""
-            timings["failover_pick"] = _ms(time.time() - t_fo)
-            progress.stage("failover", "{} -> {}".format(env_name, next_sel["env_name"] if next_sel else "none"),
-                           reason=verdict["status"], cooldown_m=cd_mins, ms=timings["failover_pick"])
-
-            handoff_info = None
-            if args.repo and is_git_repo_in_container(inst, cwd):
-                note = "Auto-failover from {} due to {} (run_id={}). Tools: {}. Detail: {}".format(
-                    env_name,
-                    verdict["status"],
-                    run_id,
-                    ", ".join(exec_res["tools_used"][-10:]) or "none",
-                    verdict["detail"][:180],
+                effective_prompt = (
+                    prompt_text
+                    if not attempts
+                    else build_continuation_prompt(prompt_text, attempts, last_handoff)
                 )
-                ho_cmd = [
-                    str(BIN_DIR / "handoff-wip.sh"),
-                    "--from", inst,
-                    "--repo", args.repo,
-                    "--cooldown-min", str(cd_mins),
-                    "--no-cooldown-write",   # engine already stamped the exact set-until above
-                    "--note", note,
-                    "--json",
-                ]
-                if next_inst:
-                    ho_cmd.extend(["--to", next_inst])
-                t_ho = time.time()
-                ho_p = run_cmd(ho_cmd, timeout=120)
-                timings["handoff"] = _ms(time.time() - t_ho)
-                if ho_p.returncode == 0:
-                    try:
-                        handoff_info = json.loads(ho_p.stdout)
-                        log_err(
-                            "Git WIP handed off: {} -> {} (branch={}, brief={})".format(
-                                env_name,
-                                handoff_info.get("to_env"),
-                                handoff_info.get("wip_branch"),
-                                handoff_info.get("handoff_brief_in_container"),
-                            ),
-                            args.quiet,
-                        )
-                        progress.stage("handoff", handoff_info.get("wip_branch") or "", ms=timings["handoff"])
-                    except Exception:
-                        handoff_info = None
-                else:
-                    log_err("handoff-wip warning: {}".format(ho_p.stderr[:200]), args.quiet)
 
-            att_record["handoff"] = handoff_info
-            attempts.append(att_record)
-            if handoff_info:
-                last_handoff = handoff_info
-            # Reuse the successor we already picked (lock acquisition still guards concurrency;
-            # if it is contested we fall back to a fresh fleet-pick).
-            if next_sel:
-                preselected = next_sel
-            else:
-                preselected_data = next_data or {"ok": False}
-        finally:
-            lock.release()
+                log_err(
+                    "attempt {}/{} -> {} ({}, score={}, cwd={})".format(
+                        attempt_no, args.max_attempts, env_name, email, selected.get("score"), cwd
+                    ),
+                    args.quiet,
+                )
+
+                att_start = int(time.time())
+                update_quota_state(inst, touch_last_used=True)
+
+                # 4. Run native Claude CLI inside the isolated container (or controlled test simulation)
+                if inst in sim_map:
+                    sim_msg = sim_map[inst]
+                    log_err("[SIMULATE] injecting rate limit on {}: {}".format(env_name, sim_msg), args.quiet)
+                    exec_res = {
+                        "returncode": 1,
+                        "timed_out": False,
+                        "result_ev": {"is_error": True, "result": sim_msg, "api_error_status": 429, "subtype": "error_rate_limit"},
+                        "rate_ev": None,
+                        "assistant_texts": ["[simulated partial work before 5h rate limit]"],
+                        "tools_used": ["SimulatedWork"],
+                        "model": args.model or "simulated",
+                        "stderr": sim_msg,
+                        "abort_reason": None,
+                        "timings_ms": {},
+                    }
+                else:
+                    exec_res = run_claude_attempt(
+                        inst=inst,
+                        cwd=cwd,
+                        prompt_text=effective_prompt,
+                        model=args.model,
+                        effort=args.effort,
+                        permission_mode=args.permission_mode,
+                        timeout_sec=args.timeout_sec,
+                        quiet=args.quiet,
+                        progress=progress,
+                        stream=args.stream,
+                        heartbeat_sec=args.heartbeat_sec,
+                        abort_grace_sec=args.abort_grace_sec,
+                        retry_abort_after=args.retry_abort_after,
+                        first_event_timeout_sec=args.first_event_timeout_sec,
+                        on_rate=lambda rli, _i=inst: update_quota_state(_i, rli, touch_last_used=True),
+                        stop_event=stop_event,
+                    )
+                timings.update({k: v for k, v in (exec_res.get("timings_ms") or {}).items() if v is not None})
+
+                now = int(time.time())
+                verdict = classify_outcome(
+                    returncode=exec_res["returncode"],
+                    result_ev=exec_res["result_ev"],
+                    rate_ev=exec_res["rate_ev"],
+                    stderr_text=exec_res["stderr"],
+                    timed_out=exec_res["timed_out"],
+                    container_tz=container_tz,
+                    now=now,
+                )
+                progress.stage("claude_done", verdict["status"], ms=timings.get("claude_total"),
+                               ttfb_ms=timings.get("ttfb"), abort=exec_res.get("abort_reason"))
+
+                res_ev = exec_res["result_ev"] or {}
+                partial_text = "\n".join(exec_res["assistant_texts"]).strip()
+                att_record = {
+                    "attempt": attempt_no,
+                    "instance": inst,
+                    "env_name": env_name,
+                    "email": email,
+                    "model": exec_res["model"],
+                    "cwd": cwd,
+                    "duration_sec": now - att_start,
+                    "num_turns": res_ev.get("num_turns"),
+                    "cost_usd": res_ev.get("total_cost_usd"),
+                    "status": verdict["status"],
+                    "detail": redact_secrets(verdict["detail"], 300),
+                    "tools_used": exec_res["tools_used"][-15:],
+                    "partial_text": redact_secrets(partial_text[-2500:]) if verdict["status"] != "success" else "",
+                    "cooldown_until_iso": utc_iso(verdict["cooldown_until"]) if verdict["cooldown_until"] else None,
+                    "abort_reason": exec_res.get("abort_reason"),
+                    "timings_ms": timings,
+                }
+
+                # Proactive soft-drain: if succeeded but 5H utilization >= 98%, mark cooldown for NEXT runs
+                if verdict["status"] == "success":
+                    q_after = update_quota_state(inst, touch_last_used=True)
+                    fh_pct = q_after.get("five_hour_pct")
+                    fh_reset = int(q_after.get("five_hour_resets_at") or 0)
+                    if fh_pct is not None and fh_pct >= 98.0 and fh_reset > now:
+                        set_cooldown_until(inst, fh_reset + 60, "quota_near_limit_5h")
+                        att_record["proactive_cooldown_iso"] = utc_iso(fh_reset + 60)
+
+                    # Closed-loop post-run sync: push any new commits / uncommitted edits to /git-relay
+                    t_sync = time.time()
+                    relay_sync = (
+                        sync_repo_to_relay(inst, args.repo, cwd, run_id, quiet=args.quiet, no_latest=args.no_latest)
+                        if args.repo else None
+                    )
+                    if args.repo:
+                        timings["post_sync"] = _ms(time.time() - t_sync)
+                        progress.stage("relay_push", "changed" if (relay_sync or {}).get("changed") else "no-op",
+                                       ms=timings["post_sync"], sha=(relay_sync or {}).get("sha"))
+
+                    attempts.append(att_record)
+                    final_text = str(res_ev.get("result") or partial_text or "")
+                    final_result = {
+                        "ok": True,
+                        "run_id": run_id,
+                        "final_env": env_name,
+                        "final_email": email,
+                        "model": exec_res["model"],
+                        "repo": args.repo or None,
+                        "cwd": cwd,
+                        "handoff_branch": last_handoff.get("wip_branch") if last_handoff else None,
+                        "relay_sync": relay_sync,
+                        "failovers": len(attempts) - 1,
+                        "attempts": attempts,
+                        "quota_after": q_after,
+                        "result": final_text,
+                        "duration_sec": int(time.time()) - started_at,
+                    }
+                    break
+
+                # Non-retryable error -> stop cleanly
+                if not verdict["failover"]:
+                    attempts.append(att_record)
+                    final_result = {
+                        "ok": False,
+                        "run_id": run_id,
+                        "error": verdict["status"],
+                        "detail": redact_secrets(verdict["detail"], 300),
+                        "final_env": env_name,
+                        "failovers": len(attempts) - 1,
+                        "attempts": attempts,
+                        "duration_sec": int(time.time()) - started_at,
+                    }
+                    break
+
+                # Retryable failure (rate limit / overload / auth) -> cooldown + automatic handoff!
+                excludes.add(inst)
+                until_ts = verdict["cooldown_until"] or (now + 15 * 60)
+                cd_mins = max(1, int(round((until_ts - now) / 60.0)))
+                log_err(
+                    "{} hit {} (cooldown {}m until {}) -> initiating auto-failover...".format(
+                        env_name, verdict["status"], cd_mins, utc_iso(until_ts)
+                    ),
+                    args.quiet,
+                )
+
+                # Stamp the exact cooldown FIRST (so concurrent pickers skip this account immediately)
+                # while pre-selecting the successor in parallel.
+                t_fo = time.time()
+                excl_snapshot = set(excludes)
+                par = run_parallel(
+                    lambda: set_cooldown_until(inst, until_ts, verdict["cooldown_reason"] or verdict["status"]),
+                    lambda: pick_instance(args.repo, excl_snapshot, "", pick_mode=args.pick_mode),
+                )
+                next_sel, next_data = par[1] if par[1] else (None, {})
+                next_inst = next_sel["instance"] if next_sel else ""
+                timings["failover_pick"] = _ms(time.time() - t_fo)
+                progress.stage("failover", "{} -> {}".format(env_name, next_sel["env_name"] if next_sel else "none"),
+                               reason=verdict["status"], cooldown_m=cd_mins, ms=timings["failover_pick"])
+
+                handoff_info = None
+                if args.repo and is_git_repo_in_container(inst, cwd):
+                    note = "Auto-failover from {} due to {} (run_id={}). Tools: {}. Detail: {}".format(
+                        env_name,
+                        verdict["status"],
+                        run_id,
+                        ", ".join(exec_res["tools_used"][-10:]) or "none",
+                        redact_secrets(verdict["detail"], 180),
+                    )
+                    ho_cmd = [
+                        str(BIN_DIR / "handoff-wip.sh"),
+                        "--from", inst,
+                        "--repo", args.repo,
+                        "--cooldown-min", str(cd_mins),
+                        "--no-cooldown-write",   # engine already stamped the exact set-until above
+                        "--note-stdin",          # keep note (stderr excerpt) off host argv
+                        "--json",
+                    ]
+                    if next_inst:
+                        ho_cmd.extend(["--to", next_inst])
+                    t_ho = time.time()
+                    ho_p = run_cmd(ho_cmd, input_text=redact_secrets(note, 600), timeout=120)
+                    timings["handoff"] = _ms(time.time() - t_ho)
+                    if ho_p.returncode == 0:
+                        try:
+                            handoff_info = json.loads(ho_p.stdout)
+                            log_err(
+                                "Git WIP handed off: {} -> {} (branch={}, brief={})".format(
+                                    env_name,
+                                    handoff_info.get("to_env"),
+                                    handoff_info.get("wip_branch"),
+                                    handoff_info.get("handoff_brief_in_container"),
+                                ),
+                                args.quiet,
+                            )
+                            progress.stage("handoff", handoff_info.get("wip_branch") or "", ms=timings["handoff"])
+                        except Exception:
+                            handoff_info = None
+                    else:
+                        log_err("handoff-wip warning: {}".format(redact_secrets(ho_p.stderr, 200)), args.quiet)
+
+                att_record["handoff"] = handoff_info
+                attempts.append(att_record)
+                if handoff_info:
+                    last_handoff = handoff_info
+                # Reuse the successor we already picked (lock acquisition still guards concurrency;
+                # if it is contested we fall back to a fresh fleet-pick).
+                if next_sel:
+                    preselected = next_sel
+                else:
+                    preselected_data = next_data or {"ok": False}
+            finally:
+                lock.release()
+    except InterruptedBySignal as exc:
+        interrupted_code = 128 + exc.signum
+        final_result = {
+            "ok": False,
+            "run_id": run_id,
+            "error": "interrupted_{}".format(exc.sig_name.lower()),
+            "detail": "Interrupted by {} (in-container child terminated before lock release)".format(exc.sig_name),
+            "attempts": attempts,
+            "failovers": max(0, len(attempts) - 1),
+            "duration_sec": int(time.time()) - started_at,
+        }
+    except KeyboardInterrupt:
+        interrupted_code = 130
+        final_result = {
+            "ok": False,
+            "run_id": run_id,
+            "error": "interrupted_sigint",
+            "detail": "Interrupted by KeyboardInterrupt (in-container child terminated before lock release)",
+            "attempts": attempts,
+            "failovers": max(0, len(attempts) - 1),
+            "duration_sec": int(time.time()) - started_at,
+        }
+    except BrokenPipeError:
+        interrupted_code = 141
+        final_result = {
+            "ok": False,
+            "run_id": run_id,
+            "error": "broken_pipe",
+            "detail": "Client pipe closed (in-container child terminated before lock release)",
+            "attempts": attempts,
+            "failovers": max(0, len(attempts) - 1),
+            "duration_sec": int(time.time()) - started_at,
+        }
+    finally:
+        for sig, prev in saved_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
 
     if final_result is None:
         final_result = {
@@ -1711,7 +1954,7 @@ def main(argv=None):
         "handoff_branch": final_result.get("handoff_branch"),
         "failovers": final_result.get("failovers", 0),
         "duration_sec": final_result.get("duration_sec", 0),
-        "prompt_preview": prompt_text[:120].replace("\n", " "),
+        "prompt_preview": redact_secrets(prompt_text[:120].replace("\n", " ")),
         "attempts": [
             {
                 "attempt": a["attempt"],
@@ -1725,34 +1968,45 @@ def main(argv=None):
             for a in attempts
         ],
     }
-    save_run_record(audit_record)
+    try:
+        save_run_record(audit_record)
+    except Exception:
+        pass
 
-    if args.json_mode:
-        print(json.dumps(final_result, indent=2, ensure_ascii=False))
-    else:
-        if final_result["ok"]:
-            log_err(
-                "DONE run_id={} | env={} | model={} | failovers={} | {}s".format(
-                    final_result["run_id"],
-                    final_result["final_env"],
-                    final_result.get("model") or "-",
-                    final_result["failovers"],
-                    final_result["duration_sec"],
-                ),
-                args.quiet,
-            )
-            print(final_result.get("result", ""))
+    if interrupted_code is not None:
+        if interrupted_code != 141:
+            log_err("ABORTED run_id={} | {}".format(final_result["run_id"], final_result.get("error")), args.quiet)
+        sys.exit(interrupted_code)
+
+    try:
+        if args.json_mode:
+            print(json.dumps(final_result, indent=2, ensure_ascii=False))
         else:
-            log_err(
-                "FAILED run_id={} | error={} | failovers={} | detail={}".format(
-                    final_result["run_id"],
-                    final_result.get("error"),
-                    final_result.get("failovers", 0),
-                    final_result.get("detail") or final_result.get("earliest_resume_iso") or "",
-                ),
-                False,
-            )
-            sys.exit(1)
+            if final_result["ok"]:
+                log_err(
+                    "DONE run_id={} | env={} | model={} | failovers={} | {}s".format(
+                        final_result["run_id"],
+                        final_result["final_env"],
+                        final_result.get("model") or "-",
+                        final_result["failovers"],
+                        final_result["duration_sec"],
+                    ),
+                    args.quiet,
+                )
+                print(final_result.get("result", ""))
+            else:
+                log_err(
+                    "FAILED run_id={} | error={} | failovers={} | detail={}".format(
+                        final_result["run_id"],
+                        final_result.get("error"),
+                        final_result.get("failovers", 0),
+                        redact_secrets(final_result.get("detail") or final_result.get("earliest_resume_iso") or "", 300),
+                    ),
+                    False,
+                )
+                sys.exit(1)
+    except BrokenPipeError:
+        sys.exit(141)
 
 
 if __name__ == "__main__":

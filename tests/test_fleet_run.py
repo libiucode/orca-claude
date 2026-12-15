@@ -519,6 +519,86 @@ class TestHandoff(EnvMixin, unittest.TestCase):
         self.assertEqual(self.sb.log("cooldown-calls.log"), ["set claude-1 7 handoff_rate_limit"])
         self.assertEqual(json.loads(p.stdout)["to_env"], "us-claude-2")
 
+    def test_handoff_rejects_path_traversal_and_redacts_note_stdin(self):
+        p = subprocess.run([sys.executable, str(HANDOFF), "--from", "claude-1", "--repo", "../etc", "--json"],
+                           env=self.sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("invalid --repo", p.stderr)
+
+        self.sb.make_repo()
+        fake_key = "sk-" + "ant-api03-test000000"
+        fake_proxy = "http://user:" + "pass@proxy.example.invalid:8080"
+        secret_note = "fail {} Bearer tok_abc123 {} /opt/orca-fleet/state/x".format(fake_proxy, fake_key)
+        p2 = subprocess.run([sys.executable, str(HANDOFF), "--from", "claude-1", "--to", "claude-2", "--repo", "demo",
+                             "--no-cooldown-write", "--note-stdin", "--json"],
+                            input=secret_note, env=self.sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        out = json.loads(p2.stdout)
+        brief = (self.sb.relay / pathlib.Path(out["handoff_brief_in_container"]).name).read_text()
+        for bad in ("user:pass", "tok_abc123", fake_key, "/opt/orca-fleet/state/x"):
+            self.assertNotIn(bad, brief)
+        self.assertIn("<REDACTED>", brief)
+
+
+# ---------------------------------------------------------------------------
+# 6b. V2.1 Secrets Hygiene & Signal Orphan-Prevention
+# ---------------------------------------------------------------------------
+class TestV21HygieneAndSignals(EnvMixin, unittest.TestCase):
+    def test_redact_secrets_and_scrub_exec_argv(self):
+        fake_key = "sk-" + "ant-api03-xyz12345"
+        fake_proxy = "http://user:" + "pass@proxy.example.invalid:8080"
+        raw = "err {} Authorization: Bearer btok999 X-Refresh-Secret: rsec888 {}".format(fake_proxy, fake_key)
+        clean = self.m.redact_secrets(raw)
+        for bad in ("user:pass", "btok999", "rsec888", fake_key):
+            self.assertNotIn(bad, clean)
+        self.assertIn("http://<REDACTED>@proxy.example.invalid:8080", clean)
+        argv = self.m.scrub_exec_argv(["docker", "exec", "-u", "coder", "orca-claude-1", "true"])
+        self.assertEqual(argv[:4], ["docker", "exec", "-e", "EGRESS_PROXY_URL="])
+        self.assertEqual(self.m.scrub_exec_argv(argv), argv)  # idempotent
+
+    def test_atomic_write_never_follows_planted_symlink(self):
+        victim = self.sb.root / "victim.txt"
+        victim.write_text("UNTOUCHED")
+        target = self.sb.relay / "demo.sync.json"
+        os.symlink(str(victim), str(target))
+        self.m.atomic_write_text(target, '{"ok": true}\n', mode=0o640)
+        self.assertEqual(victim.read_text(), "UNTOUCHED")
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(json.loads(target.read_text())["ok"], True)
+
+    def test_sigterm_kills_in_container_child_before_releasing_lock(self):
+        import signal
+        pidfile = self.sb.root / "sigterm-claude.pid"
+        env = dict(self.sb.env)
+        env["FAKE_CLAUDE_SCENARIO"] = "hang"
+        env["FAKE_CLAUDE_PIDFILE"] = str(pidfile)
+        proc = subprocess.Popen(
+            [sys.executable, str(ENGINE), "--prompt", "hi", "--timeout-sec", "30"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+        )
+        # Wait until fake claude inside container has started and written its PID
+        deadline = time.time() + 10
+        while not pidfile.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists(), "fake claude never started")
+        child_pid = int(pidfile.read_text().strip())
+        # Give fleet-run a moment to receive __FLEET_PID__ on stderr
+        time.sleep(0.15)
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+        # In-container child must already be dead (zero orphans)
+        alive = True
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+        self.assertFalse(alive, "SIGTERM leaked in-container child process")
+        # Per-account flock must be cleanly released
+        lk = self.m.InstanceLock("claude-1", "verify-after-sigterm")
+        self.assertTrue(lk.acquire(), "flock was not released after SIGTERM")
+        lk.release()
+
 
 # ---------------------------------------------------------------------------
 # 7. Embedded shell scripts must pass `bash -n`

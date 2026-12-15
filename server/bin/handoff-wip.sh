@@ -5,11 +5,32 @@
 #   * --no-cooldown-write: let fleet-run.py stamp the exact set-until itself (avoids a
 #     duplicate fleet-cooldown.sh spawn that also overwrote the precise reset timestamp)
 #   * target checkout skips the fetch when the WIP commit is already present
-import argparse, base64, json, os, subprocess, sys, time
+import argparse, base64, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 BIN_DIR = os.environ.get("FLEET_BIN_DIR") or "/opt/orca-fleet/bin"
 RELAY_HOST_DIR = os.environ.get("FLEET_RELAY_HOST_DIR") or "/opt/orca-fleet/git-relay"
+
+_REDACT_RULES = [
+    (re.compile(r"\b((?:https?|socks5h?|socks4a?|ftp|ssh|wss?)://)[^\s/@:\"'`]+:[^\s/@\"'`]+@", re.I), r"\1<REDACTED>@"),
+    (re.compile(r"\b((?:Authorization\s*[:=]\s*(?:Bearer\s+|Basic\s+)?|(?:X-Refresh-Secret|X-Usage-Token)\s*[:=]\s*))[^\s\"',;\}]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\b(Bearer\s+)[^\s\"',;\}]+", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|xox[abp]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"), "<REDACTED>"),
+    (re.compile(r"\b((?:access_token|refresh_token|oauth_token|api[_-]?key|refresh_secret|password|passwd|EGRESS_PROXY_URL)\s*[:=]\s*[\"']?)[^\s\"',;\}]+", re.I), r"\1<REDACTED>"),
+]
+# Strip private host paths from handoff notes so handoff-*.md stays pure code-handoff info.
+_HOST_PATH_RE = re.compile(r"(?:/opt/orca-(?:fleet|usage-hub)/[^\s\"')]+|/root/[^\s\"')]+)")
+
+
+def redact_secrets(text, max_len=0):
+    s = str(text or "")
+    for rx, repl in _REDACT_RULES:
+        s = rx.sub(repl, s)
+    return s[:max_len] if max_len and len(s) > max_len else s
+
+
+def sanitize_brief_text(text):
+    return _HOST_PATH_RE.sub("<host-path>", redact_secrets(text))
 
 
 def norm(name):
@@ -20,11 +41,43 @@ def norm(name):
     return s
 
 
+def scrub_exec_argv(cmd):
+    """Ensure `docker exec` never exposes Config.Env EGRESS_PROXY_URL inside containers."""
+    cmd = list(cmd)
+    if cmd[:2] == ["docker", "exec"] and "EGRESS_PROXY_URL=" not in cmd:
+        cmd = cmd[:2] + ["-e", "EGRESS_PROXY_URL="] + cmd[2:]
+    return cmd
+
+
 def run(cmd, input_text=None, check=True):
+    cmd = scrub_exec_argv(cmd)
     p = subprocess.run(cmd, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if check and p.returncode != 0:
-        raise RuntimeError(f"Command failed ({p.returncode}): {cmd}\nstderr: {p.stderr.strip()}\nstdout: {p.stdout.strip()}")
+        err_tail = redact_secrets((p.stderr or "").strip()[-300:])
+        raise RuntimeError("Command failed ({}): {} ...\nstderr: {}".format(p.returncode, " ".join(cmd[:2]), err_tail))
     return p
+
+
+def write_brief_secure(path, text, uid=1001, gid=1001, mode=0o640):
+    """Symlink-safe exclusive create in /git-relay (O_CREAT|O_EXCL|O_NOFOLLOW + fd fchmod/fchown + fsync)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        os.fchmod(fd, mode)
+        try:
+            os.fchown(fd, uid, gid)
+        except (PermissionError, OSError):
+            pass  # non-root offline tests; production runs as root
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def parse_kv(stdout):
@@ -103,6 +156,8 @@ def main(argv=None):
     ap.add_argument("--worktree-path", default="")
     ap.add_argument("--cooldown-min", type=int, default=0)
     ap.add_argument("--note", default="")
+    ap.add_argument("--note-stdin", action="store_true",
+                    help="Read handoff note from stdin (keeps it off host process argv)")
     ap.add_argument("--json", action="store_true", dest="json_mode")
     ap.add_argument("--no-cooldown-write", action="store_true",
                     help="Report --cooldown-min but do not call fleet-cooldown.sh (caller stamps set-until itself)")
@@ -113,12 +168,17 @@ def main(argv=None):
     from_inst = norm(args.src)
     from_cont = f"orca-{from_inst}"
     repo = args.repo.strip()
+    if not re.match(r"^[A-Za-z0-9._-]+$", repo) or repo in (".", ".."):
+        raise SystemExit("invalid --repo (A-Za-z0-9._- only)")
     repo_path = args.worktree_path.strip() or f"/home/coder/workspaces/{repo}"
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     wip_branch = f"wip/handoff-{ts}"
     relay_bare = f"/git-relay/{repo}.git"
     handoff_md = f"/git-relay/handoff-{repo}-{ts}.md"
-    note = args.note.strip() or "Continue the in-progress task from this WIP branch, run tests, and prepare clean commits."
+    if args.note_stdin:
+        args.note = sys.stdin.read()[:4000]
+    raw_note = args.note.strip() or "Continue the in-progress task from this WIP branch, run tests, and prepare clean commits."
+    note = sanitize_brief_text(raw_note)
 
     # 1. Ensure bare relay repo exists (code only)
     if not os.path.isdir(f"{RELAY_HOST_DIR}/{repo}.git"):
@@ -149,25 +209,21 @@ def main(argv=None):
         "recent_log": b64d(kv.get("RECENT_LOG_B64")),
     }
 
-    # Write clean plain-text handoff brief to the relay dir (owned by 1001:1001)
+    # Write clean plain-text code-only handoff brief to the relay dir (symlink-safe, 0640, 1001:1001)
     brief_host_path = f"{RELAY_HOST_DIR}/handoff-{repo}-{ts}.md"
+    clean_recent_log = sanitize_brief_text(meta["recent_log"])
+    clean_diff_stat = sanitize_brief_text(meta["diff_stat"])
     brief_text = (
         f"# Task Handoff Snapshot ({repo})\n"
-        f"- From instance: us-{from_inst}\n"
         f"- Snapshot UTC: {ts}\n"
         f"- Original branch: {meta['orig_branch']} (base {meta['base_sha']})\n"
         f"- Handoff WIP branch: {wip_branch} (tip {meta['wip_sha']})\n"
         f"- Uncommitted edits captured: {meta['had_uncommitted']}\n\n"
-        f"## Handoff Note\n{note}\n\n"
-        f"## Recent Commits\n```\n{meta['recent_log']}\n```\n\n"
-        f"## Diff Stat Since Base\n```\n{meta['diff_stat'] or '(no additional diff since base commit)'}\n```\n"
+        f"## Handoff Summary\n{note}\n\n"
+        f"## Recent Commits\n```\n{clean_recent_log}\n```\n\n"
+        f"## Diff Stat Since Base\n```\n{clean_diff_stat or '(no additional diff since base commit)'}\n```\n"
     )
-    with open(brief_host_path, "w", encoding="utf-8") as f:
-        f.write(brief_text)
-    try:
-        os.chown(brief_host_path, 1001, 1001)
-    except PermissionError:
-        pass  # offline tests only; production runs as root
+    write_brief_secure(brief_host_path, brief_text, uid=1001, gid=1001, mode=0o640)
 
     # 3. Record cooldown on source if requested (skipped when the engine stamps set-until itself)
     if args.cooldown_min > 0 and not args.no_cooldown_write:
