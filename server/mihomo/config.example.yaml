@@ -11,24 +11,51 @@ mode: rule
 log-level: warning
 ipv6: false
 
+profile:
+  store-selected: false
+
+# Strict Fail-Closed DNS: IPv6 disabled, rules respected, redundant numeric-IP DoH
+# so upstream proxy domain bootstrap never relies on unencrypted ISP DNS.
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: normal
+  respect-rules: true
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+    - 9.9.9.9
+  proxy-server-nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+    - https://9.9.9.9/dns-query
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+    - https://9.9.9.9/dns-query
+
 # Each isolated Claude container connects to its OWN dedicated listener port on 172.30.0.2,
 # which pins 100% of that container's egress to its OWN dedicated upstream proxy.
+# Non-WireGuard listeners explicitly disable UDP (udp: false) to prevent UDP/QUIC leaks.
 listeners:
   - name: in-claude-1
     type: mixed
     port: 10011
     listen: 172.30.0.2
     proxy: egress-node-1
+    udp: false
   - name: in-claude-2
     type: mixed
     port: 10012
     listen: 172.30.0.2
     proxy: egress-node-2
+    udp: false
   - name: in-claude-3
     type: mixed
     port: 10013
     listen: 172.30.0.2
     proxy: egress-node-3
+    udp: false
 
 proxies:
   # Example 1: SOCKS5 residential proxy (replace host/port/user/pass with your own)

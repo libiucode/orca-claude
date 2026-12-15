@@ -213,11 +213,11 @@ def make_run_id():
     return "run-{}-{}".format(ts, rnd)
 
 
-EXEC_ENV_SCRUB = ("EGRESS_PROXY_URL=",)
+EXEC_ENV_SCRUB = ("EGRESS_PROXY_URL=", "DISABLE_AUTOUPDATER=1")
 
 
 def scrub_exec_argv(cmd):
-    """Insert `-e EGRESS_PROXY_URL=` right after `docker exec` (idempotent)."""
+    """Insert `-e EGRESS_PROXY_URL=` and `-e DISABLE_AUTOUPDATER=1` right after `docker exec` (idempotent)."""
     cmd = list(cmd)
     if len(cmd) >= 2 and cmd[0] == "docker" and cmd[1] == "exec":
         extra = []

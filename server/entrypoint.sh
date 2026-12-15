@@ -38,9 +38,18 @@ fi
 grep -q "ORCA_USER_DATA_PATH" /home/coder/.bashrc || cat >> /home/coder/.bashrc <<'RC_EOF'
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
+export DISABLE_AUTOUPDATER=1
+[ -f /etc/profile.d/orca-env.sh ] && source /etc/profile.d/orca-env.sh
 [ -f /etc/profile.d/orca-proxy.sh ] && source /etc/profile.d/orca-proxy.sh
 RC_EOF
 chown coder:coder /home/coder/.bashrc
+
+# Always disable Claude Code background auto-updater across all login/non-login shells
+cat > /etc/profile.d/orca-env.sh <<'ENV_EOF'
+export DISABLE_AUTOUPDATER=1
+ENV_EOF
+chmod 644 /etc/profile.d/orca-env.sh
+export DISABLE_AUTOUPDATER=1
 
 # 3. Per-container egress proxy bridge (hides upstream credentials from coder env AND argv)
 # Preferred: EGRESS_PROXY_URL_FILE (compose `secrets:` -> /run/secrets/..., root:root 0400)
@@ -156,6 +165,7 @@ export https_proxy="http://127.0.0.1:18080"
 export all_proxy="http://127.0.0.1:18080"
 export NO_PROXY="127.0.0.1,localhost,::1"
 export no_proxy="127.0.0.1,localhost,::1"
+export DISABLE_AUTOUPDATER=1
 PROXY_EOF
   chmod 644 /etc/profile.d/orca-proxy.sh
   # shellcheck disable=SC1091

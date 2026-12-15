@@ -77,7 +77,7 @@ printf "TZ=%s\nPROXY_OK=%s\nPRINT_CLAUDE=%s\nWORKER_CLAUDE=%s\nTUI_CLAUDE=%s\nLA
   "$TZ_VAL" "$PROXY_OK" "$PRINT_CLAUDE" "$WORKER_CLAUDE" "$TUI_CLAUDE" "$LAST_JSONL_AGE" "$REPOS" "$(echo "$AUTH_JSON" | tr -d "\n")"
 """
 
-EGRESS_CMD = ("curl -4 -fsSL --max-time 10 "
+EGRESS_CMD = ("curl -4 -fsSL --no-keepalive --max-time 10 "
               "\"http://ip-api.com/json/?fields=status,query,country,city,isp,as,proxy,hosting\"")
 
 # Only variable NAMES are emitted: Config.Env also holds proxy credentials.
@@ -983,6 +983,8 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
     killswitch = rc_ks == 0 and "DROP" in ks_out
     # Read last, so the answer is as fresh as possible when a caller acts on it.
     cooldowns, quotas = load_state("cooldowns.json"), load_state("quota.json")
+    baselines = load_state("egress_baseline.json")
+    baselines = baselines if isinstance(baselines, dict) else {}
     rtt_cache = load_state(RTT_CACHE.name)
     rtt_cache = rtt_cache if isinstance(rtt_cache, dict) else {}
     for c in conts:
@@ -992,7 +994,8 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
         for c in live:
             sys.stderr.write("[fleet-probe] {}: {}\n".format(c.name, "docker exec: " + c.why if c.why else "host"))
     instances = [
-        build_info(c, now, cooldowns, quotas, killswitch, egress.get(c.name), check_egress, rtt_cache.get(c.inst))
+        build_info(c, now, cooldowns, quotas, killswitch, egress.get(c.name), check_egress,
+                   rtt_cache.get(c.inst), baselines.get(c.inst))
         for c in conts
     ]
 
@@ -1049,13 +1052,16 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
     }
 
 
-def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egress_rtt=None):
+def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egress_rtt=None, egress_baseline=None):
     cd = cooldowns.get(c.inst, {})
     cd_until = int(cd.get("cooldown_until", 0))
     cd_rem = max(0, cd_until - now)
+    cd_reason = str(cd.get("reason") or "") if cd_rem > 0 else ""
+    is_egress_drift = cd_rem > 0 and cd_reason.startswith("egress_drift:")
     wm_rem = max(0, int(cd.get("warmup_until", 0)) - now)
     q = normalize_quota(quotas.get(c.inst), now)
     lock_active, lock_meta = check_lock_active(c.inst)
+    eb = egress_baseline if isinstance(egress_baseline, dict) else {}
     info = {
         "instance": c.inst,
         "container": c.name,
@@ -1082,7 +1088,11 @@ def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egre
         "in_cooldown": cd_rem > 0,
         "cooldown_until": cd_until if cd_rem > 0 else 0,
         "cooldown_remaining_min": round(cd_rem / 60, 1),
-        "cooldown_reason": cd.get("reason", "") if cd_rem > 0 else "",
+        "cooldown_reason": cd_reason,
+        "egress_drift": is_egress_drift,
+        "egress_drift_reason": cd_reason if is_egress_drift else "",
+        "egress_baseline_locked": bool(eb.get("ip") and eb.get("country")),
+        "egress_baseline_country": str(eb.get("country") or ""),
         "in_warmup": wm_rem > 0,
         "warmup_remaining_hr": round(wm_rem / 3600, 1),
         "quota": q,
@@ -1134,7 +1144,9 @@ def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egre
         reasons.append("not_logged_in")
     if info["busy"]:
         reasons.append(info["busy_reason"] or "busy")
-    if info["in_cooldown"]:
+    if info["egress_drift"]:
+        reasons.append("egress_drift")
+    elif info["in_cooldown"]:
         reasons.append("cooldown({}m)".format(info["cooldown_remaining_min"]))
     elif q["five_hour_status"] == "rejected" and q["five_hour_resets_at"] > now:
         reasons.append("quota_5h_exhausted({}m)".format(round((q["five_hour_resets_at"] - now) / 60.0, 1)))
@@ -1186,6 +1198,9 @@ def cmd_status(argv):
                     x["egress"]["query"], x["egress"].get("hosting"), x["egress"].get("proxy"))
             else:
                 extra += " | IP=ERR"
+        if x.get("egress_drift"):
+            detail = (x.get("egress_drift_reason") or "").replace("egress_drift:", "", 1) or "paused"
+            extra += " | DRIFT={}".format(detail)
         if x["in_warmup"]:
             extra += " | warmup({}h)".format(x["warmup_remaining_hr"])
         print(fmt.format(x["env_name"], st_lbl[:15], acc[:30], "{}/{}".format(fh_s, sd_s)[:14],
@@ -1278,8 +1293,8 @@ def select(data, repo, exclude_raw, prefer_raw, mode="interactive"):
             })
             continue
         if not inst["eligible"]:
-            cd_u = int(inst.get("cooldown_until") or 0)
-            if cd_u == 0 and q.get("five_hour_status") == "rejected":
+            cd_u = 0 if inst.get("egress_drift") else int(inst.get("cooldown_until") or 0)
+            if cd_u == 0 and not inst.get("egress_drift") and q.get("five_hour_status") == "rejected":
                 cd_u = int(q.get("five_hour_resets_at") or 0)
             if cd_u > now and (earliest_resume is None or cd_u < earliest_resume):
                 earliest_resume = cd_u

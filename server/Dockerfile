@@ -51,6 +51,9 @@ RUN mkdir -p /tmp/claude-install-home /opt/claude-code \
   && rm -rf /tmp/claude-install-home \
   && su - coder -c "claude --version && orca-ide --version && node -v"
 
+# Disable Claude Code background auto-updater across all shells/exec sessions
+ENV DISABLE_AUTOUPDATER=1
+
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 # Credential-free egress RTT probe used by fleet-status --check-rtt (installed by entrypoint)
 COPY bin/egress-probe.sh /usr/local/share/orca/egress-probe.sh

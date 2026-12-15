@@ -554,6 +554,7 @@ class TestV21HygieneAndSignals(EnvMixin, unittest.TestCase):
         self.assertIn("http://<REDACTED>@proxy.example.invalid:8080", clean)
         argv = self.m.scrub_exec_argv(["docker", "exec", "-u", "coder", "orca-claude-1", "true"])
         self.assertEqual(argv[:4], ["docker", "exec", "-e", "EGRESS_PROXY_URL="])
+        self.assertEqual(argv[4:6], ["-e", "DISABLE_AUTOUPDATER=1"])
         self.assertEqual(self.m.scrub_exec_argv(argv), argv)  # idempotent
 
     def test_atomic_write_never_follows_planted_symlink(self):

@@ -76,7 +76,8 @@ V2 版本整合了跨洋传输、宿主机并行探测、流式运行引擎、�
 - **物理一机一号一 IP**：每个容器独立 `/home/coder`、独立时区、独立代理端口，禁用 IPv6。
 - **内核级 Kill-Switch**：`DOCKER-USER -> ORCA-KILLSWITCH` 在内核层拦截隔离网桥所有直连公网流量，哪怕代理崩溃也绝不泄露宿主机机房 IP。
 - **单账号严格单并发**：宿主机 `flock(LOCK_EX|LOCK_NB)` 原子锁 + 实时进程/会话活跃检测；超时或中止时强制清理容器内 `claude` PID 后再释放锁，杜绝幽灵并发。
-- **零凭据共享**：各容器 `.claude/` 凭据绝不跨容器复制或写入 Git；`gost` 通过 `0600` 配置文件启动，代理密码不出现在进程命令行参数中。
+- **零凭据共享与最小权限容器（V2.2）**：各容器 `.claude/` 凭据绝不跨容器复制或写入 Git；`orca-claude-node:v2` 默认关闭 `coder` 免密 `sudo`（`ORCA_CODER_SUDO=0`），上游代理改由宿主机 `root:root 0600` 只读挂载至 `/run/secrets/egress_proxy_url`（`EGRESS_PROXY_URL_FILE`），彻底移出 `Config.Env` 与 `.env`，`gost` 通过 `0600` 配置文件启动，凭据不在 `argv` 也不对 `coder` 可见；全链路固定 `DISABLE_AUTOUPDATER=1`。
+- **出口基准锁与 Fail-Closed 漂移熔断（V2.2）**：`egress-guard` 使用 `--no-keepalive` 短连接顺序巡检各节点出口 IP/国家/ASN 并锁定至 `0600` 基准文件；遇瞬时超时自动 2s 原位复测 1 次，遇确定性漂移、国家识别失败或代理鉴权拒收自动通过 `flock` 暂停该节点派发（`egress_drift:*`），并支持 `--check-split` 低频分流检测。
 
 完整安全清单见 [docs/ANTI-BAN.md](docs/ANTI-BAN.md)。
 
@@ -124,8 +125,10 @@ orca-claude run --stream --repo my-app "分析最近 3 次提交的潜在风险"
 # 5. 派发可视化 Orca Worker（同步代码后直接在目标仓库 worktree 启动，便于人工旁观与插话）
 orca-claude dispatch --sync . "重构支付状态机，每步汇报进度"
 
-# 6. 查看状态 / 实测出口延迟 / 预览路由选号
+# 6. 查看状态 / 实测出口延迟 / 出口基准锁与防漂移巡检 / 预览路由选号
 orca-claude status --check-rtt
+orca-claude egress-check --lock-baseline
+orca-claude egress-check --check-split --node claude-1
 orca-claude pick --repo my-app --mode interactive --json
 orca-claude pick --repo my-app --mode batch --json
 

@@ -59,13 +59,17 @@ if [ -d "${DIR}" ]; then
   exit 1
 fi
 
-mkdir -p "${DIR}/home"
+mkdir -p "${DIR}/home" "${FLEET_ROOT}/secrets"
+chmod 700 "${FLEET_ROOT}/secrets"
 chown -h 1001:1001 "${DIR}/home"
+# Write upstream proxy URL strictly into a root-only 0600 secret file (never in .env / Config.Env).
+SECRET_FILE="${FLEET_ROOT}/secrets/${NAME}.proxy"
+( set -o noclobber; printf '%s\n' "${PROXY_VAL}" > "${SECRET_FILE}" )
+chmod 600 "${SECRET_FILE}"
 # noclobber + umask 077: created 0600 atomically, never through a pre-existing file/symlink.
 ( set -o noclobber; cat > "${DIR}/.env" <<ENV_EOF
 ORCA_PORT=${PORT}
 TZ=${TZ_VAL}
-EGRESS_PROXY_URL=${PROXY_VAL}
 ENV_EOF
 )
 unset PROXY_VAL EGRESS_PROXY_URL
@@ -85,11 +89,14 @@ cat >> "${FLEET_ROOT}/docker-compose.yml" <<EOF
       - z_claude_isolated
     env_file:
       - ./instances/${NAME}/.env
+    environment:
+      - EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url
     ports:
       - "127.0.0.1:${PORT}:${PORT}"
     volumes:
       - ./instances/${NAME}/home:/home/coder
       - ./git-relay:/git-relay
+      - ./secrets/${NAME}.proxy:/run/secrets/egress_proxy_url:ro
     dns:
       - 1.1.1.1
       - 8.8.8.8

@@ -1,0 +1,9 @@
+# Exclude live state, credentials, container homes, and backups from Docker build context
+backups/
+git-relay/
+instances/
+mihomo/
+secrets/
+state/
+*.log
+__pycache__/

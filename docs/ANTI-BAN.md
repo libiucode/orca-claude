@@ -10,7 +10,7 @@
 
 - 每个节点 `orca-claude-N` 拥有完全独立的持久化目录 `/opt/orca-fleet/instances/claude-N/home:/home/coder`；
 - 每个容器只登录 **1 个** Claude 账号，禁止在同一容器反复切换多个账号；
-- 每个容器通过 `EGRESS_PROXY_URL` 固定绑定 Mihomo 的 **1 个专属入站端口**（如 `10011`、`10012`……），该端口再固定映射至 **1 条干净的住宅/ISP 独立出口**；
+- 每个容器通过只读密钥文件 `EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url`（宿主机 `/opt/orca-fleet/secrets/<node>.proxy`，`root:root 0600`）固定绑定 Mihomo 的 **1 个专属入站端口**（如 `10011`、`10012`……），该端口再固定映射至 **1 条干净的住宅/ISP 独立出口**；
 - 容器 `TZ` 环境变量应与出口 IP 所在地区保持一致（如美西节点设 `America/Los_Angeles`，美东设 `America/New_York`）；
 - 容器内核参数默认关闭 IPv6（`disable_ipv6=1`），避免 IPv6 旁路泄露宿主机 IP。
 
@@ -22,7 +22,8 @@
 
 `orca-claude` 实施**双保险防直连**：
 1. **内核层（`server/bin/apply-killswitch.sh`）**：在宿主机 `DOCKER-USER` 链顶部插入 `ORCA-KILLSWITCH`，仅放行回环返回流量与发往 `orca-mihomo (172.30.0.2)` 的网桥内流量，**物理 `DROP` 一切离开 `br-orca-claude` 的直连 TCP/UDP/ICMP/DNS/IPv6 数据包**；并通过 `orca-killswitch.service` 开机持久化。
-2. **容器入口层（`server/entrypoint.sh`）**：如果 `EGRESS_PROXY_URL` 为空，容器默认直接 `exit 1` 拒绝启动（Fail-Closed），除非显式声明 `ORCA_ALLOW_DIRECT_EGRESS=1`。
+2. **容器入口层（`server/entrypoint.sh`）**：如果 `EGRESS_PROXY_URL_FILE` / `EGRESS_PROXY_URL` 均为空，容器默认直接 `exit 1` 拒绝启动（Fail-Closed），除非显式声明 `ORCA_ALLOW_DIRECT_EGRESS=1`。
+3. **Mihomo Fail-Closed 层（`server/mihomo/config.example.yaml`）**：全局 `ipv6: false`，非 WireGuard 入站与代理显式 `udp: false`，DNS 启用 `respect-rules: true` + 多组数字 IP DoH（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`）作为 `proxy-server-nameserver` 与 `nameserver` 引导冗余，规则末尾明确 `MATCH,REJECT` 兜底。
 
 ---
 
@@ -40,14 +41,23 @@
 
 - 各容器的 `~/.claude/.credentials.json` 与 `~/.claude.json` 严格留在各自容器目录中，**绝不跨容器复制、挂载或推送至 `/git-relay`**；
 - 容器间交接任务（`handoff-wip.sh`）**仅通过 `/git-relay` 传递代码快照和纯文本交接摘要**；
-- V2 加固版 `entrypoint.sh` 将 `gost` 代理配置写入 `root:root 0600` 的临时 YAML 文件（`/run/orca-gost/config.yaml`），`EGRESS_PROXY_URL` 凭据不再出现在 `gost` 进程 `argv` 中，`ps` 不可见；
+- V2.2 最小权限容器（`orca-claude-node:v2`）：
+  - 默认 `ARG ORCA_CODER_SUDO=0`，彻底移除 `coder` 的 `NOPASSWD sudo`；
+  - 宿主机 `/opt/orca-fleet/secrets/<node>.proxy`（`0700` 目录、`root:root 0600` 文件）以只读卷挂载到容器 `/run/secrets/egress_proxy_url:ro`，配合 `EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url`，彻底从 `docker-compose.yml` 与 `.env` 中移除明文 `EGRESS_PROXY_URL`，`docker inspect` 的 `Config.Env` 零代理凭据且 `coder` 无法读取；
+  - `entrypoint.sh` 渲染 `root:root 0600` 的 `/etc/gost/gost.yaml` 并以 `gost -C /etc/gost/gost.yaml` 启动，进程 `argv` 零凭据；
+  - `Dockerfile`、`entrypoint.sh` 与 `fleet-run.py` 全链路固化 `DISABLE_AUTOUPDATER=1`，防止慢网后台自动更新中断损坏 `/opt/claude-code/claude` 二进制；
 - `fleet_probe.py` 批量 `docker inspect` 时仅提取环境变量**键名**，从不读取环境变量值，避免任何代理密码或密钥出现在内存/日志中。
 
 ---
 
 ## 5. 无侵入出口体检与延迟感知选路
 
-- **出口纯净度体检**：添加或更换代理后用 `check-egress.sh <node>` 检查 `ip-api.com` 返回的 `hosting`、`proxy`、`isp` 与地域；
+- **出口基准锁与 Fail-Closed 漂移熔断（`egress-guard` / `orca-claude egress-check`）**：
+  - 全部出口探活强制 `curl --no-keepalive --max-time 10` 独立短连接，多节点顺序错峰执行（绝不齐发突刺）；
+  - `--lock-baseline` 将各节点验证后的 `ip / country / asn / org` 原子写入 `0600` 的 `egress_baseline.json`（`flock` + `os.replace`）；
+  - 首次采样超时自动间隔 2s 原位复测 1 次，仅瞬时超时记为 `transient_timeout` 告警而不误删基准；
+  - 遇确定性 IP/国家/ASN 漂移、国家识别失败（Fail-Closed）或代理鉴权拒收（HTTP 407 等），自动通过 `flock` 写入 `cooldowns.json`（`reason=egress_drift:<detail>`），立即阻断 `fleet-pick` 继续派发任务，直至人工 `--clear-drift <node>` 或重新 `--lock-baseline`；
+  - `--check-split`（仅低频人工/上号时触发）比对常规出口与 Cloudflare `/cdn-cgi/trace`（零凭据，不碰业务接口），检出分流立即标出 `split_routing_detected` 告警。
 - **RTT 延迟探针（`egress-probe.sh`）**：仅通过容器本地 `gost -> mihomo` 向 `https://api.anthropic.com/` 发送 4 次**无认证、无 Cookie、无账号标识的 `HEAD` 请求**，且严格遵守：
   - 每节点每 15 分钟最多探测一次（`ORCA_RTT_TTL_SEC=900`）；
   - **节点处于 `busy` 状态时绝不探测**，不与正在运行的 Claude 对话抢占出口连接。

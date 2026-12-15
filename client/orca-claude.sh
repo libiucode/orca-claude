@@ -363,6 +363,9 @@ Commands (original, all still supported)
 
   status [--check-egress] [--check-rtt] [--fresh] [--deep] [--json]
                                          Show SSH tunnels + mux + 5-node fleet, RTT & 5H/7D quota board
+  egress-check [--lock-baseline] [--check-split] [--node <claude-N>] [--clear-drift <claude-N>] [--json] [--mask-ip]
+                                         Verify/lock egress IP+country+ASN baseline, trip Fail-Closed drift circuit-breaker,
+                                         or run low-frequency Cloudflare /cdn-cgi/trace split-routing check
   repos [--json]                         List all repos synced in /git-relay and which containers hold them
   push [local-dir] [--repo <name>] [--wip] [--force]
                                          Push local Mac Git repo incrementally via SSH to US /git-relay (fleet/latest)
@@ -1532,7 +1535,7 @@ if [ $# -eq 0 ]; then
   CMD="status"
 else
   case "$1" in
-    run|dispatch|status|repos|push|pull|runs|pick|cooldown|handoff|pair|add-node|mux|work|go|fanout|board|-h|--help|help)
+    run|dispatch|status|egress-check|repos|push|pull|runs|pick|cooldown|handoff|pair|add-node|mux|work|go|fanout|board|-h|--help|help)
       CMD="$1"
       shift
       ;;
@@ -1566,6 +1569,14 @@ case "${CMD}" in
       fi
     fi
     ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-status.sh $(printf '%q ' "$@")"
+    ;;
+
+  egress-check)
+    if [ $# -gt 0 ]; then
+      ssh_us "${REMOTE_FLEET_DIR}/bin/egress-guard.sh $(printf '%q ' "$@")"
+    else
+      ssh_us "${REMOTE_FLEET_DIR}/bin/egress-guard.sh"
+    fi
     ;;
 
   repos) ssh_us "/opt/orca-fleet/bin/fleet-repos.sh $(printf '%q ' "$@")" ;;
