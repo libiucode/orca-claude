@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Offline stand-in for `docker exec`: runs the command locally, remapping container paths
+(/home/coder/workspaces -> $FAKE_WS, /git-relay -> $FAKE_RELAY). Never touches real docker."""
+import os, subprocess, sys
+ws, relay = os.environ["FAKE_WS"], os.environ["FAKE_RELAY"]
+def remap(s):
+    return s.replace("/home/coder/workspaces", ws).replace("/git-relay", relay)
+a = sys.argv[1:]
+if not a or a[0] != "exec":
+    sys.exit("fake docker: only exec supported")
+a = a[1:]
+env = dict(os.environ); cwd = None
+while a and a[0].startswith("-"):
+    o = a.pop(0)
+    if o == "-i":
+        continue
+    v = a.pop(0)
+    if o == "-e":
+        k, _, val = v.partition("="); env[k] = remap(val)
+    elif o == "-w":
+        cwd = remap(v)
+a.pop(0)  # container name
+cmd = [remap(x) for x in a]
+if cmd[:2] == ["bash", "-lc"]:
+    cmd[1] = "-c"
+if cwd and not os.path.isdir(cwd):
+    cwd = None
+with open(os.path.join(os.environ.get("FAKE_LOG_DIR", "/tmp"), "docker-calls.log"), "a") as f:
+    f.write(" ".join(cmd)[:200] + "\n")
+if cmd[:2] == ["bash", "-s"]:
+    data = remap(sys.stdin.read())
+    p = subprocess.run(cmd, input=data, text=True, env=env, cwd=cwd)
+    sys.exit(p.returncode)
+# Like real `docker exec`: the process runs detached from this client (new session) and its
+# stdio is relayed through pipes, so killing this client does NOT kill the process.
+import threading
+child = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+def pump(src, dst):
+    try:
+        for chunk in iter(lambda: os.read(src.fileno(), 65536), b""):
+            os.write(dst.fileno(), chunk)
+    except OSError:
+        pass
+ts = [threading.Thread(target=pump, args=(child.stdout, sys.stdout), daemon=True),
+      threading.Thread(target=pump, args=(child.stderr, sys.stderr), daemon=True)]
+for t in ts:
+    t.start()
+try:
+    child.stdin.write(sys.stdin.buffer.read())
+    child.stdin.close()
+except OSError:
+    pass
+rc = child.wait()
+for t in ts:
+    t.join(2)
+sys.exit(rc)

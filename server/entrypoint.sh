@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Proposed replacement for us-host/entrypoint.sh (node 4 / container-egress track).
+# Diff vs. original, all behaviour-preserving for the coder user and the egress path:
+#   [E1] gost is started from a root-only YAML config (0600) instead of `-F <url>` on argv,
+#        so upstream proxy credentials (if EGRESS_PROXY_URL ever carries user:pass) never
+#        appear in `ps`/`/proc/<pid>/cmdline` for the coder user.
+#   [E2] gost log level warn + size-based rotation (was: info, one JSON line per connection,
+#        unbounded file; ~300 KB per 2.7 h measured on claude-4, plus a "malformed HTTP request"
+#        error line for every fleet-status /dev/tcp probe).
+#   [E3] TCP keepalive on the listener/handler (cheap; keeps long idle SSE/MCP tunnels from
+#        being silently dropped by NAT on the mihomo/residential side, which shows up as a
+#        hung stream that only fails after the client-side timeout).
+#   [E4] Hard fail (exit 1) if EGRESS_PROXY_URL is empty, unless ORCA_ALLOW_DIRECT_EGRESS=1.
+#        Original only printed a WARNING and continued with direct VPS egress.
+#   [E5] Bounded PTY host terminals (ORCA_DAEMON_MAX_HOST_TERMINALS, default 256 upstream)
+#        and an optional opt-in orcad heap cap (ORCAD_MAX_OLD_SPACE_MB, unset = no change).
+#   [E6] /usr/local/bin/orca-egress-probe installed for fleet-status --check-rtt.
+# Not changed on purpose: TZ alignment, proxy env vars, NO_PROXY, orca-ide serve flags,
+# gosu drop to coder, port. No new outbound destinations are added.
+set -euo pipefail
+
+# 1. Align container timezone with residential proxy region
+TARGET_TZ="${TZ:-America/Los_Angeles}"
+if [ -f "/usr/share/zoneinfo/${TARGET_TZ}" ]; then
+  ln -snf "/usr/share/zoneinfo/${TARGET_TZ}" /etc/localtime
+  echo "${TARGET_TZ}" > /etc/timezone
+fi
+export TZ="${TARGET_TZ}"
+
+# 2. Ensure isolated coder home directories exist with proper ownership
+mkdir -p /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local/bin
+chown coder:coder /home/coder /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local /home/coder/.local/bin
+
+if [ ! -f /home/coder/.bashrc ]; then
+  cp /etc/skel/.bashrc /home/coder/.bashrc 2>/dev/null || touch /home/coder/.bashrc
+  chown coder:coder /home/coder/.bashrc
+fi
+grep -q "ORCA_USER_DATA_PATH" /home/coder/.bashrc || cat >> /home/coder/.bashrc <<'RC_EOF'
+export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
+[ -f /etc/profile.d/orca-proxy.sh ] && source /etc/profile.d/orca-proxy.sh
+RC_EOF
+chown coder:coder /home/coder/.bashrc
+
+# 3. Per-container egress proxy bridge (hides upstream credentials from coder env AND argv)
+PROXY_RAW="${EGRESS_PROXY_URL:-}"
+unset EGRESS_PROXY_URL
+GOST_LOG_LEVEL="${GOST_LOG_LEVEL:-warn}"
+case "${GOST_LOG_LEVEL}" in debug|info|warn|error) ;; *) GOST_LOG_LEVEL=warn ;; esac
+
+if [ -n "${PROXY_RAW}" ]; then
+  install -d -m 700 -o root -g root /etc/gost
+  GOST_CFG=/etc/gost/gost.yaml
+  # [E1] Render config with python (urllib) so user/pass are parsed and YAML-quoted safely.
+  #      The URL is passed via the environment of this one child only, never via argv.
+  ( umask 077
+    GOST_UPSTREAM="${PROXY_RAW}" GOST_LOG_LEVEL="${GOST_LOG_LEVEL}" python3 -I - >"${GOST_CFG}" <<'PY'
+import os, json, sys
+from urllib.parse import urlsplit, unquote
+u = urlsplit(os.environ["GOST_UPSTREAM"])
+scheme = (u.scheme or "http").lower()
+connector = {"socks5h": "socks5", "socks5": "socks5", "socks": "socks5",
+             "http": "http", "https": "http"}.get(scheme)
+if connector is None or not u.hostname or not u.port:
+    sys.stderr.write("unsupported EGRESS_PROXY_URL scheme/host/port\n"); sys.exit(2)
+q = json.dumps  # JSON strings are valid YAML scalars
+node_conn = ["        type: " + connector]
+if u.username is not None:
+    node_conn += ["        auth:",
+                  "          username: " + q(unquote(u.username)),
+                  "          password: " + q(unquote(u.password or ""))]
+dialer = ["        type: tcp"]
+if scheme == "https":
+    dialer += ["        tls:", "          serverName: " + q(u.hostname)]
+host = u.hostname if ":" not in u.hostname else "[" + u.hostname + "]"
+print("\n".join([
+"services:",
+"- name: local-http",
+"  addr: 127.0.0.1:18080",
+"  handler:",
+"    type: http",
+"    chain: egress",
+"    metadata:",
+"      keepalive: true",
+"  listener:",
+"    type: tcp",
+"    metadata:",
+"      keepalive: true",
+"chains:",
+"- name: egress",
+"  hops:",
+"  - name: hop-0",
+"    nodes:",
+"    - name: upstream",
+"      addr: " + q("%s:%d" % (host, u.port)),
+"      connector:"] + node_conn + [
+"      dialer:"] + dialer + [
+"log:",
+"  level: " + os.environ["GOST_LOG_LEVEL"],
+"  format: json",
+"  output: /var/log/gost-proxy.log",
+"  rotation:",
+"    maxSize: 10",
+"    maxBackups: 2",
+"    compress: true",
+]))
+PY
+  )
+  unset PROXY_RAW
+  chmod 600 "${GOST_CFG}"
+  # Fail fast on a config gost cannot parse (prints nothing sensitive: output discarded).
+  if ! timeout 5 /usr/local/bin/gost -C "${GOST_CFG}" -O yaml >/dev/null 2>&1; then
+    echo "[ERROR] gost config rejected; refusing to start without egress bridge" >&2
+    exit 1
+  fi
+  /usr/local/bin/gost -C "${GOST_CFG}" >>/var/log/gost-proxy.stderr 2>&1 &
+  GOST_PID=$!
+  for _ in $(seq 1 25); do
+    # `echo -n` sends 0 bytes -> no "malformed HTTP request" error line per probe
+    if (echo -n >/dev/tcp/127.0.0.1/18080) >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+  done
+  if ! kill -0 "${GOST_PID}" >/dev/null 2>&1; then
+    echo "[ERROR] Local egress proxy bridge failed to start. Check /var/log/gost-proxy.stderr" >&2
+    exit 1
+  fi
+  cat > /etc/profile.d/orca-proxy.sh <<'PROXY_EOF'
+export HTTP_PROXY="http://127.0.0.1:18080"
+export HTTPS_PROXY="http://127.0.0.1:18080"
+export ALL_PROXY="http://127.0.0.1:18080"
+export http_proxy="http://127.0.0.1:18080"
+export https_proxy="http://127.0.0.1:18080"
+export all_proxy="http://127.0.0.1:18080"
+export NO_PROXY="127.0.0.1,localhost,::1"
+export no_proxy="127.0.0.1,localhost,::1"
+PROXY_EOF
+  chmod 644 /etc/profile.d/orca-proxy.sh
+  # shellcheck disable=SC1091
+  source /etc/profile.d/orca-proxy.sh
+  echo "[orca-node] Per-container egress proxy bridge active on 127.0.0.1:18080 (TZ=${TZ}, gost log=${GOST_LOG_LEVEL})"
+elif [ "${ORCA_ALLOW_DIRECT_EGRESS:-0}" = "1" ]; then
+  rm -f /etc/profile.d/orca-proxy.sh
+  echo "[orca-node] WARNING: EGRESS_PROXY_URL empty and ORCA_ALLOW_DIRECT_EGRESS=1 (direct VPS egress). (TZ=${TZ})"
+else
+  # [E4] Never silently fall back to direct egress for a subscription account.
+  echo "[ERROR] EGRESS_PROXY_URL is empty. Refusing to start (set ORCA_ALLOW_DIRECT_EGRESS=1 to override)." >&2
+  exit 1
+fi
+
+# [E6] Install the egress RTT probe if shipped next to the entrypoint in the image.
+if [ -f /usr/local/share/orca/egress-probe.sh ]; then
+  install -m 755 /usr/local/share/orca/egress-probe.sh /usr/local/bin/orca-egress-probe
+fi
+
+export HOME=/home/coder
+export USER=coder
+export LOGNAME=coder
+export PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
+
+# [E5] Resource bounds.
+# ORCA_TERMINAL_MEMORY_MAX is NOT used here: in orcad 1.4.310 it is applied through a
+# `systemctl --user` scope, which does not exist inside these containers (no-op). The docker
+# --memory limit (3 GiB on claude-4) is the real bound.
+export ORCA_DAEMON_MAX_HOST_TERMINALS="${ORCA_DAEMON_MAX_HOST_TERMINALS:-32}"
+# Opt-in only: NODE_OPTIONS is inherited by every node child (incl. user shells/builds),
+# so leave unset unless heap growth of orcad-server is confirmed to be the problem.
+if [ -n "${ORCAD_MAX_OLD_SPACE_MB:-}" ] && [ "${ORCAD_MAX_OLD_SPACE_MB}" -ge 512 ] 2>/dev/null; then
+  export NODE_OPTIONS="--max-old-space-size=${ORCAD_MAX_OLD_SPACE_MB} ${NODE_OPTIONS:-}"
+fi
+PORT="${ORCA_PORT:-16768}"
+
+cd /home/coder/workspaces
+exec gosu coder /opt/orca-server/bin/orca-ide serve \
+  --bind 0.0.0.0 \
+  --port "${PORT}" \
+  --pairing-address 127.0.0.1

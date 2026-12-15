@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+# Node-3 revision of handoff-wip.sh (same CLI + same --json keys; additive "timings_ms").
+#   * source snapshot: one multi-refspec push (was 2 pushes) and no in-container python3
+#     spawn (key=value + base64 instead of JSON-by-python)
+#   * --no-cooldown-write: let fleet-run.py stamp the exact set-until itself (avoids a
+#     duplicate fleet-cooldown.sh spawn that also overwrote the precise reset timestamp)
+#   * target checkout skips the fetch when the WIP commit is already present
+import argparse, base64, json, os, subprocess, sys, time
+from datetime import datetime, timezone
+
+BIN_DIR = os.environ.get("FLEET_BIN_DIR") or "/opt/orca-fleet/bin"
+RELAY_HOST_DIR = os.environ.get("FLEET_RELAY_HOST_DIR") or "/opt/orca-fleet/git-relay"
+
+
+def norm(name):
+    s = (name or "").strip()
+    for pfx in ("orca-", "us-"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+    return s
+
+
+def run(cmd, input_text=None, check=True):
+    p = subprocess.run(cmd, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"Command failed ({p.returncode}): {cmd}\nstderr: {p.stderr.strip()}\nstdout: {p.stdout.strip()}")
+    return p
+
+
+def parse_kv(stdout):
+    out = {}
+    for line in (stdout or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v
+    return out
+
+
+def b64d(s):
+    try:
+        return base64.b64decode((s or "").encode("ascii")).decode("utf-8", "replace").rstrip("\n")
+    except Exception:
+        return ""
+
+
+SNAP_SCRIPT = r"""
+set -euo pipefail
+cd "$REPO_PATH"
+git rev-parse --is-inside-work-tree >/dev/null
+ORIG_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+BASE_SHA=$(git rev-parse --short HEAD)
+git checkout -b "$WIP_BRANCH" >/dev/null 2>&1
+if [ -n "$(git status --porcelain)" ]; then
+  git add -A
+  git -c user.name="Orca Handoff" -c user.email="handoff@local" commit -m "wip: handoff snapshot from ${FROM_INST} at ${TS}" >/dev/null
+  HAD_UNCOMMITTED=1
+else
+  HAD_UNCOMMITTED=0
+fi
+WIP_SHA=$(git rev-parse --short HEAD)
+WIP_FULL=$(git rev-parse HEAD)
+git push -q --force "$RELAY_BARE" "HEAD:refs/heads/${WIP_BRANCH}" "HEAD:refs/heads/fleet/latest" >/dev/null 2>&1
+DIFF_STAT=$(git diff --stat "${BASE_SHA}..HEAD" 2>/dev/null || true)
+RECENT_LOG=$(git log -n 5 --oneline 2>/dev/null || true)
+git checkout "$ORIG_BRANCH" >/dev/null 2>&1 || true
+echo "ORIG_BRANCH=${ORIG_BRANCH}"
+echo "BASE_SHA=${BASE_SHA}"
+echo "WIP_SHA=${WIP_SHA}"
+echo "WIP_FULL=${WIP_FULL}"
+echo "HAD_UNCOMMITTED=${HAD_UNCOMMITTED}"
+echo "DIFF_STAT_B64=$(printf '%s' "$DIFF_STAT" | base64 | tr -d '\n')"
+echo "RECENT_LOG_B64=$(printf '%s' "$RECENT_LOG" | base64 | tr -d '\n')"
+"""
+
+FETCH_SCRIPT = r"""
+set -euo pipefail
+mkdir -p /home/coder/workspaces
+if [ ! -d "$TARGET_PATH/.git" ]; then
+  git clone -q "$RELAY_BARE" "$TARGET_PATH" >/dev/null 2>&1
+  cd "$TARGET_PATH"
+  git remote rename origin relay >/dev/null 2>&1 || true
+else
+  cd "$TARGET_PATH"
+  git remote get-url relay >/dev/null 2>&1 || git remote add relay "$RELAY_BARE"
+fi
+cd "$TARGET_PATH"
+if [ -n "${WIP_FULL:-}" ] && git cat-file -e "${WIP_FULL}^{commit}" 2>/dev/null; then
+  git checkout -B "$WIP_BRANCH" "$WIP_FULL" >/dev/null 2>&1
+  echo "FETCH=0"
+else
+  git fetch -q --no-tags "$RELAY_BARE" "$WIP_BRANCH" >/dev/null 2>&1
+  git checkout -B "$WIP_BRANCH" FETCH_HEAD >/dev/null 2>&1
+  echo "FETCH=1"
+fi
+"""
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--from", dest="src", required=True)
+    ap.add_argument("--to", dest="dst", default="")
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--worktree-path", default="")
+    ap.add_argument("--cooldown-min", type=int, default=0)
+    ap.add_argument("--note", default="")
+    ap.add_argument("--json", action="store_true", dest="json_mode")
+    ap.add_argument("--no-cooldown-write", action="store_true",
+                    help="Report --cooldown-min but do not call fleet-cooldown.sh (caller stamps set-until itself)")
+    args = ap.parse_args(argv)
+
+    t0 = time.time()
+    timings = {}
+    from_inst = norm(args.src)
+    from_cont = f"orca-{from_inst}"
+    repo = args.repo.strip()
+    repo_path = args.worktree_path.strip() or f"/home/coder/workspaces/{repo}"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    wip_branch = f"wip/handoff-{ts}"
+    relay_bare = f"/git-relay/{repo}.git"
+    handoff_md = f"/git-relay/handoff-{repo}-{ts}.md"
+    note = args.note.strip() or "Continue the in-progress task from this WIP branch, run tests, and prepare clean commits."
+
+    # 1. Ensure bare relay repo exists (code only)
+    if not os.path.isdir(f"{RELAY_HOST_DIR}/{repo}.git"):
+        run(["docker", "exec", "-u", "coder", from_cont, "git", "init", "--bare", "-b", "main", relay_bare])
+
+    # 2. Snapshot source repo onto isolated WIP branch & push to /git-relay (single exec, single push)
+    t = time.time()
+    p = run([
+        "docker", "exec", "-i", "-u", "coder",
+        "-e", f"REPO_PATH={repo_path}",
+        "-e", f"WIP_BRANCH={wip_branch}",
+        "-e", f"FROM_INST={from_inst}",
+        "-e", f"TS={ts}",
+        "-e", f"RELAY_BARE={relay_bare}",
+        from_cont, "bash", "-s",
+    ], input_text=SNAP_SCRIPT)
+    timings["snapshot"] = int((time.time() - t) * 1000)
+    kv = parse_kv(p.stdout)
+    if not kv.get("WIP_SHA"):
+        raise RuntimeError(f"snapshot produced no metadata: {p.stdout[-300:]}")
+    meta = {
+        "orig_branch": kv.get("ORIG_BRANCH", ""),
+        "base_sha": kv.get("BASE_SHA", ""),
+        "wip_sha": kv.get("WIP_SHA", ""),
+        "wip_full": kv.get("WIP_FULL", ""),
+        "had_uncommitted": kv.get("HAD_UNCOMMITTED") == "1",
+        "diff_stat": b64d(kv.get("DIFF_STAT_B64")),
+        "recent_log": b64d(kv.get("RECENT_LOG_B64")),
+    }
+
+    # Write clean plain-text handoff brief to the relay dir (owned by 1001:1001)
+    brief_host_path = f"{RELAY_HOST_DIR}/handoff-{repo}-{ts}.md"
+    brief_text = (
+        f"# Task Handoff Snapshot ({repo})\n"
+        f"- From instance: us-{from_inst}\n"
+        f"- Snapshot UTC: {ts}\n"
+        f"- Original branch: {meta['orig_branch']} (base {meta['base_sha']})\n"
+        f"- Handoff WIP branch: {wip_branch} (tip {meta['wip_sha']})\n"
+        f"- Uncommitted edits captured: {meta['had_uncommitted']}\n\n"
+        f"## Handoff Note\n{note}\n\n"
+        f"## Recent Commits\n```\n{meta['recent_log']}\n```\n\n"
+        f"## Diff Stat Since Base\n```\n{meta['diff_stat'] or '(no additional diff since base commit)'}\n```\n"
+    )
+    with open(brief_host_path, "w", encoding="utf-8") as f:
+        f.write(brief_text)
+    try:
+        os.chown(brief_host_path, 1001, 1001)
+    except PermissionError:
+        pass  # offline tests only; production runs as root
+
+    # 3. Record cooldown on source if requested (skipped when the engine stamps set-until itself)
+    if args.cooldown_min > 0 and not args.no_cooldown_write:
+        run([f"{BIN_DIR}/fleet-cooldown.sh", "set", from_inst, str(args.cooldown_min), "handoff_rate_limit"])
+
+    # 4. Pick target instance if not explicitly passed
+    to_inst = norm(args.dst)
+    if not to_inst:
+        pk = run([f"{BIN_DIR}/fleet-pick.sh", "--repo", repo, "--exclude", from_inst, "--json"], check=False)
+        if pk.returncode == 0:
+            try:
+                to_inst = json.loads(pk.stdout)["selected"]["instance"]
+            except Exception:
+                to_inst = ""
+
+    # 5. Checkout WIP branch on target container if one is available
+    target_checked_out = False
+    target_path = None
+    if to_inst:
+        to_cont = f"orca-{to_inst}"
+        target_path = f"/home/coder/workspaces/{repo}"
+        t = time.time()
+        run([
+            "docker", "exec", "-i", "-u", "coder",
+            "-e", f"TARGET_PATH={target_path}",
+            "-e", f"RELAY_BARE={relay_bare}",
+            "-e", f"WIP_BRANCH={wip_branch}",
+            "-e", f"WIP_FULL={meta['wip_full']}",
+            to_cont, "bash", "-s",
+        ], input_text=FETCH_SCRIPT)
+        timings["target_checkout"] = int((time.time() - t) * 1000)
+        target_checked_out = True
+    timings["total"] = int((time.time() - t0) * 1000)
+
+    res = {
+        "ok": True,
+        "from_env": f"us-{from_inst}",
+        "to_env": f"us-{to_inst}" if to_inst else None,
+        "repo": repo,
+        "orig_branch": meta["orig_branch"],
+        "base_sha": meta["base_sha"],
+        "wip_branch": wip_branch,
+        "wip_sha": meta["wip_sha"],
+        "captured_uncommitted": meta["had_uncommitted"],
+        "source_cooldown_min": args.cooldown_min,
+        "handoff_brief_in_container": handoff_md,
+        "target_checked_out": target_checked_out,
+        "target_repo_path": target_path,
+        "timings_ms": timings,
+    }
+    if args.json_mode:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        tgt = res["to_env"] or "<no-other-idle-instance-yet>"
+        print(f"HANDOFF_SNAPSHOT_OK: us-{from_inst} -> {tgt} | branch={wip_branch} ({meta['wip_sha']}) | brief={handoff_md}")
+        if target_checked_out:
+            print(f"Target checked out at {target_path} on {res['to_env']}; read {handoff_md} to continue.")
+
+
+if __name__ == "__main__":
+    main()

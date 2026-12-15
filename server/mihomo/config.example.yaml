@@ -1,0 +1,62 @@
+# Example Mihomo (Clash Meta) multi-port egress routing configuration.
+#
+# Copy to /opt/orca-fleet/mihomo/config.yaml and replace the placeholder proxies
+# with your OWN clean, dedicated residential/ISP egress endpoints (one unique IP per account!).
+# NEVER commit real proxy credentials or IPs to Git.
+
+mixed-port: 0
+allow-lan: true
+bind-address: "172.30.0.2"
+mode: rule
+log-level: warning
+ipv6: false
+
+# Each isolated Claude container connects to its OWN dedicated listener port on 172.30.0.2,
+# which pins 100% of that container's egress to its OWN dedicated upstream proxy.
+listeners:
+  - name: in-claude-1
+    type: mixed
+    port: 10011
+    listen: 172.30.0.2
+    proxy: egress-node-1
+  - name: in-claude-2
+    type: mixed
+    port: 10012
+    listen: 172.30.0.2
+    proxy: egress-node-2
+  - name: in-claude-3
+    type: mixed
+    port: 10013
+    listen: 172.30.0.2
+    proxy: egress-node-3
+
+proxies:
+  # Example 1: SOCKS5 residential proxy (replace host/port/user/pass with your own)
+  - name: egress-node-1
+    type: socks5
+    server: 203.0.113.11
+    port: 1080
+    username: REPLACE_NODE1_USER
+    password: REPLACE_NODE1_PASSWORD
+    udp: false
+
+  # Example 2: HTTP proxy
+  - name: egress-node-2
+    type: http
+    server: 203.0.113.12
+    port: 8080
+    username: REPLACE_NODE2_USER
+    password: REPLACE_NODE2_PASSWORD
+
+  # Example 3: Shadowsocks / VLESS / Trojan (any protocol Mihomo supports)
+  - name: egress-node-3
+    type: socks5
+    server: 203.0.113.13
+    port: 1080
+    username: REPLACE_NODE3_USER
+    password: REPLACE_NODE3_PASSWORD
+    udp: false
+
+# Default rule rejects anything not routed through a dedicated per-node listener.
+rules:
+  - MATCH,REJECT

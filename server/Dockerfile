@@ -1,0 +1,57 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=en_US.UTF-8
+ENV LC_ALL=en_US.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl wget git jq ripgrep openssh-client \
+    python3 python3-pip python3-venv build-essential \
+    tmux tzdata iproute2 dnsutils procps unzip sudo gosu locales vim-tiny less \
+  && locale-gen en_US.UTF-8 \
+  && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js 22 LTS
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+  && apt-get install -y --no-install-recommends nodejs \
+  && rm -rf /var/lib/apt/lists/*
+
+# Install gost v3.3.3 for per-container HTTP/SOCKS5 proxy bridging
+RUN curl -fsSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz -o /tmp/gost.tar.gz \
+  && tar -xzf /tmp/gost.tar.gz -C /tmp gost \
+  && mv /tmp/gost /usr/local/bin/gost \
+  && chmod 755 /usr/local/bin/gost \
+  && rm -f /tmp/gost.tar.gz
+
+# Install headless Orca Server (place tarball in server/cache/orca-server-linux-x64.tar.gz
+# or override ORCA_SERVER_VERSION when building; setup-server.sh can fetch it for you)
+COPY cache/orca-server-linux-x64.tar.gz /tmp/orca-server.tar.gz
+RUN mkdir -p /opt/orca-server \
+  && tar -xzf /tmp/orca-server.tar.gz --strip-components=1 -C /opt/orca-server \
+  && ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide \
+  && rm -f /tmp/orca-server.tar.gz
+
+# Create isolated non-root coder user
+RUN useradd -m -u 1001 -s /bin/bash coder \
+  && echo "coder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/coder \
+  && chmod 440 /etc/sudoers.d/coder
+
+# Install official native Claude Code CLI into /opt/claude-code (never shadowed by /home/coder volume)
+RUN mkdir -p /tmp/claude-install-home /opt/claude-code \
+  && chown -R coder:coder /tmp/claude-install-home /opt/claude-code \
+  && su - coder -c "HOME=/tmp/claude-install-home curl -fsSL https://claude.ai/install.sh | HOME=/tmp/claude-install-home bash" \
+  && CLAUDE_BIN="$(readlink -f /tmp/claude-install-home/.local/bin/claude)" \
+  && cp -a "${CLAUDE_BIN}" /opt/claude-code/claude \
+  && chmod 755 /opt/claude-code/claude \
+  && ln -sf /opt/claude-code/claude /usr/local/bin/claude \
+  && rm -rf /tmp/claude-install-home \
+  && su - coder -c "claude --version && orca-ide --version && node -v"
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+# Credential-free egress RTT probe used by fleet-status --check-rtt (installed by entrypoint)
+COPY bin/egress-probe.sh /usr/local/share/orca/egress-probe.sh
+RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/share/orca/egress-probe.sh
+
+# node4: run containers with `docker run --init` (tini as PID 1) so orphaned claude/bash
+# children from closed PTYs are reaped even if orcad restarts.
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

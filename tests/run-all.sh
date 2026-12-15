@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# run-all.sh — Offline test runner for orca-claude (no Docker, no real SSH, no LLM calls).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+echo "=== 1/5 Shell syntax checks (bash -n) ==="
+bash -n \
+  "${ROOT}"/server/entrypoint.sh \
+  "${ROOT}"/server/setup-server.sh \
+  "${ROOT}"/server/bin/fleet-status.sh \
+  "${ROOT}"/server/bin/fleet-pick.sh \
+  "${ROOT}"/server/bin/fleet-repos.sh \
+  "${ROOT}"/server/bin/fleet-run.sh \
+  "${ROOT}"/server/bin/fleet-runs.sh \
+  "${ROOT}"/server/bin/fleet-cooldown.sh \
+  "${ROOT}"/server/bin/egress-probe.sh \
+  "${ROOT}"/server/bin/apply-killswitch.sh \
+  "${ROOT}"/server/bin/add-instance.sh \
+  "${ROOT}"/server/bin/set-proxy.sh \
+  "${ROOT}"/server/bin/check-egress.sh \
+  "${ROOT}"/server/bin/pair-code.sh \
+  "${ROOT}"/server/tuning/*.sh \
+  "${ROOT}"/client/orca-claude.sh \
+  "${ROOT}"/client/macos/*.sh \
+  "${ROOT}"/client/linux/*.sh \
+  "${ROOT}"/client/windows/install-wsl.sh \
+  "${ROOT}"/scripts/secret-scan.sh \
+  "${ROOT}"/tests/test_client_cli.sh
+echo "ok   - all shell scripts passed bash -n"
+
+echo "=== 2/5 Python bytecode compilation (py_compile) ==="
+python3 -m py_compile \
+  "${ROOT}/server/bin/fleet_probe.py" \
+  "${ROOT}/server/bin/fleet-run.py" \
+  "${ROOT}/server/bin/handoff-wip.sh" \
+  "${ROOT}/tests/test_fleet_probe_rtt.py" \
+  "${ROOT}/tests/test_fleet_run.py" \
+  "${ROOT}/tests/test_windows_ps_lint.py"
+echo "ok   - all Python scripts compiled cleanly"
+
+echo "=== 3/5 Fleet probe V2 + RTT weighting unit tests ==="
+python3 -m unittest "${ROOT}/tests/test_fleet_probe_rtt.py" -v
+
+echo "=== 4/5 Fleet runtime & streaming engine tests (37+ tests) ==="
+python3 -W error::ResourceWarning -m unittest "${ROOT}/tests/test_fleet_run.py"
+
+echo "=== 5/5 Client CLI closed-loop tests & Windows PowerShell lint ==="
+bash "${ROOT}/tests/test_client_cli.sh"
+python3 "${ROOT}/tests/test_windows_ps_lint.py"
+
+echo ""
+echo "ALL_OFFLINE_TESTS_PASSED"

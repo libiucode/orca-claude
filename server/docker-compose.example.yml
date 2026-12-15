@@ -1,0 +1,61 @@
+# Example Docker Compose topology for an isolated multi-account Orca + Claude fleet.
+#
+# Copy to /opt/orca-fleet/docker-compose.yml (or let setup-server.sh generate it).
+# Security invariants:
+#   1. All claude-* containers sit ONLY on z_claude_isolated (bridge br-orca-claude).
+#   2. apply-killswitch.sh blocks all direct outbound traffic from br-orca-claude;
+#      containers can ONLY reach the internet via orca-mihomo (172.30.0.2).
+#   3. Every Orca port is published STRICTLY on 127.0.0.1 (never 0.0.0.0) and reached
+#      from your Mac / Linux / Windows machine via SSH local port forwarding.
+#   4. Every container runs with `init: true` (tini) and IPv6 disabled.
+
+networks:
+  mihomo_wan:
+    driver: bridge
+  z_claude_isolated:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-orca-claude
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+services:
+  mihomo:
+    image: metacubex/mihomo:latest
+    container_name: orca-mihomo
+    restart: unless-stopped
+    networks:
+      mihomo_wan:
+      z_claude_isolated:
+        ipv4_address: 172.30.0.2
+    volumes:
+      - ./mihomo:/root/.config/mihomo:ro
+    mem_limit: 512m
+
+  # First node example (add more with `/opt/orca-fleet/bin/add-instance.sh`).
+  claude-1:
+    image: orca-claude-node:v2
+    container_name: orca-claude-1
+    hostname: fleet-claude-1
+    init: true
+    restart: unless-stopped
+    depends_on:
+      - mihomo
+    networks:
+      - z_claude_isolated
+    env_file:
+      - ./instances/claude-1/.env
+    ports:
+      - "127.0.0.1:16768:16768"
+    volumes:
+      - ./instances/claude-1/home:/home/coder
+      - ./git-relay:/git-relay
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    shm_size: 256m
+    mem_limit: 3g

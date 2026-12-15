@@ -1,0 +1,29 @@
+[Unit]
+Description=Orca Claude Fleet SSH Loopback Tunnel (port %i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/orca-claude/config.env
+ExecStart=/usr/bin/ssh -N -T \
+  -o BatchMode=yes \
+  -o ExitOnForwardFailure=yes \
+  -o ConnectTimeout=10 \
+  -o ServerAliveInterval=10 \
+  -o ServerAliveCountMax=3 \
+  -o TCPKeepAlive=no \
+  -o "IPQoS=af21 af21" \
+  -o Compression=no \
+  -o ControlMaster=no \
+  -o ControlPath=none \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=${ORCA_FLEET_KNOWN_HOSTS} \
+  -i ${ORCA_FLEET_SSH_KEY} \
+  -L 127.0.0.1:%i:127.0.0.1:%i \
+  ${ORCA_FLEET_HOST}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
