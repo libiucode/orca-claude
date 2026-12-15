@@ -1,0 +1,2 @@
+# Keep server/cache directory tracked so Docker builds succeed even without a pre-placed tarball.
+# Place your headless orca-server-linux-x64.tar.gz here when building or running locally (gitignored).

@@ -19,6 +19,9 @@ if [ -f "${CONFIG_FILE}" ]; then
   . "${CONFIG_FILE}"
 fi
 
+FLEET_MODE="${ORCA_FLEET_MODE:-docker-fleet}"
+SINGLE_ENV_NAME="${ORCA_SINGLE_ENV_NAME:-us-claude-1}"
+USAGE_HUB_PORT="${ORCA_USAGE_HUB_PORT:-}"
 REMOTE_HOST="${ORCA_FLEET_HOST:-${US_CLAUDE_REMOTE_HOST:-}}"
 SSH_KEY="${ORCA_FLEET_SSH_KEY:-${CONFIG_DIR}/id_ed25519}"
 KNOWN_HOSTS="${ORCA_FLEET_KNOWN_HOSTS:-${CONFIG_DIR}/known_hosts}"
@@ -30,7 +33,13 @@ US_CLAUDE_HOME="${ORCA_CLAUDE_HOME:-${US_CLAUDE_HOME:-${HOME}/.orca-claude}}"
 JOURNAL="${US_CLAUDE_HOME}/journal.tsv"
 REMOTE_WS="/home/coder/workspaces"
 FLEET_BASE_PORT="${ORCA_FLEET_BASE_PORT:-16768}"
-FLEET_NODE_COUNT="${ORCA_FLEET_NODE_COUNT:-5}"
+if [ -n "${ORCA_FLEET_NODE_COUNT:-}" ]; then
+  FLEET_NODE_COUNT="${ORCA_FLEET_NODE_COUNT}"
+elif [ "${FLEET_MODE}" = "single" ]; then
+  FLEET_NODE_COUNT=1
+else
+  FLEET_NODE_COUNT=5
+fi
 FLEET_EXTRA_PORTS="${ORCA_FLEET_EXTRA_PORTS:-}"
 FLEET_PORTS_EXPLICIT="${ORCA_FLEET_PORTS:-}"
 SSH_TEST_HOOK="${ORCA_CLAUDE_SSH:-${US_CLAUDE_SSH:-}}"
@@ -214,6 +223,10 @@ fleet_ports_list() {
 }
 
 list_tunnel_ports() {
+  if [ -n "${ORCA_DOCTOR_LISTENING_PORTS+x}" ]; then
+    printf '%s' "${ORCA_DOCTOR_LISTENING_PORTS}"
+    return 0
+  fi
   local ports p found=""
   ports="$(fleet_ports_list)"
   if command -v lsof >/dev/null 2>&1; then
@@ -228,6 +241,11 @@ list_tunnel_ports() {
     done
   fi
   printf '%s' "${found}"
+}
+
+file_perm_octal() {
+  local p="$1"
+  stat -c %a "$p" 2>/dev/null || stat -f %Lp "$p" 2>/dev/null || echo ""
 }
 
 ssh_us() {
@@ -362,7 +380,10 @@ Commands (original, all still supported)
       --dry-run                          (new) print the plan, touch nothing
 
   status [--check-egress] [--check-rtt] [--fresh] [--deep] [--json]
-                                         Show SSH tunnels + mux + 5-node fleet, RTT & 5H/7D quota board
+                                         Show SSH tunnels + mux + single/fleet runtime status
+  doctor [--json]                        Run end-to-end health & delivery acceptance checklist
+                                         ([PASS]/[WARN]/[FAIL]: config/key, SSH/mux, tunnels,
+                                         remote single/docker-fleet runtime, Orca pairing, UsageHub)
   egress-check [--lock-baseline] [--check-split] [--node <claude-N>] [--clear-drift <claude-N>] [--json] [--mask-ip]
                                          Verify/lock egress IP+country+ASN baseline, trip Fail-Closed drift circuit-breaker,
                                          or run low-frequency Cloudflare /cdn-cgi/trace split-routing check
@@ -524,7 +545,10 @@ run_auto() {
     return 1
   fi
 
-  local REMOTE_CMD="/opt/orca-fleet/bin/fleet-run.sh --prompt-stdin"
+  local REMOTE_CMD="${REMOTE_FLEET_DIR}/bin/fleet-run.sh --prompt-stdin"
+  if [ "${FLEET_MODE}" = "single" ]; then
+    REMOTE_CMD="${REMOTE_FLEET_DIR}/bin/single-run.sh --prompt-stdin"
+  fi
   if [ ${#REMOTE_ARGS[@]} -gt 0 ]; then
     local arg
     for arg in "${REMOTE_ARGS[@]}"; do
@@ -863,7 +887,10 @@ cmd_work() {
   DIRTY="$(git -C "${TOP}" status --porcelain | wc -l | tr -d ' ')"
   TRACKED_DIRTY="$(git -C "${TOP}" status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
 
-  local REMOTE_CMD="/opt/orca-fleet/bin/fleet-run.sh --prompt-stdin --json --repo $(q "${NAME}")"
+  local REMOTE_CMD="${REMOTE_FLEET_DIR}/bin/fleet-run.sh --prompt-stdin --json --repo $(q "${NAME}")"
+  if [ "${FLEET_MODE}" = "single" ]; then
+    REMOTE_CMD="${REMOTE_FLEET_DIR}/bin/single-run.sh --prompt-stdin --json --repo $(q "${NAME}")"
+  fi
   if [ ${#RUN_ARGS[@]} -gt 0 ]; then
     local a
     for a in "${RUN_ARGS[@]}"; do REMOTE_CMD+=" $(q "$a")"; done
@@ -1333,19 +1360,28 @@ dispatch_orca_worker() {
   [ -n "${PREFER}" ] && PICK_ARGS+=" --prefer $(q "${PREFER}")"
   [ -n "${EXCLUDE}" ] && PICK_ARGS+=" --exclude $(q "${EXCLUDE}")"
 
-  local PICK_JSON ALIGN=""
-  if [ "${SYNC}" -eq 1 ] && [ -n "${REPO}" ]; then
-    local PREP_OUT PREP_SCRIPT
-    PREP_SCRIPT="${DISPATCH_PREP_SCRIPT}${REMOTE_ALIGN_SCRIPT}${DISPATCH_PREP_TAIL}"
-    PREP_OUT="$(printf '%s' "${PREP_SCRIPT}" | ssh_us "$(with_post "bash -s -- $(q "${REMOTE_WS}/${REPO}") $(q "/git-relay/${REPO}.git")${PICK_ARGS}")" || true)"
-    PUSH_POST_CMD=""
-    PICK_JSON="$(printf '%s\n' "${PREP_OUT}" | sed '/^@@US_CLAUDE_PICK_END@@$/,$d')"
-    ALIGN="$(printf '%s\n' "${PREP_OUT}" | sed '1,/^@@US_CLAUDE_PICK_END@@$/d' | tail -n 1)"
+  local PICK_JSON="" ALIGN="" TARGET_ENV="" TARGET_INST="" HAS_REPO="0"
+  if [ "${FLEET_MODE}" = "single" ]; then
+    TARGET_ENV="${SINGLE_ENV_NAME}"
+    TARGET_INST="single"
+    if [ "${SYNC}" -eq 1 ] && [ -n "${REPO}" ]; then
+      ALIGN="$(printf '%s' "${REMOTE_ALIGN_SCRIPT}" | ssh_us "$(with_post "runuser -u coder -- env REPO_PATH=$(q "${REMOTE_WS}/${REPO}") RELAY_BARE=$(q "${RELAY_DIR}/${REPO}.git") bash -s")" 2>/dev/null | tail -n 1 || true)"
+      PUSH_POST_CMD=""
+    elif [ -n "${REPO}" ]; then
+      HAS_REPO="1"
+    fi
   else
-    PICK_JSON="$(ssh_us "/opt/orca-fleet/bin/fleet-pick.sh --json${PICK_ARGS}" || true)"
-  fi
-  local TARGET_ENV="" TARGET_INST="" HAS_REPO="0"
-  read -r TARGET_ENV TARGET_INST HAS_REPO < <(python3 -c '
+    if [ "${SYNC}" -eq 1 ] && [ -n "${REPO}" ]; then
+      local PREP_OUT PREP_SCRIPT
+      PREP_SCRIPT="${DISPATCH_PREP_SCRIPT}${REMOTE_ALIGN_SCRIPT}${DISPATCH_PREP_TAIL}"
+      PREP_OUT="$(printf '%s' "${PREP_SCRIPT}" | ssh_us "$(with_post "bash -s -- $(q "${REMOTE_WS}/${REPO}") $(q "/git-relay/${REPO}.git")${PICK_ARGS}")" || true)"
+      PUSH_POST_CMD=""
+      PICK_JSON="$(printf '%s\n' "${PREP_OUT}" | sed '/^@@US_CLAUDE_PICK_END@@$/,$d')"
+      ALIGN="$(printf '%s\n' "${PREP_OUT}" | sed '1,/^@@US_CLAUDE_PICK_END@@$/d' | tail -n 1)"
+    else
+      PICK_JSON="$(ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-pick.sh --json${PICK_ARGS}" || true)"
+    fi
+    read -r TARGET_ENV TARGET_INST HAS_REPO < <(python3 -c '
 import sys, json
 try:
     d = json.loads(sys.stdin.read())
@@ -1358,9 +1394,10 @@ if not s:
 else:
     print(s["env_name"], s["instance"], "1" if repo and repo in (s.get("repos") or []) else "0")
 ' "${REPO}" <<< "${PICK_JSON}") || true
-  if [ -z "${TARGET_ENV:-}" ] || [ "${TARGET_ENV}" = "-" ]; then
-    echo "ERROR: no eligible US Claude account right now (all busy or rate-limited). See: us-claude board" >&2
-    return 3
+    if [ -z "${TARGET_ENV:-}" ] || [ "${TARGET_ENV}" = "-" ]; then
+      echo "ERROR: no eligible US Claude account right now (all busy or rate-limited). See: us-claude board" >&2
+      return 3
+    fi
   fi
 
   local REPO_PATH=""
@@ -1529,13 +1566,327 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# doctor — End-to-end health & delivery acceptance checklist (single & docker-fleet)
+# ---------------------------------------------------------------------------
+cmd_doctor() {
+  local JSON_MODE=0
+  local a
+  for a in "$@"; do
+    case "$a" in
+      --json) JSON_MODE=1 ;;
+      -h|--help) usage; return 0 ;;
+    esac
+  done
+
+  local TMP_DOC
+  TMP_DOC="$(mktemp -d "$(safe_tmpdir)/orca-doctor.XXXXXX")"
+  trap 'rm -rf "${TMP_DOC:-}"' EXIT
+  local CHECKS_TSV="${TMP_DOC}/checks.tsv"
+  : > "${CHECKS_TSV}"
+
+  local PASS_C=0 WARN_C=0 FAIL_C=0
+
+  doc_add() {
+    # id status title detail hint
+    local id="$1" st="$2" title="$3" detail="$4" hint="${5:-}"
+    case "${st}" in
+      PASS) PASS_C=$((PASS_C + 1)) ;;
+      WARN) WARN_C=$((WARN_C + 1)) ;;
+      FAIL) FAIL_C=$((FAIL_C + 1)) ;;
+    esac
+    # Strip newlines/tabs so TSV remains strictly 5 columns
+    detail="$(printf '%s' "${detail}" | tr '\n\t' '  ')"
+    hint="$(printf '%s' "${hint}" | tr '\n\t' '  ')"
+    printf '%s\t%s\t%s\t%s\t%s\n' "${id}" "${st}" "${title}" "${detail}" "${hint}" >> "${CHECKS_TSV}"
+  }
+
+  # 1. Config & SSH key permissions
+  local cfg_issues="" key_perm=""
+  if [ -z "${REMOTE_HOST}" ] && [ -z "${SSH_TEST_HOOK}" ]; then
+    cfg_issues="ORCA_FLEET_HOST is empty"
+  fi
+  if [ ! -f "${SSH_KEY}" ] && [ -z "${SSH_TEST_HOOK}" ]; then
+    cfg_issues="${cfg_issues:+${cfg_issues}; }SSH key missing (${SSH_KEY})"
+  elif [ -f "${SSH_KEY}" ]; then
+    key_perm="$(file_perm_octal "${SSH_KEY}")"
+    case "${key_perm}" in
+      600|400) ;;
+      "") ;;
+      *) cfg_issues="${cfg_issues:+${cfg_issues}; }SSH key permission too open (${key_perm}, expected 600)" ;;
+    esac
+  fi
+  if [ ! -f "${KNOWN_HOSTS}" ] && [ -z "${SSH_TEST_HOOK}" ]; then
+    cfg_issues="${cfg_issues:+${cfg_issues}; }known_hosts missing (${KNOWN_HOSTS})"
+  fi
+
+  if [ -n "${cfg_issues}" ]; then
+    doc_add "config_key" "FAIL" "Config & SSH key permissions" "${cfg_issues}" \
+      "Run chmod 600 '${SSH_KEY}' and verify '${CONFIG_FILE}'"
+  else
+    local perm_note="${key_perm:-hook}"
+    doc_add "config_key" "PASS" "Config & SSH key permissions" \
+      "mode=${FLEET_MODE}, host=${REMOTE_HOST:-test-hook}, key_perm=${perm_note}" ""
+  fi
+
+  # 2. SSH connectivity & ControlMaster status
+  local SSH_OK=0 MUX_STATE="disabled"
+  if [ -n "${SSH_TEST_HOOK}" ] || { [ -n "${REMOTE_HOST}" ] && [ -f "${SSH_KEY}" ] && [ -f "${KNOWN_HOSTS}" ]; }; then
+    if [ "${US_SSH_MUX}" = "1" ] && [ -z "${SSH_TEST_HOOK}" ]; then
+      build_ssh_opts
+      if with_deadline 2 ssh "${SSH_BASE_OPTS[@]}" -O check "${REMOTE_HOST}" >/dev/null 2>&1; then
+        MUX_STATE="warm"
+      else
+        MUX_STATE="cold"
+      fi
+    elif [ -n "${SSH_TEST_HOOK}" ]; then
+      MUX_STATE="test-hook"
+    fi
+    if ssh_us "echo ORCA_SSH_OK" 2>/dev/null | grep -q "ORCA_SSH_OK"; then
+      SSH_OK=1
+      if [ "${US_SSH_MUX}" = "1" ] && [ -z "${SSH_TEST_HOOK}" ]; then
+        if with_deadline 2 ssh "${SSH_BASE_OPTS[@]}" -O check "${REMOTE_HOST}" >/dev/null 2>&1; then
+          MUX_STATE="warm"
+        fi
+      fi
+      doc_add "ssh_mux" "PASS" "SSH connectivity & ControlMaster" \
+        "connected to ${REMOTE_HOST:-test-hook} (mux=${MUX_STATE})" ""
+    else
+      doc_add "ssh_mux" "FAIL" "SSH connectivity & ControlMaster" \
+        "cannot connect to ${REMOTE_HOST:-<unset>} (mux=${MUX_STATE})" \
+        "Verify VPS authorized_keys, known_hosts, and network reachability"
+    fi
+  else
+    doc_add "ssh_mux" "FAIL" "SSH connectivity & ControlMaster" \
+      "skipped because config/key check failed" "Fix config & SSH key first"
+  fi
+
+  # 3. Local required tunnel ports listening
+  local REQ_PORTS LISTEN_RAW MISSING_PORTS="" REQ_COUNT=0 UP_COUNT=0 p
+  REQ_PORTS="$(fleet_ports_list)"
+  LISTEN_RAW="$(list_tunnel_ports)"
+  for p in ${REQ_PORTS}; do
+    REQ_COUNT=$((REQ_COUNT + 1))
+    case " ${LISTEN_RAW} " in
+      *":${p} "*|*":${p},"*|*" ${p} "*)
+        UP_COUNT=$((UP_COUNT + 1))
+        ;;
+      *)
+        MISSING_PORTS="${MISSING_PORTS:+${MISSING_PORTS} }${p}"
+        ;;
+    esac
+  done
+  if [ "${REQ_COUNT}" -eq 0 ]; then
+    doc_add "tunnels" "WARN" "Local SSH tunnel ports" "no ports configured" ""
+  elif [ -z "${MISSING_PORTS}" ]; then
+    doc_add "tunnels" "PASS" "Local SSH tunnel ports" \
+      "all ${UP_COUNT}/${REQ_COUNT} loopback ports listening (${REQ_PORTS})" ""
+  else
+    doc_add "tunnels" "FAIL" "Local SSH tunnel ports" \
+      "${UP_COUNT}/${REQ_COUNT} listening; missing: ${MISSING_PORTS}" \
+      "Start local tunnels (macOS: gen-tunnels.sh --install, Linux: systemctl --user start orca-claude-tunnel@<port>, WSL: orca-claude-tunnels start)"
+  fi
+
+  # 4. Remote runtime health (mode-aware)
+  if [ "${SSH_OK}" -eq 1 ]; then
+    if [ "${FLEET_MODE}" = "single" ]; then
+      local ST_JSON="${TMP_DOC}/single-status.json"
+      ssh_us "${REMOTE_FLEET_DIR}/bin/single-status.sh --json" > "${ST_JSON}" 2>/dev/null || true
+      eval "$(python3 - "${ST_JSON}" <<'PY'
+import json, shlex, sys
+try:
+    raw = open(sys.argv[1], encoding="utf-8").read()
+    d = json.loads(raw[raw.index("{"):]) if "{" in raw else {}
+except Exception:
+    d = {}
+if not d:
+    st, det, hint = "FAIL", "could not query single-status.sh on VPS", "Re-run server/setup-server.sh --mode single"
+else:
+    svc = d.get("service_state", "unknown")
+    loop = bool(d.get("loopback_listening"))
+    pub = bool(d.get("public_exposed"))
+    cver = d.get("claude_version") or ""
+    cauth = d.get("claude_auth") or "unknown"
+    port = d.get("port", 16768)
+    det = f"orca-single.service={svc}, loopback=127.0.0.1:{port}({'up' if loop else 'down'}), claude={cver or 'missing'}, auth={cauth}"
+    if svc != "active" or not loop or pub or not cver:
+        st = "FAIL"
+        hint = "Check `systemctl status orca-single.service` and ensure binding is 127.0.0.1 only"
+        if pub:
+            det += " [PUBLIC_EXPOSED!]"
+    elif cauth not in ("logged_in", "api_key"):
+        st = "WARN"
+        hint = "End-user action required: run `su - coder -c 'claude auth login'` (or configure personal ANTHROPIC_API_KEY)"
+    else:
+        st = "PASS"
+        hint = ""
+print("R_ST=" + shlex.quote(st))
+print("R_DET=" + shlex.quote(det))
+print("R_HINT=" + shlex.quote(hint))
+PY
+)"
+      doc_add "remote_runtime" "${R_ST}" "Remote runtime (single mode)" "${R_DET}" "${R_HINT}"
+    else
+      local ST_JSON="${TMP_DOC}/fleet-status.json"
+      ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-status.sh --json" > "${ST_JSON}" 2>/dev/null || true
+      eval "$(python3 - "${ST_JSON}" <<'PY'
+import json, shlex, sys
+try:
+    raw = open(sys.argv[1], encoding="utf-8").read()
+    d = json.loads(raw[raw.index("{"):]) if "{" in raw else {}
+except Exception:
+    d = {}
+if not d:
+    st, det, hint = "FAIL", "could not query fleet-status.sh on VPS", "Verify /opt/orca-fleet/bin/fleet-status.sh"
+else:
+    ks = d.get("killswitch")
+    ks_ok = (ks is True) or (str(ks).upper() in ("ON", "ACTIVE", "TRUE", "1"))
+    mih = str(d.get("mihomo") or d.get("mihomo_status") or "").lower()
+    mih_ok = mih in ("running", "up", "ok", "active")
+    insts = d.get("instances") or []
+    total = len(insts)
+    ready = 0
+    drifted = []
+    for it in insts:
+        if it.get("ready") or str(it.get("status", "")).upper() == "READY":
+            ready += 1
+        cd = str(it.get("cooldown_reason") or it.get("cooldown") or "")
+        if "egress_drift" in cd:
+            drifted.append(it.get("instance") or it.get("name") or "?")
+    det = f"KillSwitch={'ON' if ks_ok else 'OFF'}, Mihomo={mih or 'unknown'}, Ready={ready}/{total}, egress_drift={len(drifted)}"
+    if (not ks_ok) or (not mih_ok) or (total > 0 and ready == 0):
+        st = "FAIL"
+        hint = "Check `orca-claude status` and VPS `orca-killswitch.service` / `orca-mihomo`"
+    elif drifted:
+        st = "WARN"
+        hint = f"Egress drift tripped on {','.join(drifted)}; inspect with `orca-claude egress-check`"
+    elif total == 0:
+        st = "WARN"
+        hint = "No docker-fleet containers added yet; add nodes with `add-instance.sh`"
+    elif ready < total:
+        st = "WARN"
+        hint = "Some nodes are not READY; inspect with `orca-claude status`"
+    else:
+        st = "PASS"
+        hint = ""
+print("R_ST=" + shlex.quote(st))
+print("R_DET=" + shlex.quote(det))
+print("R_HINT=" + shlex.quote(hint))
+PY
+)"
+      doc_add "remote_runtime" "${R_ST}" "Remote runtime (docker-fleet)" "${R_DET}" "${R_HINT}"
+    fi
+  else
+    doc_add "remote_runtime" "FAIL" "Remote runtime (${FLEET_MODE})" \
+      "skipped because SSH is unreachable" "Fix SSH connectivity first"
+  fi
+
+  # 5. Local Orca pairing environment
+  if command -v "${ORCA_BIN}" >/dev/null 2>&1; then
+    local ORCA_OUT=""
+    ORCA_OUT="$("${ORCA_BIN}" environment list --json 2>/dev/null || true)"
+    local WANT_PREFIX="us-claude-"
+    [ "${FLEET_MODE}" = "single" ] && WANT_PREFIX="${SINGLE_ENV_NAME}"
+    if printf '%s' "${ORCA_OUT}" | grep -q "${WANT_PREFIX}"; then
+      doc_add "orca_pairing" "PASS" "Local Orca pairing" \
+        "${ORCA_BIN} CLI installed and '${WANT_PREFIX}' environment paired" ""
+    else
+      doc_add "orca_pairing" "WARN" "Local Orca pairing" \
+        "${ORCA_BIN} CLI installed, but '${WANT_PREFIX}' not paired yet" \
+        "Run: orca-claude pair $([ "${FLEET_MODE}" = "single" ] && echo "${SINGLE_ENV_NAME}" || echo "claude-1")"
+    fi
+  else
+    doc_add "orca_pairing" "WARN" "Local Orca pairing" \
+      "local '${ORCA_BIN}' CLI not found (optional if using terminal CLI only)" \
+      "Install Orca Desktop if you want GUI remote worktrees, then run: orca-claude pair"
+  fi
+
+  # 6. Optional UsageHub /health & cusage status
+  local HUB_PORT="${USAGE_HUB_PORT}"
+  if [ -z "${HUB_PORT}" ]; then
+    case " ${REQ_PORTS} " in
+      *" 18790 "*) HUB_PORT="18790" ;;
+    esac
+  fi
+  local HUB_URL="${ORCA_DOCTOR_HUB_HEALTH_URL:-}"
+  if [ -n "${HUB_PORT}" ] || [ -n "${HUB_URL}" ] || command -v cusage >/dev/null 2>&1; then
+    local HP="${HUB_PORT:-18790}"
+    local HBASE="${HUB_URL:-http://127.0.0.1:${HP}}"
+    HBASE="${HBASE%/}"
+    local HUB_OK=0 CUSAGE_NOTE="cusage: not-installed"
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsS --max-time 3 "${HBASE}/health" >/dev/null 2>&1 || curl -fsS --max-time 3 "${HBASE}/healthz" >/dev/null 2>&1; then
+        HUB_OK=1
+      fi
+    fi
+    if command -v cusage >/dev/null 2>&1; then
+      if cusage status >/dev/null 2>&1; then
+        CUSAGE_NOTE="cusage: ok"
+      else
+        CUSAGE_NOTE="cusage: warn"
+      fi
+    fi
+    if [ "${HUB_OK}" -eq 1 ]; then
+      doc_add "usage_hub" "PASS" "UsageHub (optional)" \
+        "${HBASE}/health OK (${CUSAGE_NOTE})" ""
+    else
+      doc_add "usage_hub" "WARN" "UsageHub (optional)" \
+        "${HBASE}/health unreachable (${CUSAGE_NOTE})" \
+        "Ensure UsageHub service and port ${HP} tunnel are running"
+    fi
+  else
+    doc_add "usage_hub" "PASS" "UsageHub (optional)" "not enabled (skipped)" ""
+  fi
+
+  if [ "${JSON_MODE}" -eq 1 ]; then
+    python3 - "${CHECKS_TSV}" "${FLEET_MODE}" "${PASS_C}" "${WARN_C}" "${FAIL_C}" <<'PY'
+import json, sys
+checks = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) >= 5:
+        checks.append({
+            "id": parts[0],
+            "status": parts[1],
+            "title": parts[2],
+            "detail": parts[3],
+            "hint": parts[4],
+        })
+fail_c = int(sys.argv[5])
+print(json.dumps({
+    "ok": fail_c == 0,
+    "mode": sys.argv[2],
+    "pass": int(sys.argv[3]),
+    "warn": int(sys.argv[4]),
+    "fail": fail_c,
+    "checks": checks,
+}, ensure_ascii=False, indent=2))
+PY
+  else
+    echo "=== orca-claude doctor (mode=${FLEET_MODE}) ==="
+    while IFS="$(printf '\t')" read -r _id st title detail hint; do
+      printf '[%s] %s — %s\n' "${st}" "${title}" "${detail}"
+      [ -n "${hint}" ] && printf '       hint: %s\n' "${hint}"
+    done < "${CHECKS_TSV}"
+    echo "---"
+    if [ "${FAIL_C}" -eq 0 ]; then
+      printf 'Summary: %d PASS, %d WARN, %d FAIL  ->  READY\n' "${PASS_C}" "${WARN_C}" "${FAIL_C}"
+    else
+      printf 'Summary: %d PASS, %d WARN, %d FAIL  ->  ACTION REQUIRED\n' "${PASS_C}" "${WARN_C}" "${FAIL_C}"
+    fi
+  fi
+
+  rm -rf "${TMP_DOC}"
+  [ "${FAIL_C}" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
 # Main dispatch table
 # ---------------------------------------------------------------------------
 if [ $# -eq 0 ]; then
   CMD="status"
 else
   case "$1" in
-    run|dispatch|status|egress-check|repos|push|pull|runs|pick|cooldown|handoff|pair|add-node|mux|work|go|fanout|board|-h|--help|help)
+    run|dispatch|status|doctor|egress-check|repos|push|pull|runs|pick|cooldown|handoff|pair|add-node|mux|work|go|fanout|board|-h|--help|help)
       CMD="$1"
       shift
       ;;
@@ -1549,9 +1900,51 @@ fi
 case "${CMD}" in
   run) run_auto "$@" ;;
   work|go) cmd_work "$@" ;;
-  fanout) cmd_fanout "$@" ;;
-  board) cmd_board "$@" ;;
+  fanout)
+    if [ "${FLEET_MODE}" = "single" ]; then
+      echo "ERROR: 'fanout' requires multi-account docker-fleet mode (ORCA_FLEET_MODE=docker-fleet)." >&2
+      exit 1
+    fi
+    cmd_fanout "$@"
+    ;;
+  board)
+    if [ "${FLEET_MODE}" = "single" ]; then
+      IS_JSON=0
+      for a in "$@"; do [ "$a" = "--json" ] && IS_JSON=1; done
+      if [ "${IS_JSON}" -eq 1 ]; then
+        ST="$(ssh_us "${REMOTE_FLEET_DIR}/bin/single-status.sh --json" 2>/dev/null || echo 'null')"
+        python3 - "${ST}" "${JOURNAL}" <<'PY'
+import json, os, sys
+try:
+    st = json.loads(sys.argv[1])
+except Exception:
+    st = None
+j = []
+if os.path.exists(sys.argv[2]):
+    for l in open(sys.argv[2], encoding="utf-8").read().splitlines()[-10:]:
+        f = l.split("\t")
+        if len(f) >= 9:
+            j.append(dict(zip(["ts", "kind", "repo", "dir", "ref", "env", "local_branch", "sha", "status"], f)))
+print(json.dumps({"mode": "single", "status": st, "journal": j}, ensure_ascii=False, indent=2))
+PY
+      else
+        PORTS_UP="$(list_tunnel_ports)"
+        echo "=== Local SSH Tunnel ports: ${PORTS_UP:-DOWN!} ==="
+        ssh_us "${REMOTE_FLEET_DIR}/bin/single-status.sh" || echo "(single status unavailable)"
+        echo ""
+        echo "=== My recent work (local journal) ==="
+        if [ -s "${JOURNAL}" ]; then
+          tail -n 10 "${JOURNAL}"
+        else
+          echo "(empty — start with: orca-claude work . \"<需求>\")"
+        fi
+      fi
+    else
+      cmd_board "$@"
+    fi
+    ;;
   dispatch) dispatch_orca_worker "$@" ;;
+  doctor) cmd_doctor "$@" ;;
 
   status)
     IS_JSON=0
@@ -1568,10 +1961,26 @@ case "${CMD}" in
         fi
       fi
     fi
-    ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-status.sh $(printf '%q ' "$@")"
+    if [ "${FLEET_MODE}" = "single" ]; then
+      if [ $# -gt 0 ]; then
+        ssh_us "${REMOTE_FLEET_DIR}/bin/single-status.sh $(printf '%q ' "$@")"
+      else
+        ssh_us "${REMOTE_FLEET_DIR}/bin/single-status.sh"
+      fi
+    else
+      if [ $# -gt 0 ]; then
+        ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-status.sh $(printf '%q ' "$@")"
+      else
+        ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-status.sh"
+      fi
+    fi
     ;;
 
   egress-check)
+    if [ "${FLEET_MODE}" = "single" ]; then
+      echo "ERROR: 'egress-check' requires multi-account docker-fleet mode (ORCA_FLEET_MODE=docker-fleet)." >&2
+      exit 1
+    fi
     if [ $# -gt 0 ]; then
       ssh_us "${REMOTE_FLEET_DIR}/bin/egress-guard.sh $(printf '%q ' "$@")"
     else
@@ -1579,37 +1988,58 @@ case "${CMD}" in
     fi
     ;;
 
-  repos) ssh_us "/opt/orca-fleet/bin/fleet-repos.sh $(printf '%q ' "$@")" ;;
+  repos)
+    if [ "${FLEET_MODE}" = "single" ]; then
+      ssh_us "ls -1 '${RELAY_DIR}' 2>/dev/null | sed -n 's/\.git$//p'"
+    else
+      ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-repos.sh $(printf '%q ' "$@")"
+    fi
+    ;;
   push) sync_push "$@" ;;
   pull) sync_pull "$@" ;;
-  runs) ssh_us "/opt/orca-fleet/bin/fleet-runs.sh $(printf '%q ' "$@")" ;;
-  pick) ssh_us "/opt/orca-fleet/bin/fleet-pick.sh $(printf '%q ' "$@")" ;;
-  cooldown) ssh_us "/opt/orca-fleet/bin/fleet-cooldown.sh $(printf '%q ' "$@")" ;;
+  runs) ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-runs.sh $(printf '%q ' "$@")" ;;
+  pick) ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-pick.sh $(printf '%q ' "$@")" ;;
+  cooldown) ssh_us "${REMOTE_FLEET_DIR}/bin/fleet-cooldown.sh $(printf '%q ' "$@")" ;;
 
   handoff)
-    OUT="$(ssh_us "/opt/orca-fleet/bin/handoff-wip.sh $(printf '%q ' "$@")")"
+    OUT="$(ssh_us "${REMOTE_FLEET_DIR}/bin/handoff-wip.sh $(printf '%q ' "$@")")"
     echo "${OUT}"
     ;;
 
   pair)
-    INST="${1:-}"
-    if [ -z "${INST}" ]; then
-      echo "Usage: $0 pair <claude-N>" >&2
-      exit 1
+    if [ "${FLEET_MODE}" = "single" ]; then
+      ENV_NAME="${1:-${SINGLE_ENV_NAME}}"
+      PAIR_URL="$(ssh_us "${REMOTE_FLEET_DIR}/bin/single-pair-code.sh" | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1 || true)"
+      if [ -z "${PAIR_URL}" ]; then
+        echo "ERROR: could not obtain pairing URL from orca-single.service" >&2
+        exit 1
+      fi
+      "${ORCA_BIN}" environment add --name "${ENV_NAME}" --pairing-code "${PAIR_URL}" --json
+      "${ORCA_BIN}" repo add --path /home/coder/workspaces --kind folder --environment "${ENV_NAME}" --json || true
+    else
+      INST="${1:-}"
+      if [ -z "${INST}" ]; then
+        echo "Usage: $0 pair <claude-N>" >&2
+        exit 1
+      fi
+      INST="${INST#orca-}"
+      INST="${INST#us-}"
+      ENV_NAME="us-${INST}"
+      PAIR_URL="$(ssh_us "u=\$(docker logs 'orca-${INST}' 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n \"\$u\" ] || u=\$(${REMOTE_FLEET_DIR}/bin/pair-code.sh '${INST}' 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' \"\$u\"")"
+      if [ -z "${PAIR_URL}" ]; then
+        echo "ERROR: could not obtain pairing URL for ${INST}" >&2
+        exit 1
+      fi
+      "${ORCA_BIN}" environment add --name "${ENV_NAME}" --pairing-code "${PAIR_URL}" --json
+      "${ORCA_BIN}" repo add --path /home/coder/workspaces --kind folder --environment "${ENV_NAME}" --json || true
     fi
-    INST="${INST#orca-}"
-    INST="${INST#us-}"
-    ENV_NAME="us-${INST}"
-    PAIR_URL="$(ssh_us "u=\$(docker logs 'orca-${INST}' 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n \"\$u\" ] || u=\$(/opt/orca-fleet/bin/pair-code.sh '${INST}' 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' \"\$u\"")"
-    if [ -z "${PAIR_URL}" ]; then
-      echo "ERROR: could not obtain pairing URL for ${INST}" >&2
-      exit 1
-    fi
-    "${ORCA_BIN}" environment add --name "${ENV_NAME}" --pairing-code "${PAIR_URL}" --json
-    "${ORCA_BIN}" repo add --path /home/coder/workspaces --kind folder --environment "${ENV_NAME}" --json || true
     ;;
 
   add-node)
+    if [ "${FLEET_MODE}" = "single" ]; then
+      echo "ERROR: 'add-node' requires multi-account docker-fleet mode (ORCA_FLEET_MODE=docker-fleet)." >&2
+      exit 1
+    fi
     if [ $# -lt 4 ]; then
       echo "Usage: $0 add-node <claude-N> <port> <tz> <proxy-url|->   ('-' = hidden prompt, keeps creds off argv)" >&2
       exit 1
@@ -1622,7 +2052,7 @@ case "${CMD}" in
         IFS= read -r PROXY_VAL || true
       fi
     fi
-    printf '%s\n' "${PROXY_VAL}" | ssh_us "/opt/orca-fleet/bin/add-instance.sh $(printf '%q ' "${NAME}" "${PORT}" "${TZ_VAL}") - && /opt/orca-fleet/bin/check-egress.sh $(printf '%q' "${NAME}")"
+    printf '%s\n' "${PROXY_VAL}" | ssh_us "${REMOTE_FLEET_DIR}/bin/add-instance.sh $(printf '%q ' "${NAME}" "${PORT}" "${TZ_VAL}") - && ${REMOTE_FLEET_DIR}/bin/check-egress.sh $(printf '%q' "${NAME}")"
     unset PROXY_VAL
     "$0" pair "${NAME}"
     ;;

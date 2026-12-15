@@ -4,8 +4,10 @@
 !.env.example
 !*.example.env
 !config.example.env
+!stack.example.env
 config.env
 config.ps1
+stack.env
 *.key
 *.pem
 id_ed25519*
@@ -15,6 +17,16 @@ known_hosts.old
 *.credentials.json
 .claude/
 .claude.json
+
+# Packaging & delivery bundle artifacts (NEVER commit!)
+*.tar.gz
+*.tgz
+*.zip
+bundles/
+client-bundle*/
+server/single/proxy.env
+server/cache/*.tar.gz
+server/cache/*.tgz
 
 # Server runtime & local generated configs
 server/docker-compose.yml

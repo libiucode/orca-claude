@@ -24,15 +24,21 @@ $ConfigFile  = if ($env:ORCA_CLAUDE_CONFIG) { $env:ORCA_CLAUDE_CONFIG } else { J
 $JournalDir  = Join-Path $env:USERPROFILE ".orca-claude"
 $JournalFile = Join-Path $JournalDir "journal.tsv"
 
+$script:OrcaFleetMode       = if ($env:ORCA_FLEET_MODE) { $env:ORCA_FLEET_MODE } else { "docker-fleet" }
 $script:OrcaFleetHost       = $env:ORCA_FLEET_HOST
 $script:OrcaFleetSshKey     = Join-Path $ConfigDir "id_ed25519"
 $script:OrcaFleetKnownHosts = Join-Path $ConfigDir "known_hosts"
 $script:OrcaFleetRemoteDir  = "/opt/orca-fleet"
 $script:OrcaFleetPorts      = @(16768, 16769, 16770, 16771, 16772)
+$script:OrcaSingleEnvName   = if ($env:ORCA_SINGLE_ENV_NAME) { $env:ORCA_SINGLE_ENV_NAME } else { "us-claude-1" }
+$script:OrcaUsageHubPort    = if ($env:ORCA_USAGE_HUB_PORT) { $env:ORCA_USAGE_HUB_PORT } else { "" }
 $script:OrcaCliCommand      = "orca"
 
 if (Test-Path $ConfigFile) {
     . $ConfigFile
+}
+if ($script:OrcaFleetMode -eq "single" -and (-not (Test-Path $ConfigFile)) -and (-not $env:ORCA_FLEET_PORTS)) {
+    $script:OrcaFleetPorts = @(16768)
 }
 
 function Show-Usage {
@@ -50,7 +56,10 @@ Daily commands (Native Windows PowerShell, Zero WSL):
   dispatch [options] "<spec>"                Pick best idle node & launch Orca supervised worker
     Options: --repo <name> --sync [dir] --wip --force --spec <text> --keep-open --json --dry-run
   status [--check-egress] [--check-rtt] [--json]
-                                             Show local split tunnels + remote 5-node status & RTT
+                                             Show local split tunnels + remote single/fleet status
+  doctor [--json]                            Run end-to-end health & delivery acceptance checklist
+                                             ([PASS]/[WARN]/[FAIL] for config/ACL, SSH, tunnels,
+                                             remote runtime, Orca pairing, and optional UsageHub)
   board [--json]                             One screen: tunnels + status + recent runs + journal
   pick [--repo <name>] [--mode interactive|batch] [--prefer <x>] [--exclude <x>] [--json]
   repos [--json]                             List repos synced in /git-relay
@@ -311,7 +320,8 @@ function Cmd-Run([string[]]$SubArgs) {
         Write-Error "Prompt is empty. Usage: orca-claude run [options] `"<prompt>`""
         exit 1
     }
-    $cmd = "$($script:OrcaFleetRemoteDir)/bin/fleet-run.sh --prompt-stdin"
+    $runner = if ($script:OrcaFleetMode -eq "single") { "single-run.sh" } else { "fleet-run.sh" }
+    $cmd = "$($script:OrcaFleetRemoteDir)/bin/$runner --prompt-stdin"
     foreach ($ra in $remoteArgs) { $cmd += " " + (Quote-Sh $ra) }
     $r = Invoke-Remote $cmd -StdinText $promptText
     exit $r.ExitCode
@@ -363,7 +373,8 @@ function Cmd-Work([string[]]$SubArgs) {
     if ($force) { $pushArgs += "--force" }
     $pushed = Cmd-Push $pushArgs
 
-    $cmd = "$($script:OrcaFleetRemoteDir)/bin/fleet-run.sh --prompt-stdin --json --repo $(Quote-Sh $r.Name)"
+    $runner = if ($script:OrcaFleetMode -eq "single") { "single-run.sh" } else { "fleet-run.sh" }
+    $cmd = "$($script:OrcaFleetRemoteDir)/bin/$runner --prompt-stdin --json --repo $(Quote-Sh $r.Name)"
     foreach ($ra in $runArgs) { $cmd += " " + (Quote-Sh $ra) }
     $res = Invoke-Remote $cmd -StdinText $promptText -Capture
     $idx = $res.Output.IndexOf("{")
@@ -389,6 +400,193 @@ function Cmd-Work([string[]]$SubArgs) {
     }
 }
 
+function Cmd-Doctor([string[]]$SubArgs) {
+    $jsonMode = ($SubArgs -contains "--json")
+    $checks = @()
+    $passC = 0; $warnC = 0; $failC = 0
+
+    function Add-DocCheck([string]$Id, [string]$Status, [string]$Title, [string]$Detail, [string]$Hint = "") {
+        if ($Status -eq "PASS") { $script:docPass++ }
+        elseif ($Status -eq "WARN") { $script:docWarn++ }
+        else { $script:docFail++ }
+        $script:docList += [PSCustomObject]@{
+            id     = $Id
+            status = $Status
+            title  = $Title
+            detail = $Detail
+            hint   = $Hint
+        }
+    }
+    $script:docPass = 0; $script:docWarn = 0; $script:docFail = 0; $script:docList = @()
+
+    # 1. Config & SSH key NTFS ACL check
+    $cfgIssues = @()
+    if ([string]::IsNullOrWhiteSpace($script:OrcaFleetHost)) { $cfgIssues += "OrcaFleetHost is empty" }
+    if (-not (Test-Path $script:OrcaFleetSshKey)) {
+        $cfgIssues += "SSH key missing ($($script:OrcaFleetSshKey))"
+    } else {
+        try {
+            $acl = Get-Acl -Path $script:OrcaFleetSshKey -ErrorAction Stop
+            $badRules = @($acl.Access | Where-Object {
+                $_.AccessControlType -eq "Allow" -and
+                $_.IdentityReference.Value -match "(Everyone|Users|Authenticated Users|BUILTIN\\Users)$"
+            })
+            if ($badRules.Count -gt 0) {
+                $cfgIssues += "SSH key NTFS permissions too open"
+            }
+        } catch { }
+    }
+    if (-not (Test-Path $script:OrcaFleetKnownHosts)) {
+        $cfgIssues += "known_hosts missing ($($script:OrcaFleetKnownHosts))"
+    }
+    if ($cfgIssues.Count -gt 0) {
+        Add-DocCheck "config_key" "FAIL" "Config & SSH key permissions" ($cfgIssues -join "; ") "Run: icacls `"$($script:OrcaFleetSshKey)`" /inheritance:r /grant:r `"$($env:USERNAME):(R)`""
+    } else {
+        Add-DocCheck "config_key" "PASS" "Config & SSH key permissions" "mode=$($script:OrcaFleetMode), host=$($script:OrcaFleetHost), key ACL locked" ""
+    }
+
+    # 2. SSH connectivity & mux note
+    $sshOk = $false
+    if ($cfgIssues.Count -eq 0) {
+        try {
+            $sshRes = Invoke-Remote "echo ORCA_SSH_OK" -Capture
+            if ($sshRes.ExitCode -eq 0 -and $sshRes.Output -match "ORCA_SSH_OK") {
+                $sshOk = $true
+                Add-DocCheck "ssh_mux" "PASS" "SSH connectivity" "connected to $($script:OrcaFleetHost) (native Windows OpenSSH)" ""
+            } else {
+                Add-DocCheck "ssh_mux" "FAIL" "SSH connectivity" "cannot connect to $($script:OrcaFleetHost)" "Check VPS authorized_keys, known_hosts, and network"
+            }
+        } catch {
+            Add-DocCheck "ssh_mux" "FAIL" "SSH connectivity" "ssh error: $($_.Exception.Message)" "Check ssh.exe and network connectivity"
+        }
+    } else {
+        Add-DocCheck "ssh_mux" "FAIL" "SSH connectivity" "skipped because config/key check failed" "Fix config & SSH key first"
+    }
+
+    # 3. Local required tunnel ports listening
+    $missingPorts = @()
+    $upPorts = @()
+    foreach ($p in $script:OrcaFleetPorts) {
+        $conn = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+        if ($conn) { $upPorts += $p } else { $missingPorts += $p }
+    }
+    if ($missingPorts.Count -eq 0) {
+        Add-DocCheck "tunnels" "PASS" "Local SSH tunnel ports" "all $($upPorts.Count)/$($script:OrcaFleetPorts.Count) loopback ports listening ($($upPorts -join ' '))" ""
+    } else {
+        Add-DocCheck "tunnels" "FAIL" "Local SSH tunnel ports" "$($upPorts.Count)/$($script:OrcaFleetPorts.Count) listening; missing: $($missingPorts -join ' ')" "Run: orca-claude tunnels start"
+    }
+
+    # 4. Remote runtime health (mode-aware)
+    if ($sshOk) {
+        if ($script:OrcaFleetMode -eq "single") {
+            $stRes = Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/single-status.sh --json" -Capture
+            $stObj = $null
+            if ($stRes.Output -and $stRes.Output.IndexOf("{") -ge 0) {
+                try { $stObj = $stRes.Output.Substring($stRes.Output.IndexOf("{")) | ConvertFrom-Json } catch { }
+            }
+            if (-not $stObj) {
+                Add-DocCheck "remote_runtime" "FAIL" "Remote runtime (single mode)" "could not query single-status.sh on VPS" "Re-run server/setup-server.sh --mode single"
+            } else {
+                $det = "orca-single.service=$($stObj.service_state), loopback=127.0.0.1:$($stObj.port)($($stObj.loopback_listening)), claude=$($stObj.claude_version), auth=$($stObj.claude_auth)"
+                if ($stObj.service_state -ne "active" -or (-not $stObj.loopback_listening) -or $stObj.public_exposed -or (-not $stObj.claude_version)) {
+                    Add-DocCheck "remote_runtime" "FAIL" "Remote runtime (single mode)" $det "Check systemctl status orca-single.service"
+                } elseif ($stObj.claude_auth -notin @("logged_in", "api_key")) {
+                    Add-DocCheck "remote_runtime" "WARN" "Remote runtime (single mode)" $det "End-user action required: su - coder -c 'claude auth login' (or configure personal API Key)"
+                } else {
+                    Add-DocCheck "remote_runtime" "PASS" "Remote runtime (single mode)" $det ""
+                }
+            }
+        } else {
+            $stRes = Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-status.sh --json" -Capture
+            $stObj = $null
+            if ($stRes.Output -and $stRes.Output.IndexOf("{") -ge 0) {
+                try { $stObj = $stRes.Output.Substring($stRes.Output.IndexOf("{")) | ConvertFrom-Json } catch { }
+            }
+            if (-not $stObj) {
+                Add-DocCheck "remote_runtime" "FAIL" "Remote runtime (docker-fleet)" "could not query fleet-status.sh on VPS" "Verify /opt/orca-fleet/bin/fleet-status.sh"
+            } else {
+                $ksOk = ($stObj.killswitch -eq $true) -or ("$($stObj.killswitch)" -match "^(ON|ACTIVE|TRUE|1)$")
+                $mihStr = if ($stObj.mihomo) { "$($stObj.mihomo)" } else { "$($stObj.mihomo_status)" }
+                $mihOk = $mihStr -match "^(running|up|ok|active)$"
+                $insts = @($stObj.instances)
+                $readyC = 0; $driftNames = @()
+                foreach ($it in $insts) {
+                    if ($it.ready -or "$($it.status)" -eq "READY") { $readyC++ }
+                    if ("$($it.cooldown_reason)$($it.cooldown)" -match "egress_drift") { $driftNames += "$($it.instance)" }
+                }
+                $det = "KillSwitch=$(if($ksOk){'ON'}else{'OFF'}), Mihomo=$mihStr, Ready=$readyC/$($insts.Count), egress_drift=$($driftNames.Count)"
+                if ((-not $ksOk) -or (-not $mihOk) -or ($insts.Count -gt 0 -and $readyC -eq 0)) {
+                    Add-DocCheck "remote_runtime" "FAIL" "Remote runtime (docker-fleet)" $det "Check orca-claude status and VPS killswitch/mihomo"
+                } elseif ($driftNames.Count -gt 0) {
+                    Add-DocCheck "remote_runtime" "WARN" "Remote runtime (docker-fleet)" $det "Inspect drifted nodes with: orca-claude egress-check"
+                } elseif ($readyC -lt $insts.Count -or $insts.Count -eq 0) {
+                    Add-DocCheck "remote_runtime" "WARN" "Remote runtime (docker-fleet)" $det "Inspect nodes with: orca-claude status"
+                } else {
+                    Add-DocCheck "remote_runtime" "PASS" "Remote runtime (docker-fleet)" $det ""
+                }
+            }
+        }
+    } else {
+        Add-DocCheck "remote_runtime" "FAIL" "Remote runtime ($($script:OrcaFleetMode))" "skipped because SSH is unreachable" "Fix SSH connectivity first"
+    }
+
+    # 5. Local Orca pairing environment
+    if (Get-Command $script:OrcaCliCommand -ErrorAction SilentlyContinue) {
+        $want = if ($script:OrcaFleetMode -eq "single") { $script:OrcaSingleEnvName } else { "us-claude-" }
+        $orcaOut = (& $script:OrcaCliCommand environment list --json 2>$null) -join "`n"
+        if ($orcaOut -and $orcaOut.Contains($want)) {
+            Add-DocCheck "orca_pairing" "PASS" "Local Orca pairing" "$($script:OrcaCliCommand) CLI installed and '$want' paired" ""
+        } else {
+            Add-DocCheck "orca_pairing" "WARN" "Local Orca pairing" "$($script:OrcaCliCommand) CLI installed, '$want' not paired yet" "Run: orca-claude pair"
+        }
+    } else {
+        Add-DocCheck "orca_pairing" "WARN" "Local Orca pairing" "local '$($script:OrcaCliCommand)' CLI not found (optional)" "Install Orca Desktop if needed, then run: orca-claude pair"
+    }
+
+    # 6. Optional UsageHub /health check
+    $hubPort = $script:OrcaUsageHubPort
+    if (-not $hubPort -and ($script:OrcaFleetPorts -contains 18790)) { $hubPort = "18790" }
+    if ($hubPort) {
+        $hubOk = $false
+        foreach ($ep in @("/health", "/healthz")) {
+            try {
+                $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 -Uri "http://127.0.0.1:${hubPort}${ep}"
+                if ($resp.StatusCode -eq 200) { $hubOk = $true; break }
+            } catch { }
+        }
+        if ($hubOk) {
+            Add-DocCheck "usage_hub" "PASS" "UsageHub (optional)" "http://127.0.0.1:${hubPort}/health OK" ""
+        } else {
+            Add-DocCheck "usage_hub" "WARN" "UsageHub (optional)" "http://127.0.0.1:${hubPort}/health unreachable" "Ensure UsageHub service and port $hubPort tunnel are running"
+        }
+    } else {
+        Add-DocCheck "usage_hub" "PASS" "UsageHub (optional)" "not enabled (skipped)" ""
+    }
+
+    if ($jsonMode) {
+        $payload = [PSCustomObject]@{
+            ok     = ($script:docFail -eq 0)
+            mode   = $script:OrcaFleetMode
+            pass   = $script:docPass
+            warn   = $script:docWarn
+            fail   = $script:docFail
+            checks = $script:docList
+        }
+        Write-Output ($payload | ConvertTo-Json -Depth 6)
+    } else {
+        Write-Host "=== orca-claude doctor (mode=$($script:OrcaFleetMode)) ===" -ForegroundColor Cyan
+        foreach ($c in $script:docList) {
+            $col = if ($c.status -eq "PASS") { "Green" } elseif ($c.status -eq "WARN") { "Yellow" } else { "Red" }
+            Write-Host ("[{0}] {1} — {2}" -f $c.status, $c.title, $c.detail) -ForegroundColor $col
+            if ($c.hint) { Write-Host ("       hint: {0}" -f $c.hint) -ForegroundColor DarkGray }
+        }
+        Write-Host "---"
+        $verdict = if ($script:docFail -eq 0) { "READY" } else { "ACTION REQUIRED" }
+        Write-Host ("Summary: {0} PASS, {1} WARN, {2} FAIL  ->  {3}" -f $script:docPass, $script:docWarn, $script:docFail, $verdict)
+    }
+    if ($script:docFail -gt 0) { exit 1 }
+}
+
 # --- Main command dispatch ---
 if (-not $CliArgs -or $CliArgs.Count -eq 0) { $CliArgs = @("status") }
 $Cmd = $CliArgs[0]
@@ -396,6 +594,8 @@ $Rest = if ($CliArgs.Count -gt 1) { $CliArgs[1..($CliArgs.Count - 1)] } else { @
 
 switch ($Cmd) {
     { $_ -in @("-h","--help","help") } { Show-Usage; exit 0 }
+
+    "doctor" { Cmd-Doctor $Rest }
 
     "tunnels" {
         $sub = if ($Rest.Count -gt 0) { $Rest[0] } else { "status" }
@@ -409,26 +609,42 @@ switch ($Cmd) {
 
     "status" {
         if ($Rest -notcontains "--json") { Show-TunnelStatus }
-        $rcmd = "$($script:OrcaFleetRemoteDir)/bin/fleet-status.sh"
+        $stBin = if ($script:OrcaFleetMode -eq "single") { "single-status.sh" } else { "fleet-status.sh" }
+        $rcmd = "$($script:OrcaFleetRemoteDir)/bin/$stBin"
         foreach ($a in $Rest) { $rcmd += " " + (Quote-Sh $a) }
         exit (Invoke-Remote $rcmd).ExitCode
     }
 
     "board" {
-        if ($Rest -contains "--json") {
-            $st = (Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-status.sh --json" -Capture).Output
-            $rn = (Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-runs.sh 8 --json" -Capture).Output
-            Write-Output "{`"status`":$st,`"runs`":$rn}"
+        if ($script:OrcaFleetMode -eq "single") {
+            if ($Rest -contains "--json") {
+                $st = (Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/single-status.sh --json" -Capture).Output
+                Write-Output "{`"mode`":`"single`",`"status`":$st}"
+            } else {
+                Show-TunnelStatus
+                Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/single-status.sh" | Out-Null
+            }
         } else {
-            Show-TunnelStatus
-            Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-status.sh" | Out-Null
-            Write-Host "`n=== Recent fleet runs ==="
-            Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-runs.sh 8" | Out-Null
+            if ($Rest -contains "--json") {
+                $st = (Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-status.sh --json" -Capture).Output
+                $rn = (Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-runs.sh 8 --json" -Capture).Output
+                Write-Output "{`"status`":$st,`"runs`":$rn}"
+            } else {
+                Show-TunnelStatus
+                Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-status.sh" | Out-Null
+                Write-Host "`n=== Recent fleet runs ==="
+                Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/fleet-runs.sh 8" | Out-Null
+            }
         }
     }
 
     "pick"     { $c = "$($script:OrcaFleetRemoteDir)/bin/fleet-pick.sh"; foreach ($a in $Rest) { $c += " " + (Quote-Sh $a) }; exit (Invoke-Remote $c).ExitCode }
-    "repos"    { $c = "$($script:OrcaFleetRemoteDir)/bin/fleet-repos.sh"; foreach ($a in $Rest) { $c += " " + (Quote-Sh $a) }; exit (Invoke-Remote $c).ExitCode }
+    "repos"    {
+        if ($script:OrcaFleetMode -eq "single") {
+            exit (Invoke-Remote "ls -1 '$($script:OrcaFleetRemoteDir)/git-relay' 2>/dev/null | sed -n 's/\.git$//p'").ExitCode
+        }
+        $c = "$($script:OrcaFleetRemoteDir)/bin/fleet-repos.sh"; foreach ($a in $Rest) { $c += " " + (Quote-Sh $a) }; exit (Invoke-Remote $c).ExitCode
+    }
     "runs"     { $c = "$($script:OrcaFleetRemoteDir)/bin/fleet-runs.sh"; foreach ($a in $Rest) { $c += " " + (Quote-Sh $a) }; exit (Invoke-Remote $c).ExitCode }
     "cooldown" { $c = "$($script:OrcaFleetRemoteDir)/bin/fleet-cooldown.sh"; foreach ($a in $Rest) { $c += " " + (Quote-Sh $a) }; exit (Invoke-Remote $c).ExitCode }
     "handoff"  { $c = "$($script:OrcaFleetRemoteDir)/bin/handoff-wip.sh"; foreach ($a in $Rest) { $c += " " + (Quote-Sh $a) }; exit (Invoke-Remote $c).ExitCode }
@@ -438,15 +654,24 @@ switch ($Cmd) {
     { $_ -in @("work","go") } { Cmd-Work $Rest }
 
     "pair" {
-        if ($Rest.Count -lt 1) { Write-Error "Usage: orca-claude pair <claude-N>"; exit 1 }
-        $inst = $Rest[0] -replace "^(orca-|us-)", ""
-        $envName = "us-$inst"
-        $pairCmd = "u=`$(docker logs 'orca-$inst' 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n `"`$u`" ] || u=`$($($script:OrcaFleetRemoteDir)/bin/pair-code.sh '$inst' 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' `"`$u`""
-        $res = Invoke-Remote $pairCmd -Capture
-        $url = $res.Output.Trim()
-        if (-not $url) { Write-Error "Could not obtain pairing URL for $inst"; exit 1 }
-        & $script:OrcaCliCommand environment add --name $envName --pairing-code $url --json
-        & $script:OrcaCliCommand repo add --path /home/coder/workspaces --kind folder --environment $envName --json
+        if ($script:OrcaFleetMode -eq "single") {
+            $envName = if ($Rest.Count -ge 1) { $Rest[0] } else { $script:OrcaSingleEnvName }
+            $res = Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/single-pair-code.sh" -Capture
+            $url = $res.Output.Trim()
+            if (-not $url) { Write-Error "Could not obtain pairing URL from orca-single.service"; exit 1 }
+            & $script:OrcaCliCommand environment add --name $envName --pairing-code $url --json
+            & $script:OrcaCliCommand repo add --path /home/coder/workspaces --kind folder --environment $envName --json
+        } else {
+            if ($Rest.Count -lt 1) { Write-Error "Usage: orca-claude pair <claude-N>"; exit 1 }
+            $inst = $Rest[0] -replace "^(orca-|us-)", ""
+            $envName = "us-$inst"
+            $pairCmd = "u=`$(docker logs 'orca-$inst' 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n `"`$u`" ] || u=`$($($script:OrcaFleetRemoteDir)/bin/pair-code.sh '$inst' 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' `"`$u`""
+            $res = Invoke-Remote $pairCmd -Capture
+            $url = $res.Output.Trim()
+            if (-not $url) { Write-Error "Could not obtain pairing URL for $inst"; exit 1 }
+            & $script:OrcaCliCommand environment add --name $envName --pairing-code $url --json
+            & $script:OrcaCliCommand repo add --path /home/coder/workspaces --kind folder --environment $envName --json
+        }
     }
 
     "dispatch" {
@@ -476,12 +701,15 @@ switch ($Cmd) {
                 Cmd-Push $pa | Out-Null
             }
         }
-        if ($dry) { Write-Host "[dry-run] dispatch repo=$repo sync=$sync"; exit 0 }
-        $pickCmd = "$($script:OrcaFleetRemoteDir)/bin/fleet-pick.sh --json"
-        if ($repo) { $pickCmd += " --repo " + (Quote-Sh $repo) }
-        $pickData = (Invoke-Remote $pickCmd -Capture).Output | ConvertFrom-Json
-        if (-not $pickData.ok) { Write-Error "No eligible node available."; exit 3 }
-        $targetEnv = $pickData.selected.env_name
+        if ($dry) { Write-Host "[dry-run] dispatch repo=$repo sync=$sync mode=$($script:OrcaFleetMode)"; exit 0 }
+        $targetEnv = $script:OrcaSingleEnvName
+        if ($script:OrcaFleetMode -ne "single") {
+            $pickCmd = "$($script:OrcaFleetRemoteDir)/bin/fleet-pick.sh --json"
+            if ($repo) { $pickCmd += " --repo " + (Quote-Sh $repo) }
+            $pickData = (Invoke-Remote $pickCmd -Capture).Output | ConvertFrom-Json
+            if (-not $pickData.ok) { Write-Error "No eligible node available."; exit 3 }
+            $targetEnv = $pickData.selected.env_name
+        }
         $wtJson = (& $script:OrcaCliCommand worktree list --environment $targetEnv --json) | ConvertFrom-Json
         $wtId = "id:" + $wtJson.result.worktrees[0].id
         $orcaArgs = @("orchestration", "worker-start", "--on", $targetEnv, "--worktree", $wtId, "--agent", "claude", "--spec-file", "-")

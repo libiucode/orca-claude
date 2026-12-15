@@ -90,7 +90,7 @@ def check_ps1_balance(path: pathlib.Path):
 
 def main():
     ps1_files = sorted(WIN_DIR.glob("*.ps1"))
-    assert len(ps1_files) >= 4, f"Expected >= 4 .ps1 files in {WIN_DIR}, found {len(ps1_files)}"
+    assert len(ps1_files) >= 5, f"Expected >= 5 .ps1 files in {WIN_DIR}, found {len(ps1_files)}"
     for f in ps1_files:
         check_ps1_balance(f)
         print(f"ok   - PowerShell static check: {f.name}")
@@ -98,14 +98,17 @@ def main():
     # Semantic sanity assertions
     inst = (WIN_DIR / "install-windows.ps1").read_text(encoding="utf-8")
     assert "icacls.exe" in inst and "Register-ScheduledTask" in inst
+    inst_b = (WIN_DIR / "install-bundle.ps1").read_text(encoding="utf-8")
+    assert "icacls.exe" in inst_b and "Register-ScheduledTask" in inst_b and "doctor" in inst_b
     start = (WIN_DIR / "Start-Tunnels.ps1").read_text(encoding="utf-8")
     assert "ServerAliveInterval=15" in start and "IPQoS=af21 af21" in start and "127.0.0.1:" in start
     cli = (WIN_DIR / "orca-claude.ps1").read_text(encoding="utf-8")
-    for sub in ('"status"', '"pick"', '"board"', '"repos"', '"runs"', '"run"', '"push"', '"pull"', '"dispatch"', '"pair"', '"tunnels"'):
+    for sub in ('"status"', '"doctor"', '"pick"', '"board"', '"repos"', '"runs"', '"run"', '"push"', '"pull"', '"dispatch"', '"pair"', '"tunnels"'):
         assert sub in cli, f"Missing subcommand {sub} in orca-claude.ps1"
+    assert "OrcaFleetMode" in cli and "single-status.sh" in cli and "single-run.sh" in cli
     cmd = (WIN_DIR / "orca-claude.cmd").read_text(encoding="utf-8")
     assert "orca-claude.ps1" in cmd
-    print("ok   - Windows CLI & tunnel semantic checks passed")
+    print("ok   - Windows CLI, bundle installer & tunnel semantic checks passed")
 
 
 if __name__ == "__main__":

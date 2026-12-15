@@ -185,6 +185,19 @@ if [ -f /usr/local/share/orca/egress-probe.sh ]; then
   install -m 755 /usr/local/share/orca/egress-probe.sh /usr/local/bin/orca-egress-probe
 fi
 
+# [E7] Support GHCR public base image: unpack read-only mounted headless Orca Server tarball if needed.
+if [ ! -x /opt/orca-server/bin/orca-ide ]; then
+  if [ -f /opt/orca-cache/orca-server-linux-x64.tar.gz ]; then
+    mkdir -p /opt/orca-server
+    tar -xzf /opt/orca-cache/orca-server-linux-x64.tar.gz --strip-components=1 -C /opt/orca-server
+    ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide
+    echo "[orca-node] Installed headless Orca Server from /opt/orca-cache/orca-server-linux-x64.tar.gz"
+  else
+    echo "[ERROR] /opt/orca-server/bin/orca-ide not found. Mount /opt/orca-fleet/cache:/opt/orca-cache:ro with orca-server-linux-x64.tar.gz or build locally." >&2
+    exit 1
+  fi
+fi
+
 export HOME=/home/coder
 export USER=coder
 export LOGNAME=coder

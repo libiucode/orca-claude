@@ -2,6 +2,7 @@
 # Zero docker.sock mount: live fleet quota refresh uses a 0660 Unix socket served by host systemd service.
 services:
   usage-hub:
+    image: ${USAGE_HUB_IMAGE:-ghcr.io/libiucode/orca-usage-hub:latest}
     build:
       context: .
       dockerfile: Dockerfile

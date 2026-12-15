@@ -1,147 +1,165 @@
-# 15 分钟小白从零搭建指南（Quickstart）
+# 小白从零搭建指南（Quickstart）
 
-本指南带你从零开始，在一台 Linux VPS 上搭起多账号隔离的 **Orca + Claude Code** 集群，并在自己的电脑（macOS / Linux / Windows）上跑通第一条 `orca-claude work` 命令。
-
----
-
-## 准备清单
-
-1. **一台 Linux VPS**（推荐 Ubuntu 22.04/24.04 或 20.04，4 vCPU / 8 GB+ 内存可稳定运行 4–5 个节点；2 vCPU / 4 GB 可先跑 1–2 个节点），已安装 Docker 与 `docker compose` 插件。
-2. **干净的独立出口代理**（每增加 1 个 Claude 账号，准备 1 条独立干净的住宅/ISP 代理，支持 SOCKS5 / HTTP / Shadowsocks / VLESS 等 Mihomo 支持的任意协议）。
-3. **本地电脑已安装 Orca 桌面客户端**（macOS / Linux / Windows 均可）。
-4. **Orca Headless Linux Server 安装包**（`orca-server-linux-x64.tar.gz`，与你本地 Orca 版本匹配）。
+本指南提供两条完整路径：
+- **路径 A：免 Docker 单账号极速版（推荐 80% 个人用户，2C2G VPS 约 3 分钟跑通）**
+- **路径 B：Docker 多账号物理隔离版（可选进阶，2–5+ 账号防关联隔离 + 限流自动接力）**
 
 ---
 
-## 第一阶段：在 Linux VPS 上初始化服务端（约 8 分钟）
+## 路径 A：免 Docker 单账号极速版（推荐小白，约 3 分钟）
 
-### 1.1 拉取仓库并运行一键初始化
+适合只有 1 个 Claude 订阅账号或 API Key 的用户：**完全不需要安装 Docker**，省掉镜像编译和容器内存开销。
 
-SSH 登录你的 Linux VPS（以 `root` 身份）：
+### A.1 准备清单
+
+1. **一台 Ubuntu 22.04/24.04 或 Debian 11/12 VPS**（最低 **2 vCPU / 2 GB 内存**即可）。
+2. **本地电脑**（macOS / Linux / Windows 10/11 均可；如需可视化远程工作区请安装 Orca 桌面端）。
+3. **Orca Headless Linux Server 包**（`orca-server-linux-x64.tar.gz`，与本地 Orca 版本匹配）。
+
+### A.2 在 VPS 上一键开服（免 Docker）
+
+SSH 登录你的 Linux VPS（`root` 身份）：
 
 ```bash
 git clone https://github.com/libiucode/orca-claude.git
 cd orca-claude
-sudo bash server/setup-server.sh
+
+# 先上传 orca-server-linux-x64.tar.gz 到 /opt/orca-fleet/cache/
+mkdir -p /opt/orca-fleet/cache
+# （从本机上传：scp orca-server-linux-x64.tar.gz root@203.0.113.10:/opt/orca-fleet/cache/）
+
+# 一键安装免 Docker 单账号服务（可加 --enable-usage-hub 一并开启纯 Node.js 看板）
+sudo bash server/setup-server.sh --mode single
 ```
 
-脚本会自动完成：
-- 检查 `docker`、`docker compose`、`python3`、`git`、`iptables`；
-- 创建 `/opt/orca-fleet` 目录结构并安装全部 V2 调度与流式引擎脚本；
-- 配置开机自启的 `orca-killswitch.service`（内核级阻断容器直连外网）；
-- 交互式询问是否启用 **TCP BBR/fq** 与 **sshd 低延迟调优**（强烈建议都选 `y`，会先执行 `sshd -t` 校验再平滑重载）。
+> 也可以复制 `server/stack.example.env` 为 `server/stack.env`（`chmod 600`），填好参数后执行非交互一键开服：
+> ```bash
+> sudo bash server/setup-server.sh --config server/stack.env
+> ```
 
-### 1.2 构建安全加固节点镜像
+脚本会自动完成（**零 Docker**）：
+- 安装 Node.js 22+、`git`、`ripgrep`、`jq`、官方原生 `claude` CLI 与无头 Orca Server；
+- 创建受限非 root 用户 `coder`（无免密 `sudo`），全局设置 `DISABLE_AUTOUPDATER=1`；
+- 安装并启动 `orca-single.service`（严格仅监听 `127.0.0.1:16768`，绝不暴露公网，可选通过 root-only `0600` `/etc/orca-single/proxy.env` 走代理）；
+- 可选安装纯 Node.js 原生版 `orca-usage-hub-native.service`（仅占 ~45 MiB 内存，仅监听 `127.0.0.1:18790`）；
+- 可选应用 TCP BBR/fq 与 sshd 低延迟调优，并在结尾打印配对码与下一步命令。
 
-将 `orca-server-linux-x64.tar.gz` 上传到 `/opt/orca-fleet/cache/`，然后构建镜像：
+### A.3 生成客户端一键接入包并在本地电脑 1 条命令接入
+
+在 VPS（或本机）生成专属客户端接入包：
 
 ```bash
-cd /opt/orca-fleet
-docker build -t orca-claude-node:v2 .
+bash scripts/pack-client.sh \
+  --name my-laptop \
+  --host root@203.0.113.10 \
+  --mode single \
+  --scan-host
 ```
 
-> 镜像内会自动安装 Node.js 22、官方原生 Claude Code CLI、`gost v3.3.3`、Headless Orca Server 与无凭据 RTT 探针。
-
-### 1.3 配置每个节点的独立出口代理并启动 Mihomo
-
-编辑 `/opt/orca-fleet/mihomo/config.yaml`（权限已锁定 `600`），把示例中的 `203.0.113.x` 替换为你自己的独立住宅代理，每个监听端口（`10011`、`10012`……）绑定一条独立出口：
+1. 按提示将 `bundles/orca-client-my-laptop.authorized_keys.snippet` 中的公钥行追加到 VPS `~/.ssh/authorized_keys`；
+2. 将 `bundles/orca-client-my-laptop.tar.gz`（Windows 用户用 `.zip`）拷贝到你的电脑，执行 **1 条命令**：
 
 ```bash
+# macOS / Linux / WSL2：
+tar -xzf orca-client-my-laptop.tar.gz && bash orca-client-my-laptop/install-bundle.sh
+```
+
+```powershell
+# 原生 Windows PowerShell（解压 .zip 后）：
+powershell -ExecutionPolicy Bypass -File .\orca-client-my-laptop\install-bundle.ps1
+```
+
+安装完成后会自动运行 **`orca-claude doctor`** 输出每一项的 `[PASS]` / `[WARN]` / `[FAIL]` 验收结果！
+
+### A.4 由本人完成一次 Claude 账号登录并跑通第一条命令
+
+```bash
+# 1. 使用者本人在自己的 VPS 实例上完成一次 OAuth 登录（或填个人 API Key）
+ssh root@203.0.113.10 "su - coder -c 'claude auth login'"
+
+# 2. 复查全绿验收报告
+orca-claude doctor
+
+# 3. 流式冒烟测试 & 本地 Git 项目一键闭环开发
+orca-claude run --stream "Reply only OK"
+cd ~/my-project
+orca-claude work . "阅读 README 并补充环境变量说明表格"
+```
+
+---
+
+## 路径 B：Docker 多账号物理隔离版（可选进阶，约 10–15 分钟）
+
+当你有 2–5+ 个 Claude 账号，希望 **1 账号 1 容器 1 独立出口 IP + 内核级 Kill-Switch + 5H/7D 限流自动接力** 时，使用 `--mode docker-fleet`。
+
+### B.1 准备清单
+
+1. **一台 Linux VPS**（推荐 4 vCPU / 8 GB+ 内存运行 4–5 个节点；2C4G 可先跑 1–2 个节点），已安装 Docker 与 `docker compose` 插件。
+2. **每账号 1 条独立干净出口代理**（住宅/ISP 代理，支持 SOCKS5 / HTTP / Shadowsocks / VLESS 等 Mihomo 协议）。
+3. **Orca Headless Linux Server 包**（`orca-server-linux-x64.tar.gz`）。
+
+### B.2 初始化多账号隔离服务端
+
+```bash
+git clone https://github.com/libiucode/orca-claude.git
+cd orca-claude
+sudo bash server/setup-server.sh --mode docker-fleet
+```
+
+### B.3 拉取 GHCR 预构建镜像（推荐，省去现场编译）或本地构建
+
+将 `orca-server-linux-x64.tar.gz` 放到 `/opt/orca-fleet/cache/`：
+
+```bash
+# 方式 1（推荐）：直接拉取 GHCR 预构建基础镜像（零现场编译）
+docker pull ghcr.io/libiucode/orca-claude-node:latest
+docker tag ghcr.io/libiucode/orca-claude-node:latest orca-claude-node:v2
+
+# 方式 2：在 VPS 现场构建镜像
+cd /opt/orca-fleet && docker build -t orca-claude-node:v2 .
+```
+
+### B.4 配置每节点独立出口并添加节点
+
+```bash
+# 1. 编辑每节点独立住宅代理（权限已锁定 0600）并启动 Mihomo
 nano /opt/orca-fleet/mihomo/config.yaml
-cd /opt/orca-fleet
-docker compose up -d mihomo
-```
+cd /opt/orca-fleet && docker compose up -d mihomo
 
-### 1.4 添加第 1 个（及更多）隔离节点并验通出口
-
-```bash
-# 添加 claude-1（本地端口 16768，美西时区，走 mihomo 10011 出口）
+# 2. 添加节点并校验出口 IP 纯净度
 /opt/orca-fleet/bin/add-instance.sh claude-1 16768 America/Los_Angeles http://mihomo:10011
-
-# 校验出口 IP 归属与纯净度（确认 hosting=false 且不是 VPS 机房 IP！）
 /opt/orca-fleet/bin/check-egress.sh claude-1
-```
 
-需要添加第 2、3 个节点时，端口与代理依次递增即可：
-
-```bash
 /opt/orca-fleet/bin/add-instance.sh claude-2 16769 America/New_York http://mihomo:10012
 /opt/orca-fleet/bin/check-egress.sh claude-2
-```
 
-> **安全自检**：执行 `ss -tlnp | grep 16768`，确认只监听 `127.0.0.1:16768`（绝不能是 `0.0.0.0`）。
+# 3. 锁定出口基准（防代理漂移熔断）
+/opt/orca-fleet/bin/egress-guard.sh --lock-baseline
 
-### 1.5 在每个容器内完成 Claude 账号登录（每个账号只需做一次）
-
-```bash
+# 4. 在每个容器内由账号持有人本人登录一次 Claude
 docker exec -it -u coder orca-claude-1 bash -lc 'claude auth login'
-```
 
-按终端提示打开登录链接完成 OAuth 授权。之后运行一次状态与出口延迟体检：
-
-```bash
+# 5. 检查服务端总览
 /opt/orca-fleet/bin/fleet-status.sh --check-rtt
 ```
 
-看到 `KillSwitch=ON | Mihomo=running | Ready=1/1` 且显示 `RTT=xxxms(LAX/ORD)` 即说明服务端 100% 就绪！
+### B.5 客户端一键接入与 `doctor` 验收
 
----
-
-## 第二阶段：在本地电脑安装客户端（约 5 分钟）
-
-在本地电脑克隆本仓库，按你的系统执行对应向导：
-
-- **macOS**：
-  ```bash
-  bash client/macos/install-macos.sh
-  ```
-- **Linux**：
-  ```bash
-  bash client/linux/install-linux.sh
-  ```
-- **Windows**：请直接查阅 **[docs/WINDOWS.md](WINDOWS.md)**（提供 **WSL2 推荐路线** 与 **零 WSL 原生 PowerShell 路线** 完整教程）。
-
-向导会自动帮你：
-1. 生成专用 `ed25519` SSH 密钥并引导上传公钥到 VPS；
-2. 用 `ssh-keyscan` 固定服务器指纹到 `known_hosts`；
-3. 写入 `~/.config/orca-claude/config.env`（Windows 原生为 `config.ps1`）；
-4. 安装 `orca-claude` 命令到 PATH；
-5. 启动**按端口拆分的持久化独立 SSH 隧道**（每个节点独立 TCP 连接，彻底消除跨节点卡顿）。
-
----
-
-## 第三阶段：配对 Orca 并跑通第一条命令（约 2 分钟）
-
-### 3.1 验证隧道与集群状态
+推荐使用统一打包器（也可使用交互向导 `client/macos/install-macos.sh`、`client/linux/install-linux.sh`、`client/windows/install-windows.ps1`）：
 
 ```bash
-orca-claude mux warm     # macOS/Linux/WSL2 预热持久化复用连接
-orca-claude status       # 应看到所有隧道端口与节点 READY 状态
+bash scripts/pack-client.sh \
+  --name my-dev-pc \
+  --host root@203.0.113.10 \
+  --mode docker-fleet \
+  --nodes 5 \
+  --scan-host
 ```
 
-### 3.2 将远端节点配对到本地 Orca 桌面端
+在客户端解压执行 `install-bundle.sh`（或 Windows `install-bundle.ps1`）后运行：
 
 ```bash
-orca-claude pair claude-1
-# 如有多个节点依次执行：
-orca-claude pair claude-2
+orca-claude doctor
+orca-claude board
+orca-claude fanout . -t "子任务 1" -t "子任务 2"
 ```
-
-配对完成后，打开 Orca 桌面客户端侧边栏即可看到 `us-claude-1`、`us-claude-2` 等独立远程环境。
-
-### 3.3 跑通第一条流式命令与一键开发闭环
-
-```bash
-# 1. 轻量流式冒烟测试（实时看到选号、TTFB 与流式回显）
-orca-claude run --stream "Reply only OK"
-
-# 2. 进入任意本地 Git 项目，一键推送 -> 选号 -> 执行 -> 拉回本地独立分支
-cd ~/my-project
-orca-claude work . "阅读 README 并帮我补充一个环境变量说明表格"
-
-# 3. 审阅改动并合并（默认绝不直接改写你的主分支，结果保存在 us-fleet/<时间戳> 分支）
-git diff HEAD us-fleet/<时间戳>
-git merge us-fleet/<时间戳>
-```
-
-恭喜！你已经拥有一套企业级隔离与自动接力的多账号 Claude 集群。

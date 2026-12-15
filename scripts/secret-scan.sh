@@ -102,7 +102,7 @@ for p in sorted(root.rglob("*")):
     if not p.is_file():
         continue
     rel = p.relative_to(root).as_posix()
-    if rel.startswith(".git/") or "__pycache__" in p.parts:
+    if rel == ".git" or rel.startswith(".git/") or "__pycache__" in p.parts:
         continue
     try:
         data = p.read_text(encoding="utf-8")

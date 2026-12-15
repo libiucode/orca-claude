@@ -28,7 +28,7 @@ export ORCA_CLAUDE_SSH="${HERE}/fakebin/fake-host.sh"
 export ORCA_CLAUDE_RELAY_URL_PREFIX="$FAKE_RELAY"
 
 HELP="$(bash "$CLI" --help)"
-for c in run dispatch status egress-check repos push pull runs pick cooldown handoff pair add-node mux work fanout board; do
+for c in run dispatch status doctor egress-check repos push pull runs pick cooldown handoff pair add-node mux work fanout board; do
   check "help lists '$c'" "grep -qE '^ *(★ )?${c}( |\\|)' <<< \"\$HELP\" || grep -qE '^  ${c}' <<< \"\$HELP\""
 done
 

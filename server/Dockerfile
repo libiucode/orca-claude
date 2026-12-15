@@ -23,13 +23,24 @@ RUN curl -fsSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3
   && chmod 755 /usr/local/bin/gost \
   && rm -f /tmp/gost.tar.gz
 
-# Install headless Orca Server (place tarball in server/cache/orca-server-linux-x64.tar.gz
-# or override ORCA_SERVER_VERSION when building; setup-server.sh can fetch it for you)
-COPY cache/orca-server-linux-x64.tar.gz /tmp/orca-server.tar.gz
+# Install headless Orca Server when provided via server/cache/orca-server-linux-x64.tar.gz
+# or --build-arg ORCA_SERVER_URL=<https-url>. When omitted (e.g., public GHCR base image),
+# entrypoint.sh automatically unpacks /opt/orca-cache/orca-server-linux-x64.tar.gz on first boot.
+ARG ORCA_SERVER_URL=""
+COPY cache/ /tmp/orca-cache/
 RUN mkdir -p /opt/orca-server \
-  && tar -xzf /tmp/orca-server.tar.gz --strip-components=1 -C /opt/orca-server \
-  && ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide \
-  && rm -f /tmp/orca-server.tar.gz
+  && if [ -f /tmp/orca-cache/orca-server-linux-x64.tar.gz ]; then \
+       tar -xzf /tmp/orca-cache/orca-server-linux-x64.tar.gz --strip-components=1 -C /opt/orca-server \
+       && ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide; \
+     elif [ -n "${ORCA_SERVER_URL}" ]; then \
+       curl -fsSL "${ORCA_SERVER_URL}" -o /tmp/orca-server.tar.gz \
+       && tar -xzf /tmp/orca-server.tar.gz --strip-components=1 -C /opt/orca-server \
+       && ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide \
+       && rm -f /tmp/orca-server.tar.gz; \
+     else \
+       echo "[orca-node] Public base image build: mount /opt/orca-fleet/cache:/opt/orca-cache:ro at runtime or pass ORCA_SERVER_URL"; \
+     fi \
+  && rm -rf /tmp/orca-cache
 
 # Create isolated non-root coder user
 # Passwordless sudo is OFF by default so coder cannot read root-only secret boundaries
@@ -49,7 +60,7 @@ RUN mkdir -p /tmp/claude-install-home /opt/claude-code \
   && chmod 755 /opt/claude-code/claude \
   && ln -sf /opt/claude-code/claude /usr/local/bin/claude \
   && rm -rf /tmp/claude-install-home \
-  && su - coder -c "claude --version && orca-ide --version && node -v"
+  && su - coder -c "claude --version && node -v && (command -v orca-ide >/dev/null 2>&1 && orca-ide --version || echo 'orca-ide: deferred to runtime cache')"
 
 # Disable Claude Code background auto-updater across all shells/exec sessions
 ENV DISABLE_AUTOUPDATER=1

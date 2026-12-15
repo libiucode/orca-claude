@@ -328,7 +328,7 @@ export function createUsageHubServer(opts = {}) {
       const method = (req.method || "GET").toUpperCase();
       const ip = clientIp(req);
 
-      if (pathname === "/healthz" && method === "GET") {
+      if ((pathname === "/healthz" || pathname === "/health") && method === "GET") {
         return sendJson(res, 200, { ok: true, ts: Date.now() });
       }
 
