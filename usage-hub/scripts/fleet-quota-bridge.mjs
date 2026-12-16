@@ -73,21 +73,175 @@ export function scrubExecArgv(argv) {
   return argv;
 }
 
-function runNode(template, node, timeoutMs) {
-  const argv = scrubExecArgv(template.replaceAll("{node}", node).split(/\s+/).filter(Boolean));
+const DEFAULT_DOCKER_EXEC_TEMPLATE =
+  "docker exec -e EGRESS_PROXY_URL= -u coder orca-{node} bash -lc 'ORCA_USER_DATA_PATH=/home/coder/.orca-data orca-ide account list --json'";
+const DEFAULT_DOCKER_FALLBACK_TEMPLATE =
+  "docker exec -e EGRESS_PROXY_URL= -u coder orca-{node} bash -lc 'claude -p hi --model claude-haiku-4-5 --max-turns 1 --no-session-persistence --output-format stream-json --verbose'";
+
+/** Split a command template into argv tokens, honoring single/double quotes without a host shell. */
+export function splitExecTemplate(template) {
+  const s = String(template || "");
+  const out = [];
+  let cur = "";
+  let quote = "";
+  let inTok = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      else if (quote === '"' && ch === "\\" && i + 1 < s.length) cur += s[++i];
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inTok = true;
+    } else if (/\s/.test(ch)) {
+      if (inTok) {
+        out.push(cur);
+        cur = "";
+        inTok = false;
+      }
+    } else {
+      cur += ch;
+      inTok = true;
+    }
+  }
+  if (inTok) out.push(cur);
+  return out;
+}
+
+/**
+ * Parse live 5H/7D rate_limit_event lines from `claude -p ... --output-format stream-json --verbose`.
+ * Used only as a fallback when `orca-ide account list --json` reports stale-token / non-ok.
+ */
+export function claudeStreamJsonToQuotaEntry(stdout, { planType = "", nowMs = Date.now() } = {}) {
+  const lines = String(stdout || "").split(/\r?\n/);
+  let five = null;
+  let fiveReset = 0;
+  let fiveStatus = "";
+  let seven = null;
+  let sevenReset = 0;
+  let sevenStatus = "";
+  let found = false;
+
+  const pctFromUtil = (u) => {
+    const n = Number(u);
+    if (!Number.isFinite(n)) return null;
+    // stream-json utilization is a 0..1 fraction (e.g. 0.31 -> 31%).
+    const scaled = n >= 0 && n <= 1 ? n * 100 : n;
+    return Math.max(0, Math.min(100, Math.round(scaled * 10) / 10));
+  };
+  const secOf = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.floor(n > 1e11 ? n / 1000 : n);
+  };
+  const stOf = (raw, p) => {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "allowed" || s === "allowed_warning" || s === "rejected") return s;
+    return p == null ? "" : p >= 100 ? "rejected" : p >= 80 ? "allowed_warning" : "allowed";
+  };
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line[0] !== "{") continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const info = obj && (obj.rate_limit_info || (obj.type === "rate_limit_event" ? obj : null));
+    if (!info || typeof info !== "object") continue;
+    const uw = info.unifiedWindows && typeof info.unifiedWindows === "object" ? info.unifiedWindows : null;
+    if (uw) {
+      if (uw.five_hour && typeof uw.five_hour === "object") {
+        const p = pctFromUtil(uw.five_hour.utilization);
+        if (p != null) {
+          five = p;
+          fiveReset = secOf(uw.five_hour.resetsAt);
+          fiveStatus = stOf(uw.five_hour.status, p);
+          found = true;
+        }
+      }
+      if (uw.seven_day && typeof uw.seven_day === "object") {
+        const p = pctFromUtil(uw.seven_day.utilization);
+        if (p != null) {
+          seven = p;
+          sevenReset = secOf(uw.seven_day.resetsAt);
+          sevenStatus = stOf(uw.seven_day.status, p);
+          found = true;
+        }
+      }
+    } else if (info.rateLimitType === "five_hour" || info.rateLimitType === "seven_day") {
+      const p = pctFromUtil(info.utilization);
+      if (p != null) {
+        if (info.rateLimitType === "five_hour") {
+          five = p;
+          fiveReset = secOf(info.resetsAt);
+          fiveStatus = stOf(info.status, p);
+        } else {
+          seven = p;
+          sevenReset = secOf(info.resetsAt);
+          sevenStatus = stOf(info.status, p);
+        }
+        found = true;
+      }
+    }
+  }
+  if (!found) return null;
+  return {
+    five_hour_pct: five,
+    five_hour_resets_at: fiveReset,
+    five_hour_status: fiveStatus,
+    seven_day_pct: seven,
+    seven_day_resets_at: sevenReset,
+    seven_day_status: sevenStatus,
+    plan_type: typeof planType === "string" ? planType.slice(0, 40) : "",
+    updated_at: Math.floor(nowMs / 1000),
+  };
+}
+
+function execTemplateOnce(template, node, timeoutMs) {
+  const argv = scrubExecArgv(splitExecTemplate(template.replaceAll("{node}", node)));
   return new Promise((resolve) => {
+    if (!argv.length) return resolve({ ok: false, error: "empty_template", stdout: "" });
     execFile(argv[0], argv.slice(1), { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
-      if (err) {
-        return resolve({ node, ok: false, error: safeExecError(err) });
-      }
-      try {
-        const entry = claudeReadingToQuotaEntry(JSON.parse(stdout));
-        resolve(entry ? { node, ok: true, entry } : { node, ok: false, error: "claude_not_ok" });
-      } catch {
-        resolve({ node, ok: false, error: "invalid_json" });
-      }
+      if (err) return resolve({ ok: false, error: safeExecError(err), stdout: String(stdout || "") });
+      resolve({ ok: true, error: "", stdout: String(stdout || "") });
     });
   });
+}
+
+async function runNode(template, node, timeoutMs, { fallbackTemplate = "", fallbackTimeoutMs = 25000 } = {}) {
+  const primary = await execTemplateOnce(template, node, timeoutMs);
+  let planType = "";
+  let primaryError = primary.error || "claude_not_ok";
+  if (primary.ok) {
+    try {
+      const parsed = JSON.parse(primary.stdout);
+      const entry = claudeReadingToQuotaEntry(parsed);
+      if (entry) return { node, ok: true, entry };
+      const c = (parsed && parsed.result ? parsed.result : parsed || {}).rateLimits?.claude;
+      if (c && typeof c.planType === "string") planType = c.planType;
+      primaryError = "claude_not_ok";
+    } catch {
+      primaryError = "invalid_json";
+    }
+  }
+  if (!fallbackTemplate) {
+    return { node, ok: false, error: primaryError };
+  }
+  const fb = await execTemplateOnce(fallbackTemplate, node, fallbackTimeoutMs);
+  if (!fb.ok) {
+    return { node, ok: false, error: primaryError };
+  }
+  const fbEntry = claudeStreamJsonToQuotaEntry(fb.stdout, { planType });
+  if (!fbEntry) {
+    return { node, ok: false, error: primaryError };
+  }
+  return { node, ok: true, entry: fbEntry, via: "claude_stream" };
 }
 
 const FLOCK_MERGE_PY = `
@@ -197,8 +351,10 @@ function atomicMergeQuotaJson(stateDir, updates) {
   fs.renameSync(tmp, quotaPath);
 }
 
-export async function refreshFleetQuotas({ stateDir, nodes, template, timeoutMs = 10000 }) {
-  const results = await Promise.all(nodes.map((n) => runNode(template, n, timeoutMs)));
+export async function refreshFleetQuotas({ stateDir, nodes, template, timeoutMs = 10000, fallbackTemplate = "", fallbackTimeoutMs = 25000 }) {
+  const results = await Promise.all(
+    nodes.map((n) => runNode(template, n, timeoutMs, { fallbackTemplate, fallbackTimeoutMs })),
+  );
   const updates = {};
   for (const r of results) if (r.ok) updates[r.node] = r.entry;
   atomicMergeQuotaJson(stateDir, updates);
@@ -265,7 +421,7 @@ export function createFleetBridge(opts) {
   let last = null;
   let localInFlight = null;
   let localLast = null;
-  const server = http.createServer({ headersTimeout: 10000, requestTimeout: 15000, keepAliveTimeout: 5000, maxHeaderSize: 16 * 1024 }, async (req, res) => {
+  const server = http.createServer({ headersTimeout: 10000, requestTimeout: 45000, keepAliveTimeout: 5000, maxHeaderSize: 16 * 1024 }, async (req, res) => {
     const send = (code, body) => {
       if (res.headersSent || res.destroyed) return;
       res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
@@ -357,13 +513,23 @@ export function createFleetBridge(opts) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  const template = process.env.FLEET_EXEC_TEMPLATE || DEFAULT_DOCKER_EXEC_TEMPLATE;
+  const rawFallback = process.env.FLEET_FALLBACK_EXEC_TEMPLATE;
+  const fallbackTemplate =
+    rawFallback === "off" || rawFallback === "none"
+      ? ""
+      : rawFallback !== undefined
+        ? rawFallback
+        : template.trim().startsWith("docker exec")
+          ? DEFAULT_DOCKER_FALLBACK_TEMPLATE
+          : "";
   const opts = {
     stateDir: process.env.FLEET_STATE_DIR || "/opt/orca-fleet/state",
     nodes: (process.env.FLEET_NODES || "claude-1,claude-2,claude-3,claude-4,claude-5").split(",").map((s) => s.trim()).filter(Boolean),
-    template:
-      process.env.FLEET_EXEC_TEMPLATE ||
-      "docker exec -e ORCA_USER_DATA_PATH=/home/coder/.orca-data -u coder orca-{node} orca-ide account list --json",
+    template,
+    fallbackTemplate,
     timeoutMs: Number(process.env.FLEET_EXEC_TIMEOUT_MS || 10000),
+    fallbackTimeoutMs: Number(process.env.FLEET_FALLBACK_TIMEOUT_MS || 25000),
     ttlMs: Number(process.env.FLEET_BRIDGE_TTL_MS ?? process.env.QUOTA_REFRESH_TTL_MS ?? 15000),
     secret: process.env.QUOTA_REFRESH_SECRET || "",
     localForwardUrl: process.env.LOCAL_QUOTA_FORWARD_URL || "",

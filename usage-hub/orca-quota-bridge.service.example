@@ -13,7 +13,7 @@ Environment=FLEET_BRIDGE_SOCK=/opt/orca-usage-hub/run/quota-refresh.sock
 Environment=FLEET_BRIDGE_SOCK_GID=1001
 Environment=FLEET_STATE_DIR=/opt/orca-fleet/state
 Environment=FLEET_NODES=claude-1,claude-2,claude-3,claude-4,claude-5
-Environment="FLEET_EXEC_TEMPLATE=docker exec -e EGRESS_PROXY_URL= -e ORCA_USER_DATA_PATH=/home/coder/.orca-data -u coder orca-{node} orca-ide account list --json"
+Environment="FLEET_EXEC_TEMPLATE=docker exec -e EGRESS_PROXY_URL= -u coder orca-{node} bash -lc 'ORCA_USER_DATA_PATH=/home/coder/.orca-data orca-ide account list --json'"
 Environment=LOCAL_QUOTA_FORWARD_URL=http://127.0.0.1:18791/refresh
 Environment=FLEET_EXEC_TIMEOUT_MS=10000
 Environment=FLEET_BRIDGE_TTL_MS=15000

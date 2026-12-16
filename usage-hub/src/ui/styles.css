@@ -251,6 +251,22 @@ ul {
   color: var(--ink);
   background: var(--wash);
 }
+.help-btn {
+  gap: 5px;
+}
+.help-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--ctl-border);
+  border-radius: 4px;
+  background: var(--fog);
+  color: var(--ink);
+  font: 600 11px/1 var(--font-mono);
+}
 /* 中 / EN switch: two compact toggle buttons; the active language is pressed. */
 .lang-toggle {
   display: inline-flex;
@@ -1124,11 +1140,14 @@ ul {
 .heat-wrap {
   position: relative;
   overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 2px;
 }
 .heatmap {
   display: block;
-  width: 100%;
-  max-width: 760px;
+  width: auto;
+  max-width: 100%;
   height: auto;
   overflow: visible;
 }

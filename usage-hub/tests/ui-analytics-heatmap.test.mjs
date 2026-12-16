@@ -534,6 +534,10 @@ test("heatmap DOM: 90 cells with day data, levels and a summary label", () => {
     assert.match(svg.getAttribute("aria-label"), /近 90 天花费热力日历，3 天有用量，合计 \$7\.50/);
     assert.ok(svg.querySelectorAll("text.hm-month").length >= 3);
     assert.equal(svg.querySelectorAll("text.hm-wd").length, 3);
+    const w = Number(svg.getAttribute("width"));
+    const h = Number(svg.getAttribute("height"));
+    assert.ok(w >= 260 && w <= 380, `heatmap intrinsic width stays compact (got ${w})`);
+    assert.ok(h >= 130 && h <= 200, `heatmap intrinsic height stays compact (got ${h})`);
   });
 });
 

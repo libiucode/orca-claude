@@ -368,12 +368,14 @@ describe("methods, payloads and input boundaries", () => {
         const hdr = `${chunk.length.toString(16)}\r\n`;
         let sent = 0;
         const pump = () => {
-          if (sock.destroyed || sent >= 2 * 1024 * 1024) return;
+          // Send 17 × 64 KiB (> 1 MiB cap) with no Content-Length and no final 0-chunk so the server
+          // must reject mid-stream with 413 + Connection: close.
+          if (sock.destroyed || rawResp.length > 0 || sent >= 17 * 64 * 1024) return;
           sent += chunk.length;
           sock.write(hdr);
           sock.write(chunk);
           sock.write("\r\n");
-          setImmediate(pump);
+          setTimeout(pump, 1);
         };
         pump();
       });

@@ -107,7 +107,12 @@ export function createHeatmap({ svg, tip, legend, onPick }) {
     const geo = layoutDays(days);
     const scale = levelScale(days.map((d) => (metric === "tokens" ? d.tokens : d.cost)));
     svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${Math.max(geo.width, 60)} ${geo.height}`);
+    const vbW = Math.max(geo.width, 60);
+    const scalePx = 1.35;
+    svg.setAttribute("viewBox", `0 0 ${vbW} ${geo.height}`);
+    // Intrinsic size keeps labels (~12px) and day tiles (~16px) crisp instead of stretching to full column width.
+    svg.setAttribute("width", String(Math.round(vbW * scalePx)));
+    svg.setAttribute("height", String(Math.round(geo.height * scalePx)));
     for (const m of geo.months) svg.appendChild(s("text", { class: "hm-month", x: m.x, y: 10 }, m.label));
     for (const r of [0, 2, 4]) svg.appendChild(s("text", { class: "hm-wd", x: 0, y: 16 + r * 15 + 10 }, t(`wdShort.${r}`)));
     cells = geo.cells.map((c) => {

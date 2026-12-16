@@ -9,7 +9,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createQuotaBridge, parseOrcaAccountList } from "../plugin/scripts/usage-reporter.mjs";
-import { claudeReadingToQuotaEntry, createFleetBridge } from "../scripts/fleet-quota-bridge.mjs";
+import {
+  claudeReadingToQuotaEntry,
+  claudeStreamJsonToQuotaEntry,
+  createFleetBridge,
+  refreshFleetQuotas,
+  scrubExecArgv,
+  splitExecTemplate,
+} from "../scripts/fleet-quota-bridge.mjs";
 import { openUsageDb } from "../src/db.mjs";
 import { collectUsFleet } from "../src/fleet-collector.mjs";
 import { readCooldowns, redactSecrets, sanitizeQuotaRecord } from "../src/quotas.mjs";
@@ -657,6 +664,93 @@ setTimeout(() => {
     }
   } finally {
     await new Promise((r) => bridge.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("fleet-quota-bridge: splitExecTemplate, claudeStreamJsonToQuotaEntry, and stale-token fallback recover live 5H/7D quotas", async () => {
+  // 1. Quote-aware template splitting keeps `bash -lc '...'` intact and scrubs EGRESS_PROXY_URL
+  const argv = scrubExecArgv(
+    splitExecTemplate(
+      "docker exec -u coder orca-claude-1 bash -lc 'ORCA_USER_DATA_PATH=/home/coder/.orca-data orca-ide account list --json'",
+    ),
+  );
+  assert.deepEqual(argv, [
+    "docker",
+    "exec",
+    "-e",
+    "EGRESS_PROXY_URL=",
+    "-u",
+    "coder",
+    "orca-claude-1",
+    "bash",
+    "-lc",
+    "ORCA_USER_DATA_PATH=/home/coder/.orca-data orca-ide account list --json",
+  ]);
+
+  // 2. stream-json rate_limit_event parser converts 0..1 utilizations to 0..100 percentages
+  const streamOut = [
+    JSON.stringify({ type: "system", subtype: "init" }),
+    JSON.stringify({
+      type: "rate_limit_event",
+      rate_limit_info: {
+        status: "allowed",
+        resetsAt: 1797402600,
+        rateLimitType: "five_hour",
+        unifiedWindows: {
+          five_hour: { utilization: 0.02, resetsAt: 1797402600, status: "allowed" },
+          seven_day: { utilization: 0.31, resetsAt: 1797418800, status: "allowed" },
+        },
+      },
+    }),
+    JSON.stringify({ type: "result", is_error: false }),
+  ].join("\n");
+  const parsed = claudeStreamJsonToQuotaEntry(streamOut, { planType: "pro", nowMs: 1797385800000 });
+  assert.deepEqual(parsed, {
+    five_hour_pct: 2,
+    five_hour_resets_at: 1797402600,
+    five_hour_status: "allowed",
+    seven_day_pct: 31,
+    seven_day_resets_at: 1797418800,
+    seven_day_status: "allowed",
+    plan_type: "pro",
+    updated_at: 1797385800,
+  });
+  assert.equal(claudeStreamJsonToQuotaEntry("not json\n{}\n"), null);
+
+  // 3. End-to-end refreshFleetQuotas falls back when primary orca-ide returns stale-token
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cuh-fb-"));
+  try {
+    const primaryScript = path.join(tmpDir, "primary.mjs");
+    const fallbackScript = path.join(tmpDir, "fallback.mjs");
+    fs.writeFileSync(
+      primaryScript,
+      `console.log(JSON.stringify({ ok: true, result: { rateLimits: { claude: { status: "error", planType: "pro", usageMetadata: { failureKind: "stale-token" } } } } }));\n`,
+    );
+    fs.writeFileSync(
+      fallbackScript,
+      `const node = process.argv[2]; const u = node === "claude-1" ? 0.04 : 0.12;\n` +
+        `console.log(JSON.stringify({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: { five_hour: { utilization: u, resetsAt: 1797402600, status: "allowed" }, seven_day: { utilization: 0.25, resetsAt: 1797418800, status: "allowed" } } } }));\n`,
+    );
+    const stateDir = path.join(tmpDir, "state");
+    const res = await refreshFleetQuotas({
+      stateDir,
+      nodes: ["claude-1", "claude-2"],
+      template: `${process.execPath} ${primaryScript} {node}`,
+      fallbackTemplate: `${process.execPath} ${fallbackScript} {node}`,
+      timeoutMs: 5000,
+      fallbackTimeoutMs: 5000,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.nodes, 2);
+    assert.equal(res.accounts, 2);
+    assert.deepEqual(res.failed, []);
+    const merged = JSON.parse(fs.readFileSync(path.join(stateDir, "quota.json"), "utf8"));
+    assert.equal(merged["claude-1"].five_hour_pct, 4);
+    assert.equal(merged["claude-2"].five_hour_pct, 12);
+    assert.equal(merged["claude-1"].seven_day_pct, 25);
+    assert.equal(merged["claude-1"].plan_type, "pro");
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

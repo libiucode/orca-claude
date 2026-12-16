@@ -381,7 +381,7 @@ export function createUsageHubServer(opts = {}) {
   const refreshEnv = opts.refreshEnv ?? process.env;
   const refreshSources = resolveRefreshSources(refreshEnv);
   const refreshSecret = String(opts.quotaRefreshSecret ?? refreshEnv.QUOTA_REFRESH_SECRET ?? "").trim();
-  const refreshTimeoutMs = Number(opts.quotaRefreshTimeoutMs ?? refreshEnv.QUOTA_REFRESH_TIMEOUT_MS ?? 12000);
+  const refreshTimeoutMs = Number(opts.quotaRefreshTimeoutMs ?? refreshEnv.QUOTA_REFRESH_TIMEOUT_MS ?? 30000);
   const refreshMinIntervalMs = Number(opts.quotaRefreshMinIntervalMs ?? refreshEnv.QUOTA_REFRESH_MIN_INTERVAL_MS ?? 5000);
   // Off by default: X-Forwarded-For / X-Forwarded-Proto are ignored unless the peer is a trusted proxy.
   const trustProxy = parseTrustProxy(opts.trustProxy ?? process.env.TRUST_PROXY ?? "");
@@ -647,6 +647,7 @@ export function createUsageHubServer(opts = {}) {
     const body = JSON.stringify(data);
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": Buffer.byteLength(body),
       "Cache-Control": "no-store",
       ...extraHeaders,
     });
@@ -1500,6 +1501,12 @@ export function createUsageHubServer(opts = {}) {
       }
       // 4xx body errors close the connection so an unread oversized body cannot be
       // misparsed as the next pipelined request. Never echo stacks or secrets.
+      if (status === 413 || status === 400) {
+        try {
+          req.resume();
+          res.socket?.setNoDelay?.(true);
+        } catch {}
+      }
       return sendJson(
         res,
         status,
