@@ -113,12 +113,12 @@ test("model normalizer and provider aliases handle gateway prefixes and syntheti
 });
 
 test("parser deduplicates Claude streaming rows and unifies cross-device & worktree project names", () => {
-  assert.equal(normalizeProjectName("/" + "Users/dev/orca/workspaces/sample-app/feature-x"), "sample-app");
-  assert.equal(normalizeProjectName("file:///" + "Users/dev/.orca/bots/bot-8"), "bot-8");
+  assert.equal(normalizeProjectName("/Users" + "/dev/orca/workspaces/miaopin/feature-x"), "miaopin");
+  assert.equal(normalizeProjectName("file:///Users" + "/dev/.orca/bots/bot-8"), "bot-8");
   assert.equal(
     normalizeWorkspaceUrisToProject([
-      "file:///" + "Users/dev/Library/Application%20Support/orca/chat-scratch/abc",
-      "file:///" + "Users/dev/orca/workspaces/claude-usage-hub/multi-provider-usage",
+      "file:///Users" + "/dev/Library/Application%20Support/orca/chat-scratch/abc",
+      "file:///Users" + "/dev/orca/workspaces/claude-usage-hub/multi-provider-usage",
     ]),
     "claude-usage-hub",
   );
@@ -129,7 +129,7 @@ test("parser deduplicates Claude streaming rows and unifies cross-device & workt
     requestId: "req_abc",
     timestamp: "2026-12-15T06:50:45.000Z",
     sessionId: "sess1",
-    cwd: "/" + "Users/dev/orca/projects/demo-app",
+    cwd: "/Users" + "/dev/orca/projects/codecove",
     message: {
       id: "msg_xyz",
       model: "claude-opus-5-5",
@@ -148,7 +148,7 @@ test("parser deduplicates Claude streaming rows and unifies cross-device & workt
     requestId: "req_abc",
     timestamp: "2026-12-15T06:50:46.000Z",
     sessionId: "sess1",
-    cwd: "/home/coder/workspaces/demo-app",
+    cwd: "/home/coder/workspaces/codecove",
     message: {
       id: "msg_xyz",
       model: "claude-opus-5-5",
@@ -162,11 +162,11 @@ test("parser deduplicates Claude streaming rows and unifies cross-device & workt
     },
   });
 
-  const e1 = parseClaudeJsonlLine(line1, { deviceId: "mac", deviceName: "Mac", accountId: "a@example.invalid" });
-  const e2 = parseClaudeJsonlLine(line2, { deviceId: "us-claude-1", deviceName: "US us-claude-1", accountId: "a@example.invalid" });
+  const e1 = parseClaudeJsonlLine(line1, { deviceId: "mac", deviceName: "Mac", accountId: "a@example.com" });
+  const e2 = parseClaudeJsonlLine(line2, { deviceId: "us-claude-1", deviceName: "US us-claude-1", accountId: "a@example.com" });
   assert.equal(e1.event_key, e2.event_key);
-  assert.equal(e1.project, "demo-app");
-  assert.equal(e2.project, "demo-app");
+  assert.equal(e1.project, "codecove");
+  assert.equal(e2.project, "codecove");
   assert.equal(e1.client, "claude-code");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cuh-db-"));
@@ -190,12 +190,12 @@ test("Codex parser handles token_usage_record primary path and token_count fallb
     JSON.stringify({
       timestamp: "2026-12-12T09:48:21.000Z",
       type: "session_meta",
-      payload: { id: "sess-codex-1", cwd: "/" + "Users/dev/orca/workspaces/demo-app/fix-1", model_provider: "openai" },
+      payload: { id: "sess-codex-1", cwd: "/Users" + "/dev/orca/workspaces/codecove/fix-1", model_provider: "openai" },
     }),
     JSON.stringify({
       timestamp: "2026-12-12T09:48:22.000Z",
       type: "turn_context",
-      payload: { turn_id: "turn-1", model: "gpt-6.3-astra", cwd: "/" + "Users/dev/orca/workspaces/demo-app/fix-1" },
+      payload: { turn_id: "turn-1", model: "gpt-6.3-astra", cwd: "/Users" + "/dev/orca/workspaces/codecove/fix-1" },
     }),
     JSON.stringify({
       timestamp: "2026-12-12T09:48:32.000Z",
@@ -232,7 +232,7 @@ test("Codex parser handles token_usage_record primary path and token_count fallb
   assert.equal(evs1[0].provider, "openai");
   assert.equal(evs1[0].client, "codex");
   assert.equal(evs1[0].canonical_model, "gpt-6.3-astra");
-  assert.equal(evs1[0].project, "demo-app");
+  assert.equal(evs1[0].project, "codecove");
   assert.equal(evs1[0].input_tokens, 177); // 26673 - 26496
   assert.equal(evs1[0].cache_read_tokens, 26496);
   assert.equal(evs1[0].output_tokens, 255);
@@ -242,7 +242,7 @@ test("Codex parser handles token_usage_record primary path and token_count fallb
   // 2. Fallback path: older Codex file with ONLY event_msg:token_count (including duplicate heartbeat)
   const state2 = createCodexParserState();
   const lines2 = [
-    JSON.stringify({ timestamp: "2026-12-01T10:00:00Z", type: "session_meta", payload: { id: "sess-old", cwd: "/" + "Users/dev/myrepo" } }),
+    JSON.stringify({ timestamp: "2026-12-01T10:00:00Z", type: "session_meta", payload: { id: "sess-old", cwd: "/Users" + "/dev/myrepo" } }),
     JSON.stringify({ timestamp: "2026-12-01T10:00:01Z", type: "turn_context", payload: { model: "gpt-5.4" } }),
     JSON.stringify({
       timestamp: "2026-12-01T10:00:05Z",
@@ -324,7 +324,7 @@ test("Antigravity, Gemini CLI, and optional Magpie parsers extract sanitized usa
   // 2. Official Gemini CLI session JSON
   const gcliJson = JSON.stringify({
     sessionId: "gcli-sess-1",
-    cwd: "/" + "Users/dev/projects/demo-app",
+    cwd: "/Users" + "/dev/projects/demo-app",
     messages: [
       { id: "m1", type: "user", content: "SECRET_USER_MESSAGE" },
       {
@@ -411,7 +411,7 @@ test("lossless SQLite migration upgrades legacy v0 and v1 schemas without losing
       );
       INSERT INTO usage_events VALUES (
         'legacy_claude_1', 1797319000000, '2026-12-15', '2026-12',
-        'us-claude-1', 'US us-claude-1', 'us_fleet', 'alice@example.com', 'demo-app',
+        'us-claude-1', 'US us-claude-1', 'us_fleet', 'alice@example.com', 'codecove',
         's1', 'r1', 'm1', 'claude-opus-5-5', 'claude-opus-5-5', 'claude',
         100, 200, 1000, 0, 0, 0, 1300, 0.01, 1797319000000
       );
@@ -466,7 +466,7 @@ test("lossless SQLite migration upgrades legacy v0 and v1 schemas without losing
       );
       INSERT INTO usage_events VALUES (
         'v0_row', 1797319000000, '2026-12-15', '2026-12',
-        'mac-1', 'Mac', 'mac_plugin', 'alice@example.com', 'demo-app',
+        'mac-1', 'Mac', 'mac_plugin', 'alice@example.com', 'codecove',
         's1', 'r1', 'm1', 'claude-sonnet-5-5', 'claude-sonnet-5-5',
         100, 50, 0, 0, 0, 0, 150, 0.001, 1797319000000
       );
@@ -488,7 +488,7 @@ test("host fleet collector scans read-only container dirs and is idempotent", ()
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cuh-fleet-"));
   try {
     const home1 = path.join(tmpDir, "instances", "claude-1", "home");
-    const proj1 = path.join(home1, ".claude", "projects", "-home-coder-workspaces-demo-app");
+    const proj1 = path.join(home1, ".claude", "projects", "-home-coder-workspaces-codecove");
     fs.mkdirSync(proj1, { recursive: true });
     fs.writeFileSync(
       path.join(home1, ".claude.json"),
@@ -498,7 +498,7 @@ test("host fleet collector scans read-only container dirs and is idempotent", ()
       type: "assistant",
       requestId: "req_100",
       timestamp: new Date().toISOString(),
-      cwd: "/home/coder/workspaces/demo-app",
+      cwd: "/home/coder/workspaces/codecove",
       message: {
         id: "msg_100",
         model: "claude-opus-5-5",
@@ -589,7 +589,7 @@ test("HTTP server enforces auth, supports multi-provider ingest, filtering, /api
         ts: now,
         account_id: "owner@example.com",
         client: "claude-code",
-        project: "demo-app",
+        project: "codecove",
         raw_model: "claude-opus-5-5",
         input_tokens: 1000,
         output_tokens: 500,
@@ -601,7 +601,7 @@ test("HTTP server enforces auth, supports multi-provider ingest, filtering, /api
         ts: now,
         account_id: "codex:openai",
         client: "codex",
-        project: "demo-app",
+        project: "codecove",
         raw_model: "gpt-6.3-astra",
         input_tokens: 2000,
         output_tokens: 400,
@@ -697,6 +697,23 @@ test("HTTP server enforces auth, supports multi-provider ingest, filtering, /api
     assert.equal(tsSplit.byProvider.length, 1);
     assert.equal(tsSplit.byProvider[0].providers.gemini.requests, 1);
 
+    // 5b. "today" carries a 24-slot CST hourly series; legacy fields stay intact; other ranges send null.
+    const todayDash = await (await fetch(`${base}/api/v1/dashboard?range=today`, { headers: { Cookie: cookie } })).json();
+    assert.ok(Array.isArray(todayDash.timeseries) && Array.isArray(todayDash.timeseriesByProvider), "legacy series kept");
+    assert.equal(todayDash.hourlyByProvider.length, 24);
+    assert.deepEqual(todayDash.hourlyByProvider.map((r) => r.hour), Array.from({ length: 24 }, (_, i) => i));
+    assert.equal(todayDash.hourlyByProvider[7].bucket, "07:00");
+    const nowHour = Math.floor(((now / 1000 + 8 * 3600) % 86400) / 3600);
+    const hourRow = todayDash.hourlyByProvider[nowHour];
+    assert.equal(hourRow.requests, 3);
+    assert.ok(hourRow.providers.claude && hourRow.providers.openai && hourRow.providers.gemini);
+    const hourlyCost = todayDash.hourlyByProvider.reduce((a, r) => a + r.cost_usd, 0);
+    assert.ok(Math.abs(hourlyCost - todayDash.summary.cost_usd) < 1e-6, "hourly cost sums to the day's total");
+    assert.equal(dash.hourlyByProvider, null);
+    const tsHour = await (await fetch(`${base}/api/v1/timeseries?range=today&bucket=hour`, { headers: { Cookie: cookie } })).json();
+    assert.equal(tsHour.rows.length, 24);
+    assert.equal(tsHour.rows[nowHour].requests, 3);
+
     // 6. Filtered CSV & JSON export
     const csvText = await (
       await fetch(`${base}/api/v1/export.csv?range=30d&provider=gemini`, {
@@ -727,7 +744,7 @@ test("end-to-end cusage CLI syncs synthetic Claude + Codex + Gemini sources with
   const fakeConfigDir = path.join(tmpDir, "cfg");
   const token = "e2e-secret-token-1234567890";
   const SECRET_PROMPT = "NEVER_LEAK_PROMPT_CONTENT_999";
-  const SECRET_CRED = "sk-" + "ant-oat01-FAKE-SECRET-TOKEN";
+  const SECRET_CRED = "sk-ant-" + "oat01-FAKE-SECRET-TOKEN";
 
   // 1. Setup synthetic Claude, Codex (plus symlinked CODEX_HOME), Antigravity (+ summaries DB), and Gemini CLI
   const claudeProj = path.join(fakeHome, ".claude", "projects", "-Users-dev-orca-projects-demo");
@@ -742,7 +759,7 @@ test("end-to-end cusage CLI syncs synthetic Claude + Codex + Gemini sources with
       type: "assistant",
       requestId: "req_e2e_1",
       timestamp: new Date().toISOString(),
-      cwd: "/" + "Users/dev/orca/projects/demo",
+      cwd: "/Users" + "/dev/orca/projects/demo",
       message: {
         id: "msg_e2e_1",
         model: "claude-opus-5-5",
@@ -758,7 +775,7 @@ test("end-to-end cusage CLI syncs synthetic Claude + Codex + Gemini sources with
   fs.writeFileSync(
     path.join(codexSess, "rollout-1.jsonl"),
     [
-      JSON.stringify({ timestamp: new Date().toISOString(), type: "session_meta", payload: { id: "cs1", cwd: "/" + "Users/dev/orca/workspaces/demo/feat-1", model_provider: "openai" } }),
+      JSON.stringify({ timestamp: new Date().toISOString(), type: "session_meta", payload: { id: "cs1", cwd: "/Users" + "/dev/orca/workspaces/demo/feat-1", model_provider: "openai" } }),
       JSON.stringify({ timestamp: new Date().toISOString(), type: "turn_context", payload: { turn_id: "t1", model: "gpt-6.2-sol" } }),
       JSON.stringify({ timestamp: new Date().toISOString(), type: "response_item", payload: { type: "message", content: SECRET_PROMPT } }),
       JSON.stringify({
@@ -786,7 +803,7 @@ test("end-to-end cusage CLI syncs synthetic Claude + Codex + Gemini sources with
   const sumDb = new DatabaseSync(path.join(agyRoot, "conversation_summaries.db"));
   sumDb.exec(`
     CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT);
-    INSERT INTO conversation_summaries VALUES ('conv-e2e-1', '${SECRET_PROMPT}', '["file:///" + "Users/dev/orca/workspaces/demo/worktree-a"]');
+    INSERT INTO conversation_summaries VALUES ('conv-e2e-1', '${SECRET_PROMPT}', '["file://${"/Users"}/dev/orca/workspaces/demo/worktree-a"]');
   `);
   sumDb.close();
   fs.writeFileSync(
@@ -812,7 +829,7 @@ test("end-to-end cusage CLI syncs synthetic Claude + Codex + Gemini sources with
     path.join(gcliChats, "session-2026-12-15.json"),
     JSON.stringify({
       sessionId: "gcli-e2e-1",
-      cwd: "/" + "Users/dev/orca/projects/demo",
+      cwd: "/Users" + "/dev/orca/projects/demo",
       messages: [
         {
           id: "gm1",
@@ -873,7 +890,7 @@ test("end-to-end cusage CLI syncs synthetic Claude + Codex + Gemini sources with
     assert.ok(syncOut1.includes("QUOTAS_OK: synced 6 callable account(s)"), syncOut1);
     const qRows = store.listAccountQuotas();
     assert.equal(qRows.length, 6);
-    assert.ok(qRows.some((r) => r.account_label === "codex-user@example.invalid" && r.five_hour_pct === 42));
+    assert.ok(qRows.some((r) => r.account_label === "dev@example.com" && r.five_hour_pct === 42));
     for (const leak of ["SECRET", "sk-", "ya29.", "session="]) {
       assert.equal(JSON.stringify(qRows).includes(leak), false, `quota rows leak ${leak}`);
     }

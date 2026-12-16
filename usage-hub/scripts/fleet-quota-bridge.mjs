@@ -25,7 +25,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { redactSecrets } from "../src/quotas.mjs";
+import { readCappedText, redactSecrets } from "../src/quotas.mjs";
 
 function safeEqual(a, b) {
   const sa = String(a || "");
@@ -236,7 +236,7 @@ async function forwardLocalRefresh(targetUrl, secret, timeoutMs, force = false) 
       signal: ctrl.signal,
       redirect: "error",
     });
-    const text = (await res.text()).slice(0, 256 * 1024);
+    const text = await readCappedText(res, 256 * 1024);
     let body = null;
     try {
       body = JSON.parse(text);
@@ -265,12 +265,29 @@ export function createFleetBridge(opts) {
   let last = null;
   let localInFlight = null;
   let localLast = null;
-  return http.createServer(async (req, res) => {
+  const server = http.createServer({ headersTimeout: 10000, requestTimeout: 15000, keepAliveTimeout: 5000, maxHeaderSize: 16 * 1024 }, async (req, res) => {
     const send = (code, body) => {
-      res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      if (res.headersSent || res.destroyed) return;
+      res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
       res.end(JSON.stringify(body));
     };
-    const urlObj = new URL(req.url || "/", "http://localhost");
+    try {
+      await handle(req, res, send);
+    } catch {
+      // Never leak stacks/paths; never crash the bridge on a bad request.
+      send(500, { ok: false, error: "internal_error" });
+    }
+  });
+  server.on("clientError", (_err, socket) => {
+    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    else socket.destroy();
+  });
+  return server;
+
+  async function handle(req, res, send) {
+    const rawUrl = String(req.url || "/");
+    if (!rawUrl.startsWith("/") || rawUrl.length > 4096) return send(400, { ok: false, error: "bad_request" });
+    const urlObj = new URL(rawUrl, "http://localhost");
     const pathname = urlObj.pathname;
     const force = urlObj.searchParams.get("force") === "1";
     if (req.method === "GET" && pathname === "/healthz") {
@@ -283,6 +300,10 @@ export function createFleetBridge(opts) {
       if (!safeEqual(req.headers["x-refresh-secret"], secret)) {
         return send(401, { ok: false, error: "unauthorized" });
       }
+    }
+    if (Number(req.headers["content-length"]) > 64 * 1024) {
+      res.setHeader("Connection", "close");
+      return send(413, { ok: false, error: "payload_too_large" });
     }
     req.resume();
     if (pathname === "/local") {
@@ -331,7 +352,7 @@ export function createFleetBridge(opts) {
     } finally {
       inFlight = null;
     }
-  });
+  }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

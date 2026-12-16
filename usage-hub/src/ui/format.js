@@ -1,4 +1,5 @@
 // Formatting + safe DOM helpers. All dynamic text goes through textContent.
+import { isEnglish, t } from "./i18n.js";
 
 export const PROVIDERS = {
   claude: { label: "Claude", long: "Claude (Anthropic)", color: "--p-claude" },
@@ -8,13 +9,31 @@ export const PROVIDERS = {
   minimax: { label: "MiniMax", long: "MiniMax", color: "--p-other" },
   xai: { label: "Grok", long: "xAI (Grok)", color: "--p-other" },
   zhipu: { label: "GLM", long: "Zhipu (GLM)", color: "--p-other" },
-  other: { label: "其他", long: "其他厂商", color: "--p-other" },
-  system: { label: "系统", long: "系统 / 合成", color: "--p-system" },
+  other: {
+    get label() {
+      return t("provider.other");
+    },
+    get long() {
+      return t("provider.otherLong");
+    },
+    color: "--p-other",
+  },
+  system: {
+    get label() {
+      return t("provider.system");
+    },
+    get long() {
+      return t("provider.systemLong");
+    },
+    color: "--p-system",
+  },
 };
 export const PROVIDER_ORDER = ["claude", "openai", "gemini", "moonshot", "minimax", "xai", "zhipu", "other", "system"];
 
 export function providerMeta(key) {
-  return PROVIDERS[key] || { label: String(key || "其他"), long: String(key || "其他"), color: "--p-other" };
+  if (PROVIDERS[key]) return PROVIDERS[key];
+  const name = key ? String(key) : t("provider.other");
+  return { label: name, long: name, color: "--p-other" };
 }
 
 export function providerColor(key) {
@@ -58,7 +77,9 @@ export function s(tag, attrs = {}, ...children) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null) continue;
-    el.setAttribute(k, String(v));
+    // CSSOM writes are allowed by a strict CSP; a style="" attribute is not.
+    if (k === "style" && typeof v === "object") Object.assign(el.style, v);
+    else el.setAttribute(k, String(v));
   }
   for (const c of children) {
     if (c == null) continue;
@@ -70,15 +91,23 @@ export function s(tag, attrs = {}, ...children) {
 const nfInt = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 
 export function fmtInt(n) {
-  return nfInt.format(Math.round(Number(n) || 0));
+  const v = Number(n);
+  return nfInt.format(Number.isFinite(v) ? Math.round(v) : 0);
 }
 
-/** Compact token count: 1.23 亿 / 4,560 万 / 12,345 */
+/** Compact token count: 1.23 亿 / 4,560 万 / 12,345 (zh) or 1.23B / 45.6M / 12.3K (en). */
 export function fmtTokens(n) {
-  const v = Number(n) || 0;
+  const raw = Number(n);
+  const v = Number.isFinite(raw) ? raw : 0;
   const a = Math.abs(v);
-  if (a >= 1e8) return `${trim(v / 1e8, a >= 1e10 ? 0 : 2)} 亿`;
-  if (a >= 1e4) return `${trim(v / 1e4, a >= 1e6 ? 0 : 1)} 万`;
+  if (isEnglish()) {
+    if (a >= 1e9) return t("num.b", { v: trim(v / 1e9, a >= 1e11 ? 0 : 2) });
+    if (a >= 1e6) return t("num.m", { v: trim(v / 1e6, a >= 1e8 ? 0 : a >= 1e7 ? 1 : 2) });
+    if (a >= 1e4) return t("num.k", { v: trim(v / 1e3, a >= 1e5 ? 0 : 1) });
+    return fmtInt(v);
+  }
+  if (a >= 1e8) return t("num.yi", { v: trim(v / 1e8, a >= 1e10 ? 0 : 2) });
+  if (a >= 1e4) return t("num.wan", { v: trim(v / 1e4, a >= 1e6 ? 0 : 1) });
   return fmtInt(v);
 }
 
@@ -92,60 +121,83 @@ export const CURRENCY = {
 };
 
 export function toCurrency(usd, cur, rate) {
-  const v = Number(usd) || 0;
-  return cur === "CNY" ? v * rate : v;
+  const v = Number(usd);
+  if (!Number.isFinite(v)) return 0;
+  const r = Number(rate);
+  return cur === "CNY" ? v * (Number.isFinite(r) && r > 0 ? r : 7.25) : v;
 }
 
+function curMeta(cur) {
+  return CURRENCY[cur] || CURRENCY.USD;
+}
+
+/** "$1,234.50", "-¥0.250", "$12.3k" (compact). Sign always precedes the currency symbol. */
 export function fmtMoney(usd, cur, rate, { compact = false } = {}) {
   const v = toCurrency(usd, cur, rate);
-  const sym = CURRENCY[cur].sym;
+  const sym = curMeta(cur).sym;
   const a = Math.abs(v);
-  if (compact && a >= 10000) return `${sym}${trim(v / 1000, 1)}k`;
-  const digits = a > 0 && a < 1 ? 3 : 2;
-  return `${sym}${new Intl.NumberFormat("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(v)}`;
+  const sign = v < 0 && a > 0 ? "-" : "";
+  if (compact && a >= 10000) return `${sign}${sym}${trim(a / 1000, 1)}k`;
+  const digits = a > 0 && a < 0.001 ? 4 : a > 0 && a < 1 ? 3 : 2;
+  return `${sign}${sym}${new Intl.NumberFormat("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(a)}`;
 }
 
 /** Split into currency symbol / integer / decimals for the hero figure. */
 export function moneyParts(usd, cur, rate) {
   const v = toCurrency(usd, cur, rate);
-  const str = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v);
+  const str = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Math.abs(v));
   const idx = str.lastIndexOf(".");
-  return { sym: CURRENCY[cur].sym, int: str.slice(0, idx), dec: str.slice(idx) };
+  const sign = v < 0 && str !== "0.00" ? "-" : "";
+  return { sym: `${sign}${curMeta(cur).sym}`, int: str.slice(0, idx), dec: str.slice(idx) };
 }
 
 export function fmtPct(p, digits = 1) {
-  const v = Number(p) || 0;
+  const n = Number(p);
+  const v = Number.isFinite(n) ? n : 0;
   if (v > 0 && v < 0.1) return "<0.1%";
   return `${v.toFixed(digits)}%`;
 }
 
 export function fmtRelative(ts, now = Date.now()) {
-  if (!ts) return "从未";
+  if (!ts || !Number.isFinite(Number(ts))) return t("common.never");
   const diff = Math.max(0, now - Number(ts));
   const m = Math.round(diff / 60000);
-  if (m < 1) return "刚刚";
-  if (m < 60) return `${m} 分钟前`;
+  if (m < 1) return t("rel.justNow");
+  if (m < 60) return t("rel.min", { n: m });
   const hr = Math.round(m / 60);
-  if (hr < 24) return `${hr} 小时前`;
-  return `${Math.round(hr / 24)} 天前`;
+  if (hr < 24) return t("rel.hour", { n: hr });
+  return t("rel.day", { n: Math.round(hr / 24) });
 }
 
 /** Countdown to a unix-seconds reset time. */
 export function fmtCountdown(resetSec, nowMs = Date.now()) {
-  const sec = Number(resetSec) || 0;
-  if (!sec) return "";
+  const sec = Number(resetSec);
+  if (!sec || !Number.isFinite(sec)) return "";
   const diff = Math.round(sec - nowMs / 1000);
-  if (diff <= 0) return "已重置";
+  if (diff <= 0) return t("cd.reset");
   const d = Math.floor(diff / 86400);
   const hr = Math.floor((diff % 86400) / 3600);
   const m = Math.floor((diff % 3600) / 60);
-  if (d > 0) return `${d} 天 ${hr} 小时后重置`;
-  if (hr > 0) return `${hr} 小时 ${m} 分后重置`;
-  return `${Math.max(1, m)} 分钟后重置`;
+  if (d > 0) return t("cd.dh", { d, h: hr });
+  if (hr > 0) return t("cd.hm", { h: hr, m });
+  return t("cd.m", { m: Math.max(1, m) });
 }
 
 export function fmtDayLabel(bucket) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(bucket || ""));
   if (m) return `${Number(m[2])}/${Number(m[3])}`;
   return String(bucket || "");
+}
+
+/** Coerce any payload value into display text (objects never become "[object Object]" HTML). */
+export function safeText(v, fallback = "—") {
+  if (v == null || v === "") return fallback;
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (typeof v.toString === "function" && v.toString !== Object.prototype.toString && !Array.isArray(v)) return String(v);
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return fallback;
+  }
 }

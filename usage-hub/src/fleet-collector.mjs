@@ -1,6 +1,8 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseClaudeJsonlLine } from "./parser.mjs";
+import { scanJsonlFileSync } from "./stream-parser.mjs";
 import { listFleetInstanceDirs, readClaudeAccountMeta, readCooldowns, toEpochSec } from "./quotas.mjs";
 
 /**
@@ -12,7 +14,14 @@ import { listFleetInstanceDirs, readClaudeAccountMeta, readCooldowns, toEpochSec
  */
 
 const MAX_CLAUDE_JSON_BYTES = 8 * 1024 * 1024;
-const MAX_INCREMENT_BYTES = 32 * 1024 * 1024;
+// Per-file bytes consumed per pass; streaming keeps memory at one 64 KiB chunk + one line.
+export const MAX_INCREMENT_BYTES = 64 * 1024 * 1024;
+// Files above this are skipped entirely (corrupt / runaway logs).
+export const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+// Single JSONL line cap (Claude rows with inlined images can reach several MB).
+export const MAX_LINE_BYTES = 32 * 1024 * 1024;
+export const HEAD_SIG_BYTES = 4096;
+const MAX_WALK_DEPTH = 16;
 const NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 
 export function readRegularFileNoFollow(p, maxBytes) {
@@ -51,7 +60,8 @@ function readAccountEmailFromClaudeJson(homeDir) {
   }
 }
 
-function walkJsonlFiles(dir, out = []) {
+function walkJsonlFiles(dir, out = [], depth = 0) {
+  if (depth > MAX_WALK_DEPTH) return out;
   let entries;
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -60,8 +70,9 @@ function walkJsonlFiles(dir, out = []) {
   }
   for (const ent of entries) {
     const full = path.join(dir, ent.name);
+    // Dirent types come from lstat semantics: symlinked dirs/files are neither isDirectory() nor isFile()
     if (ent.isDirectory()) {
-      walkJsonlFiles(full, out);
+      walkJsonlFiles(full, out, depth + 1);
     } else if (ent.isFile() && ent.name.endsWith(".jsonl") && !isForbiddenCredentialPath(full)) {
       out.push(full);
     }
@@ -69,54 +80,210 @@ function walkJsonlFiles(dir, out = []) {
   return out;
 }
 
-function readIncrementalLines(filePath, startOffset) {
+export function isPathInside(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!!rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Resolve `p` and require the real path to stay inside `rootReal`.
+ * Defends against symlinked intermediate directories swapped in after the walk
+ * (O_NOFOLLOW only protects the final path component).
+ */
+export function resolveInsideRoot(p, rootReal) {
+  let real;
+  try {
+    real = fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+  return isPathInside(real, rootReal) ? real : null;
+}
+
+export function fileIdentity(st) {
+  return `${st.dev}:${st.ino}`;
+}
+
+/** Signature of the first min(len, HEAD_SIG_BYTES) bytes: detects copy-truncate rewrites and inode reuse. */
+export function computeHeadSig(fd, len) {
+  const n = Math.max(0, Math.min(Math.floor(len), HEAD_SIG_BYTES));
+  if (n === 0) return "";
+  const buf = Buffer.alloc(n);
+  let got = 0;
+  while (got < n) {
+    const r = fs.readSync(fd, buf, got, n - got, got);
+    if (r <= 0) break;
+    got += r;
+  }
+  if (got < n) return `${n}:short`;
+  return `${n}:${crypto.createHash("sha256").update(buf).digest("hex").slice(0, 32)}`;
+}
+
+/**
+ * Decide where to resume reading a file given its stored cursor.
+ * Returns { start, reason } where reason is one of: new | resume | rotated | truncated | rewritten.
+ */
+export function planResume(fd, st, prev) {
+  if (!prev) return { start: 0, reason: "new" };
+  const offset = Math.max(0, Math.floor(Number(prev.byte_offset) || 0));
+  if (prev.file_id && prev.file_id !== fileIdentity(st)) return { start: 0, reason: "rotated" };
+  if (st.size < offset) return { start: 0, reason: "truncated" };
+  if (prev.head_sig) {
+    const n = Number(String(prev.head_sig).split(":")[0]) || 0;
+    if (n > st.size || computeHeadSig(fd, n) !== prev.head_sig) return { start: 0, reason: "rewritten" };
+  }
+  return { start: offset, reason: "resume" };
+}
+
+/**
+ * Byte-exact incremental read of complete JSONL lines from an already-open fd.
+ * Offsets are tracked on the raw Buffer (never re-derived from decoded text), so invalid UTF-8
+ * cannot shift the cursor, multi-byte characters are never torn, and a half-written trailing
+ * line is left for the next pass.
+ */
+export function readIncrementalLinesFd(fd, startOffset, { maxBytes = MAX_INCREMENT_BYTES, maxLineBytes = MAX_LINE_BYTES, chunkBytes } = {}) {
+  const lines = [];
+  const scan = scanJsonlFileSync(fd, {
+    start: startOffset,
+    maxBytes,
+    maxLineBytes,
+    chunkBytes,
+    final: false,
+    onLine: (line) => lines.push(line),
+  });
+  return { lines, nextOffset: scan.resumeOffset, scan };
+}
+
+export function readIncrementalLines(filePath, startOffset, opts = {}) {
   const fd = fs.openSync(filePath, fs.constants.O_RDONLY | NOFOLLOW);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) {
       return { lines: [], nextOffset: Number(startOffset || 0), mtimeMs: stat.mtimeMs, size: stat.size };
     }
-    let offset = Number(startOffset || 0);
-    if (stat.size < offset) {
-      // File truncated or rotated
-      offset = 0;
-    }
-    if (stat.size === offset) {
-      return { lines: [], nextOffset: offset, mtimeMs: stat.mtimeMs, size: stat.size };
-    }
-    const len = Math.min(stat.size - offset, MAX_INCREMENT_BYTES);
-    const buf = Buffer.alloc(len);
-    const got = fs.readSync(fd, buf, 0, len, offset);
-    const text = buf.subarray(0, got).toString("utf8");
-    const lastNl = text.lastIndexOf("\n");
-    if (lastNl === -1) {
-      if (got >= MAX_INCREMENT_BYTES) {
-        return { lines: [], nextOffset: offset + got, mtimeMs: stat.mtimeMs, size: stat.size };
-      }
-      // Incomplete trailing line, wait for newline
-      return { lines: [], nextOffset: offset, mtimeMs: stat.mtimeMs, size: stat.size };
-    }
-    const completeChunk = text.slice(0, lastNl + 1);
-    const consumedBytes = Buffer.byteLength(completeChunk, "utf8");
-    const lines = completeChunk.split("\n").filter(Boolean);
-    return {
-      lines,
-      nextOffset: offset + consumedBytes,
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-    };
+    let offset = Math.max(0, Math.floor(Number(startOffset) || 0));
+    if (stat.size < offset) offset = 0; // truncated
+    const { lines, nextOffset, scan } = readIncrementalLinesFd(fd, offset, opts);
+    return { lines, nextOffset, mtimeMs: stat.mtimeMs, size: stat.size, scan };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-export function collectUsFleet(store, { instancesDir = "", stateDir = "", fullRescan = false } = {}) {
-  const report = {
+function newReport() {
+  return {
     instances_scanned: 0,
     files_scanned: 0,
     events_ingested: 0,
     quotas_updated: 0,
     skipped: false,
+    files_rotated: 0,
+    files_truncated: 0,
+    files_rewritten: 0,
+    files_unsafe: 0,
+    files_oversize: 0,
+    oversize_lines: 0,
+    bytes_read: 0,
+  };
+}
+
+/**
+ * Scan one projects dir; returns { batch, cursorUpdates }.
+ * `limits` lets tests shrink MAX_FILE_BYTES / MAX_INCREMENT_BYTES / MAX_LINE_BYTES.
+ */
+function scanProjectsDir(store, report, { projectsDir, rootReal, envName, email, fullRescan, limits }) {
+  const batch = [];
+  const cursorUpdates = [];
+  for (const f of walkJsonlFiles(projectsDir)) {
+    const real = resolveInsideRoot(f, rootReal);
+    if (!real) {
+      report.files_unsafe += 1;
+      continue;
+    }
+    let fd;
+    try {
+      fd = fs.openSync(f, fs.constants.O_RDONLY | NOFOLLOW);
+    } catch {
+      report.files_unsafe += 1; // ELOOP (symlink swapped in) / vanished file: never follow
+      continue;
+    }
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        report.files_unsafe += 1;
+        continue;
+      }
+      // The fd we hold must be the very file the realpath check validated (no swap in between)
+      let realSt;
+      try {
+        realSt = fs.statSync(real);
+      } catch {
+        report.files_unsafe += 1;
+        continue;
+      }
+      if (realSt.ino !== st.ino || realSt.dev !== st.dev) {
+        report.files_unsafe += 1;
+        continue;
+      }
+      if (st.size > limits.maxFileBytes) {
+        report.files_oversize += 1;
+        continue;
+      }
+      const prev = fullRescan ? null : store.getFileCursor(f);
+      if (
+        prev &&
+        prev.byte_offset === st.size &&
+        Math.floor(st.mtimeMs) === prev.mtime_ms &&
+        (!prev.file_id || prev.file_id === fileIdentity(st))
+      ) {
+        continue;
+      }
+      const plan = planResume(fd, st, prev);
+      if (plan.reason === "rotated") report.files_rotated += 1;
+      else if (plan.reason === "truncated") report.files_truncated += 1;
+      else if (plan.reason === "rewritten") report.files_rewritten += 1;
+      report.files_scanned += 1;
+
+      const { lines, nextOffset, scan } = readIncrementalLinesFd(fd, plan.start, {
+        maxBytes: limits.maxIncrementBytes,
+        maxLineBytes: limits.maxLineBytes,
+        chunkBytes: limits.chunkBytes,
+      });
+      report.bytes_read += scan.bytesRead;
+      report.oversize_lines += scan.oversizeLines;
+
+      const rel = path.relative(projectsDir, f);
+      const projectDirName = rel.split(path.sep)[0] || "";
+      const sessionId = path.basename(f, ".jsonl");
+      for (const line of lines) {
+        const ev = parseClaudeJsonlLine(line, {
+          deviceId: envName,
+          deviceName: `US ${envName}`,
+          sourceType: "us_fleet",
+          accountId: email,
+          projectDirName,
+          sessionId,
+          fallbackTs: Math.floor(st.mtimeMs),
+        });
+        if (ev) batch.push(ev);
+      }
+      cursorUpdates.push([f, nextOffset, st.mtimeMs, st.size, { fileId: fileIdentity(st), headSig: computeHeadSig(fd, nextOffset) }]);
+    } catch {
+      // unreadable mid-scan: leave cursor untouched, retry next pass
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return { batch, cursorUpdates };
+}
+
+export function collectUsFleet(store, { instancesDir = "", stateDir = "", fullRescan = false, limits = {} } = {}) {
+  const report = newReport();
+  const lim = {
+    maxFileBytes: limits.maxFileBytes ?? MAX_FILE_BYTES,
+    maxIncrementBytes: limits.maxIncrementBytes ?? MAX_INCREMENT_BYTES,
+    maxLineBytes: limits.maxLineBytes ?? MAX_LINE_BYTES,
+    chunkBytes: limits.chunkBytes,
   };
 
   if (!instancesDir || !fs.existsSync(instancesDir)) {
@@ -125,7 +292,9 @@ export function collectUsFleet(store, { instancesDir = "", stateDir = "", fullRe
   }
 
   let dirs;
+  let instancesReal;
   try {
+    instancesReal = fs.realpathSync(instancesDir);
     dirs = fs.readdirSync(instancesDir, { withFileTypes: true }).filter((d) => d.isDirectory() && d.name.startsWith("claude-"));
   } catch {
     report.skipped = true;
@@ -137,66 +306,41 @@ export function collectUsFleet(store, { instancesDir = "", stateDir = "", fullRe
   for (const d of dirs.sort((a, b) => a.name.localeCompare(b.name))) {
     const inst = d.name;
     const envName = `us-${inst}`;
-    const homeDir = path.join(instancesDir, inst, "home");
+    const instDir = path.join(instancesDir, inst);
+    const homeDir = path.join(instDir, "home");
     const projectsDir = path.join(homeDir, ".claude", "projects");
     const email = readAccountEmailFromClaudeJson(homeDir) || envName;
     emailMap.set(inst, email);
     report.instances_scanned += 1;
 
-    const files = walkJsonlFiles(projectsDir);
-    const batch = [];
-    const cursorUpdates = [];
-
-    for (const f of files) {
-      let stat;
-      try {
-        stat = fs.lstatSync(f);
-        if (!stat.isFile()) continue; // symlink swapped in after readdir
-      } catch {
-        continue;
-      }
-      const prev = fullRescan ? null : store.getFileCursor(f);
-      if (prev && prev.byte_offset === stat.size && Math.floor(stat.mtimeMs) === prev.mtime_ms) {
-        continue;
-      }
-      report.files_scanned += 1;
-      let inc;
-      try {
-        inc = readIncrementalLines(f, prev ? prev.byte_offset : 0);
-      } catch {
-        continue; // ELOOP (symlink) / vanished file: skip, never follow
-      }
-      const { lines, nextOffset, mtimeMs, size } = inc;
-      const rel = path.relative(projectsDir, f);
-      const projectDirName = rel.split(path.sep)[0] || "";
-      const sessionId = path.basename(f, ".jsonl");
-
-      for (const line of lines) {
-        const ev = parseClaudeJsonlLine(line, {
-          deviceId: envName,
-          deviceName: `US ${envName}`,
-          sourceType: "us_fleet",
-          accountId: email,
-          projectDirName,
-          sessionId,
-          fallbackTs: Math.floor(mtimeMs),
-        });
-        if (ev) batch.push(ev);
-      }
-      cursorUpdates.push([f, nextOffset, mtimeMs, size]);
+    // The whole projects tree must resolve inside this instance dir (a symlinked home/.claude/projects
+    // pointing at the host filesystem is refused outright).
+    const instReal = resolveInsideRoot(instDir, instancesReal);
+    const projectsReal = instReal && fs.existsSync(projectsDir) ? resolveInsideRoot(projectsDir, instReal) : null;
+    let batch = [];
+    let cursorUpdates = [];
+    if (projectsReal) {
+      ({ batch, cursorUpdates } = scanProjectsDir(store, report, {
+        projectsDir,
+        rootReal: projectsReal,
+        envName,
+        email,
+        fullRescan,
+        limits: lim,
+      }));
+    } else if (fs.existsSync(projectsDir)) {
+      report.files_unsafe += 1;
     }
 
-    if (batch.length > 0 || report.instances_scanned > 0) {
-      store.ingestBatch(batch, {
-        device_id: envName,
-        device_name: `US ${envName}`,
-        source_type: "us_fleet",
-        platform: "linux-docker-isolated",
-      });
-      report.events_ingested += batch.length;
-    }
-    for (const [f, off, mt, sz] of cursorUpdates) {
-      store.setFileCursor(f, off, mt, sz);
+    store.ingestBatch(batch, {
+      device_id: envName,
+      device_name: `US ${envName}`,
+      source_type: "us_fleet",
+      platform: "linux-docker-isolated",
+    });
+    report.events_ingested += batch.length;
+    for (const [f, off, mt, sz, identity] of cursorUpdates) {
+      store.setFileCursor(f, off, mt, sz, identity);
     }
   }
 
@@ -210,7 +354,7 @@ export function collectUsFleet(store, { instancesDir = "", stateDir = "", fullRe
 function readQuotaJson(stateDir) {
   if (!stateDir) return {};
   try {
-    const obj = JSON.parse(fs.readFileSync(path.join(stateDir, "quota.json"), "utf8") || "{}");
+    const obj = JSON.parse(readRegularFileNoFollow(path.join(stateDir, "quota.json"), MAX_CLAUDE_JSON_BYTES) || "{}");
     return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
   } catch {
     return {};

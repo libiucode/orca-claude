@@ -18,7 +18,7 @@
       "accounts": [
         {
           "id": "cx-acct-1",
-          "email": "codex-user@example.invalid",
+          "email": "dev@example.com",
           "accessToken": "sk-SECRET-codex-token-1234567890",
           "refreshToken": "rt-SECRET-refresh"
         }
@@ -31,7 +31,7 @@
       "systemDefault": {
         "hasAuth": true,
         "authKind": "chatgpt",
-        "email": "default-owner@example.invalid",
+        "email": "default-owner@example.com",
         "providerAccountId": null,
         "workspaceLabel": null
       }
@@ -40,12 +40,12 @@
       "accounts": [
         {
           "id": "ag-1",
-          "email": "gem-one@example.invalid",
+          "email": "gem-one@example.com",
           "oauthToken": "ya29.SECRET-google-token"
         },
         {
           "id": "ag-2",
-          "email": "gem-two@example.invalid"
+          "email": "gem-two@example.com"
         }
       ],
       "activeAccountId": "ag-1",
@@ -233,7 +233,7 @@
       "antigravityAccounts": [
         {
           "accountId": "ag-1",
-          "email": "gem-one@example.invalid",
+          "email": "gem-one@example.com",
           "rateLimits": {
             "provider": "antigravity",
             "session": {

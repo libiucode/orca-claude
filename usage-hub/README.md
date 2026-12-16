@@ -12,7 +12,9 @@
   - 绝不采集、存储或上传任何对话正文、提示词、代码片段、OAuth Token、API Key、Cookie 或代理凭据。
   - 保持美国 5 号容器“宿主机只读挂载采集、零容器出网”的防封架构。
 - **无损自动迁移**：启动时自动检查现有 SQLite 表结构，增量补齐 `provider` / `client` 列与索引，绝不清空或破坏线上已有数据。
-- **非 Claude 工具自动同步**：支持 `cusage daemon install`（macOS LaunchAgent / Linux crontab）定期静默增量同步 Codex 与 Gemini 用量。
+- **非 Claude 工具自动同步**：支持 `cusage daemon install`（macOS LaunchAgent / Linux & WSL2 `systemd --user` timer，`--cron` 兼容旧 crontab；Windows 用 `install-client.ps1 -InstallDaemon` 计划任务）定期静默增量同步 Codex 与 Gemini 用量。
+- **离线韧性与自检**：离线 Spool 幂等压缩 + 按时间淘汰，`cusage spool status|compact|flush [--json]`；`cusage doctor [--json] [--strict]` 一键体检配置权限、Hub/fallback、日志目录、Spool、锁、orca 与守护进程。
+- **零凭据进参数安装**：`install-client.sh` 与 Windows `install-client.ps1`（`/install.ps1`）均通过 stdin / 环境变量 / SecureString 传递 token，配置文件 0600 / 仅本人 ACL。详见 `docs/cli-resilience-report.md`。
 
 ## 本地预览启动
 
@@ -41,6 +43,28 @@ INGEST_TOKEN="local-dev-token-1234567890" DB_PATH="./data/local-preview.db" PORT
 | `QUOTA_REFRESH_SECRET` | 共享密钥，以 `X-Refresh-Secret` 请求头发给各桥接 |
 | `QUOTA_REFRESH_TIMEOUT_MS` | 单个刷新源超时，默认 `12000` |
 | `QUOTA_REFRESH_MIN_INTERVAL_MS` | 连点防抖，默认 `5000` |
+
+安全与部署相关环境变量（Hub 侧）：
+
+| 变量 | 作用 |
+| --- | --- |
+| `TRUST_PROXY` | 默认关闭（忽略 `X-Forwarded-*`，防伪造绕过限流）。`1`/`loopback` 仅信任本机反代；`10.0.0.0/8,::1` 等 CIDR/IP 列表；或数字 `n` 表示固定信任 n 跳 |
+| `COOKIE_SECURE` | `auto`（默认：TLS 直连或可信代理 `X-Forwarded-Proto: https` 时加 `Secure`，明文 `127.0.0.1` 照常可用）/ `1` 总是 / `0` 从不 |
+| `SHUTDOWN_GRACE_MS` | SIGTERM 优雅排空时限，默认 `5000` |
+| `DB_READ_WORKERS` | 只读 SQLite 工作线程数，默认 `min(4, CPU-1)`；`0` 表示在主线程内联执行 |
+| `DB_READ_QUEUE_MAX` | 读任务排队上限，超出返回 `503 server_busy` + `Retry-After`，默认 `128` |
+| `DB_READ_TIMEOUT_MS` | 单个读计划超时（超时终止并重启该 worker），默认 `30000` |
+| `CACHE_DISABLED` | `1` 关闭响应缓存（ETag/304 仍然有效） |
+| `CACHE_MAX_ENTRIES` / `CACHE_MAX_BYTES` | 响应缓存 LRU 上限，默认 `256` 条 / `64 MiB` |
+| `CACHE_TIME_BUCKET_MS` | 含额度状态的读接口按时间滚动失效的粒度，默认 `10000` |
+| `INGEST_CHUNK_SIZE` | 大批量写入按该事件数分块提交，块间让出事件循环，默认 `64` |
+| `INGEST_TOKEN_ROLE` | 旧版 `INGEST_TOKEN` 的角色：`admin`（默认，完全兼容）或 `ingest`（最小权限，仅可上报） |
+| `AUDIT_HMAC_KEY` | 审计日志哈希链的 HMAC 密钥，默认取 `SESSION_SECRET`；更换后旧记录计为 `foreign_key_rows` |
+| `AUDIT_AUTH_BURST_THRESHOLD` | 同一 IP 每分钟鉴权失败达到该次数时写入一条 `auth.failure_burst` 审计，默认 `5` |
+| `EVENT_LOOP_RESOLUTION_MS` / `EVENT_LOOP_WINDOW_MS` | 事件循环延迟采样精度与统计窗口（`/metrics`、`/api/v1/diagnostics`），默认 `10` / `60000` |
+| `SSE_MAX_CLIENTS` / `SSE_MAX_PER_IP` / `SSE_HEARTBEAT_MS` | `/api/v1/events/stream` 连接上限与心跳，默认 `64` / `8` / `15000` |
+
+接口契约：`docs/openapi.json`（OpenAPI 3.1），运行时亦可 `GET /api/v1/openapi.json`。
 
 - 美服宿主机：`FLEET_BRIDGE_SOCK=/opt/orca-fleet/state/quota-refresh.sock FLEET_STATE_DIR=/opt/orca-fleet/state node scripts/fleet-quota-bridge.mjs`（并发执行 `docker exec -u coder claude-N orca-ide account list --json`，可用 `FLEET_EXEC_TEMPLATE` 覆盖；Hub 容器无需 `docker.sock`）。
 - Mac：`install-client.sh … --quota-bridge [--quota-refresh-secret <s>]` 或 `cusage daemon install-bridge`，常驻 `cusage quota-bridge --host 127.0.0.1 --port 18791`；再用 `ssh -N -R 127.0.0.1:18791:127.0.0.1:18791 <hub-host>` 暴露给 Hub。

@@ -17,7 +17,7 @@ process.stdout.write(
           updatedAt: now,
           session: { usedPercent: n * 10, windowMinutes: 300, resetsAt: now + 3600e3 },
           weekly: { usedPercent: n * 5, windowMinutes: 10080, resetsAt: now + 3 * 86400e3 },
-          usageMetadata: { credentialSource: "credentials-file", accessToken: "sk-" + "ant-oat01-FLEET-SECRET" },
+          usageMetadata: { credentialSource: "credentials-file", accessToken: "sk-ant-" + "oat01-FLEET-SECRET" },
         },
       },
     },

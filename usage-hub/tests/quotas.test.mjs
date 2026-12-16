@@ -59,10 +59,10 @@ function makeFleet(tmpDir) {
     fs.writeFileSync(
       path.join(home, ".claude.json"),
       JSON.stringify({
-        oauthAccount: { emailAddress: `node${i}@example.com`, organizationType: "claude_pro", oauthToken: "sk-" + "ant-oat01-SECRET-NODE" },
+        oauthAccount: { emailAddress: `node${i}@example.com`, organizationType: "claude_pro", oauthToken: "sk-ant-" + "oat01-SECRET-NODE" },
       }),
     );
-    fs.writeFileSync(path.join(home, ".claude", ".credentials.json"), JSON.stringify({ accessToken: "sk-" + "ant-SECRET-CRED" }));
+    fs.writeFileSync(path.join(home, ".claude", ".credentials.json"), JSON.stringify({ accessToken: "sk-ant-" + "SECRET-CRED" }));
   }
   const nowSec = Math.floor(Date.now() / 1000);
   fs.writeFileSync(
@@ -93,7 +93,7 @@ test("account_quotas migration is lossless on legacy DBs (and repairs a partial 
         seven_day_status TEXT DEFAULT '', updated_at INTEGER NOT NULL);
       CREATE TABLE account_quotas (quota_key TEXT PRIMARY KEY, provider TEXT, account_id TEXT);
     `);
-    raw.prepare(`INSERT INTO usage_events VALUES ('k1', ?, '2026-12-15', '2026-12', 'd', 'D', 'mac', 'a@example.invalid', 'p', '', '', '', 'claude-opus-5-5', 'claude-opus-5-5', 1, 2, 3, 0, 0, 0, 6, 0.5, ?)`).run(Date.now(), Date.now());
+    raw.prepare(`INSERT INTO usage_events VALUES ('k1', ?, '2026-12-15', '2026-12', 'd', 'D', 'mac', 'a@example.com', 'p', '', '', '', 'claude-opus-5-5', 'claude-opus-5-5', 1, 2, 3, 0, 0, 0, 6, 0.5, ?)`).run(Date.now(), Date.now());
     raw.prepare(`INSERT INTO fleet_quotas VALUES ('claude-1', 'us-claude-1', 'n1@example.com', 33, 0, '', 44, 0, '', ?)`).run(Date.now());
     raw.prepare(`INSERT INTO account_quotas VALUES ('legacy:key', 'codex', 'keep@example.com')`).run();
     raw.close();
@@ -158,7 +158,7 @@ test("parseOrcaAccountList handles real orca structure: Antigravity buckets, Cod
   const by = (label) => recs.find((r) => r.account_label === label);
   assert.equal(recs.length, 6);
 
-  const ag1 = by("gem-one@example.invalid");
+  const ag1 = by("gem-one@example.com");
   assert.equal(ag1.provider, "antigravity");
   assert.equal(ag1.group_label, "本机 Antigravity / Gemini");
   assert.equal(ag1.five_hour_pct, 35);
@@ -171,14 +171,14 @@ test("parseOrcaAccountList handles real orca structure: Antigravity buckets, Cod
   ]);
   assert.equal(ag1.buckets[2].pct, 88);
   assert.ok(ag1.aliases.includes("antigravity@Mac mini"), "active account carries the usage alias");
-  assert.equal(by("gem-two@example.invalid").seven_day_pct, 4, "email resolved from antigravity.accounts directory");
+  assert.equal(by("gem-two@example.com").seven_day_pct, 4, "email resolved from antigravity.accounts directory");
 
-  const cx = by("codex-user@example.invalid");
+  const cx = by("dev@example.com");
   assert.equal(cx.provider, "codex");
   assert.equal(cx.plan_type, "plus");
   assert.equal(cx.five_hour_pct, 42);
   assert.equal(cx.credits.available_count, 2);
-  const sys = by("default-owner@example.invalid");
+  const sys = by("default-owner@example.com");
   assert.equal(sys.plan_type, "pro");
   assert.equal(sys.seven_day_pct, 9);
 
@@ -204,7 +204,7 @@ test("POST /api/v1/quotas/ingest + GET /api/v1/quotas + dashboard default today 
   try {
     const recs = parseOrcaAccountList(loadFixture(), { deviceId: "mac-1", deviceName: "Mac mini" });
     assert.equal((await fetch(`${hub.base}/api/v1/quotas/ingest`, { method: "POST", body: "{}" })).status, 401);
-    const bad = { quota_key: "mac-1:x:y", provider: "x", account_label: "sk-" + "ant-oat01-SECRETSECRET", account_id: "eyJhbGciOiJIUzI1NiJ9.SECRET" };
+    const bad = { quota_key: "mac-1:x:y", provider: "x", account_label: "sk-ant-" + "oat01-SECRETSECRET", account_id: "eyJhbGciOiJIUzI1NiJ9.SECRET" };
     const ing = await (
       await fetch(`${hub.base}/api/v1/quotas/ingest`, {
         method: "POST",
@@ -232,7 +232,7 @@ test("POST /api/v1/quotas/ingest + GET /api/v1/quotas + dashboard default today 
     assert.deepEqual(q.allQuotas, q.accounts);
     assert.equal(q.summary.total, 7);
     assert.ok(q.summary.groups.some((g) => g.key === "gemini" && g.count === 2));
-    const cx = q.accounts.find((a) => a.account_label === "codex-user@example.invalid");
+    const cx = q.accounts.find((a) => a.account_label === "dev@example.com");
     assert.ok(cx.today_cost_usd > 1.9, "today's spend joined via usage alias");
     const sneaky = q.accounts.find((a) => a.quota_key === "mac-1:x:y");
     assert.equal(JSON.stringify(sneaky).includes("SECRET"), false, "credential-looking strings are dropped");
@@ -322,7 +322,7 @@ test("POST /api/v1/quotas/refresh: unix-socket fleet bridge + HTTP local bridge 
     assert.equal(fleet[3].state, "cooldown", "cooldown.json still applies");
     assert.equal(r1.fleetQuotas.length, 5);
     // Local Orca accounts pushed via ingest
-    assert.ok(r1.accounts.some((a) => a.account_label === "codex-user@example.invalid"));
+    assert.ok(r1.accounts.some((a) => a.account_label === "dev@example.com"));
     assert.equal(r1.summary.total, 11);
     const dump = JSON.stringify(r1) + fs.readFileSync(path.join(stateDir, "quota.json"), "utf8");
     for (const m of ["SECRET", "sk-ant", "accessToken"]) assert.equal(dump.includes(m), false, `leaked ${m}`);
@@ -409,7 +409,12 @@ test("fleet bridge maps orca-ide claude readings; cusage quota-bridge refuses no
   }
 
   const appJs = fs.readFileSync(path.resolve(__dirname, "..", "src", "ui", "app.js"), "utf8");
-  assert.match(appJs, /return RANGES\.some\(\(r\) => r\.value === fromUrl\) \? fromUrl : "today";/);
+  // Bare "/" (and any junk range) lands on today; only allow-listed ranges are honoured.
+  const { parseUrlState } = await import("../src/ui/urlstate.js");
+  assert.equal(parseUrlState("").range, "today");
+  assert.equal(parseUrlState("?range=7d").range, "7d");
+  assert.equal(parseUrlState("?range=bogus").range, "today");
+  assert.match(appJs, /parseUrlState\(currentSearch\(\)\)/);
   const html = fs.readFileSync(path.resolve(__dirname, "..", "src", "ui", "index.html"), "utf8");
   assert.ok(html.includes('id="quotaRefreshBtn"') && html.includes("刷新额度"));
   assert.equal(/innerHTML|insertAdjacentHTML|document\.write/.test(appJs), false, "textContent-only rendering");
@@ -420,12 +425,12 @@ test("real Mac orca shape: copilot account id, codex-system-default 30d window +
     ok: true,
     result: {
       codex: {
-        accounts: [{ id: "cx-1", email: "codex-user@example.invalid" }],
+        accounts: [{ id: "cx-1", email: "dev@example.com" }],
         activeAccountId: "cx-1",
         systemDefault: { hasAuth: true, authKind: "api-key", email: null },
       },
       antigravity: {
-        accounts: [{ id: "ag-1", email: "codex-user@example.invalid" }],
+        accounts: [{ id: "ag-1", email: "dev@example.com" }],
         activeAccountId: "ag-1",
       },
       rateLimits: {
@@ -446,7 +451,7 @@ test("real Mac orca shape: copilot account id, codex-system-default 30d window +
             { name: "Chat", usedPercent: 0, windowMinutes: 43200, resetsAt: 1899999000000 },
             { name: "Completions", usedPercent: 0, windowMinutes: 43200, resetsAt: 1899999000000 },
           ],
-          usageMetadata: { source: "cli", authProvenance: "github.com:demo-user", account: { id: "demo-user", email: null } },
+          usageMetadata: { source: "cli", authProvenance: "github.com:libiucode", account: { id: "libiucode", email: null } },
           updatedAt: 1797327707575,
         },
         inactiveCodexAccounts: [
@@ -465,7 +470,7 @@ test("real Mac orca shape: copilot account id, codex-system-default 30d window +
         antigravityAccounts: [
           {
             accountId: "ag-1",
-            email: "codex-user@example.invalid",
+            email: "dev@example.com",
             rateLimits: {
               provider: "antigravity",
               status: "ok",
@@ -488,9 +493,9 @@ test("real Mac orca shape: copilot account id, codex-system-default 30d window +
   assert.equal(recs.length, 4);
 
   const cop = recs.find((r) => r.provider === "copilot");
-  assert.equal(cop.account_id, "demo-user");
-  assert.equal(cop.account_label, "GitHub Copilot · demo-user");
-  assert.equal(cop.quota_key, "mac-real:copilot:demo-user");
+  assert.equal(cop.account_id, "libiucode");
+  assert.equal(cop.account_label, "GitHub Copilot · libiucode");
+  assert.equal(cop.quota_key, "mac-real:copilot:libiucode");
   assert.deepEqual(cop.buckets.map((b) => b.label), ["Chat", "Completions"]);
 
   const sys = recs.find((r) => r.account_id === "codex-system-default");
@@ -564,14 +569,14 @@ test("real Mac orca shape: copilot account id, codex-system-default 30d window +
 test("V2.1 secrets hygiene: redactSecrets, constant-time auth, singleflight + TTL + ?force=1 + atomic flock merge", async () => {
   // 1. redactSecrets strips proxy userinfo, Anthropic/OpenAI keys, Bearer tokens, and X-Refresh-Secret
   const raw =
-    "proxy fail http://user:" + "pass@proxy.example.invalid:8080 socks5://user:" + "pass@198.51.100.10:1080 " +
-    "Authorization: Bearer tok_secret_999 X-Refresh-Secret: mysec123 sk-" + "ant-api03-abcdef1234567890";
+    "proxy fail " + "http://" + "alice:superpass123" + "@proxy.example.com:8080" + " " + "socks5://" + "u:p" + "@1.2.3.4:1080" + " " +
+    "Authorization: Bearer tok_secret_999 X-Refresh-Secret: mysec123 " + "sk-ant-" + "api03-abcdef1234567890" + "";
   const clean = redactSecrets(raw, 500);
-  for (const leaked of ["user:pass", "tok_secret_999", "mysec123", "sk-" + "ant-api03"]) {
+  for (const leaked of ["superpass123", "alice:superpass123", "u:p@", "tok_secret_999", "mysec123", "sk-ant-api03"]) {
     assert.equal(clean.includes(leaked), false, `redactSecrets leaked ${leaked}: ${clean}`);
   }
-  assert.ok(clean.includes("http://<REDACTED>@proxy.example.invalid:8080"));
-  assert.ok(clean.includes("socks5://<REDACTED>@198.51.100.10:1080"));
+  assert.ok(clean.includes("http://<REDACTED>@proxy.example.com:8080"));
+  assert.ok(clean.includes("socks5://<REDACTED>@1.2.3.4:1080"));
   assert.ok(clean.includes("Bearer <REDACTED>"));
 
   // 2. fleet-quota-bridge: timingSafeEqual auth, singleflight coalescing, 15s TTL debounce, ?force=1 bypass, redacted error

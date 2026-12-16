@@ -6,28 +6,22 @@
   <meta name="color-scheme" content="light dark" />
   <title>UsageHub 用量总账</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23171614'/%3E%3Crect x='6' y='18' width='5' height='8' rx='1' fill='%23b5742c'/%3E%3Crect x='13.5' y='12' width='5' height='14' rx='1' fill='%232e7d62'/%3E%3Crect x='21' y='6' width='5' height='20' rx='1' fill='%233d63dd'/%3E%3C/svg%3E" />
-  <script>
-    // Apply saved theme before first paint to avoid a flash.
-    try {
-      var t = localStorage.getItem("cuh.theme");
-      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  </script>
+  <script src="/ui/theme-init.js"></script>
   <link rel="stylesheet" href="/ui/styles.css" />
   <script type="module" src="/ui/app.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">跳到主要内容</a>
+  <a class="skip-link" href="#main" data-i18n="skip.main">跳到主要内容</a>
 
   <!-- Login -->
   <section id="loginView" class="login" hidden aria-labelledby="loginTitle">
     <form id="loginForm" class="login-form" novalidate>
       <h1 id="loginTitle" class="wordmark">UsageHub</h1>
-      <p class="login-lede">你的多模型用量与成本总账。输入访问密钥后查看。</p>
-      <label for="tokenInput">访问密钥</label>
+      <p class="login-lede" data-i18n="login.lede">你的多模型用量与成本总账。输入访问密钥后查看。</p>
+      <label for="tokenInput" data-i18n="login.label">访问密钥</label>
       <input id="tokenInput" type="password" autocomplete="current-password" required spellcheck="false" />
-      <p class="hint">服务端的 DASHBOARD_TOKEN，未单独设置时与 INGEST_TOKEN 相同。</p>
-      <button type="submit" class="btn btn-ink">登录</button>
+      <p class="hint" data-i18n="login.hint">服务端的 DASHBOARD_TOKEN，未单独设置时与 INGEST_TOKEN 相同。</p>
+      <button type="submit" class="btn btn-ink" data-i18n="login.submit">登录</button>
       <p id="loginError" class="form-error" role="alert"></p>
     </form>
   </section>
@@ -37,67 +31,136 @@
     <header class="masthead">
       <div class="masthead-id">
         <h1 class="wordmark">UsageHub</h1>
-        <p id="syncLine" class="sync-line" aria-live="polite">正在加载…</p>
+        <p id="syncLine" class="sync-line" data-i18n="sync.loading">正在加载…</p>
+        <p id="liveStatus" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
       </div>
       <div class="masthead-actions">
-        <button id="themeBtn" type="button" class="btn btn-quiet" aria-label="切换深浅主题">
+        <div id="langSeg" class="lang-toggle" role="group" aria-label="界面语言" data-i18n-aria-label="lang.group" aria-keyshortcuts="l"></div>
+        <button id="themeBtn" type="button" class="btn btn-quiet" aria-label="切换深浅主题" aria-keyshortcuts="t">
           <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M10 2.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm0 1.5v12a6 6 0 0 1 0-12Z" fill="currentColor"/></svg>
           <span id="themeLabel">深色</span>
         </button>
-        <button id="logoutBtn" type="button" class="btn btn-quiet">退出</button>
+        <button id="helpBtn" type="button" class="btn btn-quiet" aria-haspopup="dialog" aria-expanded="false" aria-controls="shortcutHelp" aria-keyshortcuts="?" title="键盘快捷键（?）" data-i18n-title="help.button">
+          <span aria-hidden="true">⌨</span><span class="visually-hidden" data-i18n="help.title">键盘快捷键</span>
+        </button>
+        <button id="logoutBtn" type="button" class="btn btn-quiet" data-i18n="logout">退出</button>
       </div>
     </header>
 
-    <nav class="controls" aria-label="筛选与操作">
-      <div class="control-group" role="radiogroup" aria-label="厂商" id="providerSeg"></div>
+    <nav class="controls" aria-label="筛选与操作" data-i18n-aria-label="nav.label">
+      <div class="control-group" role="radiogroup" aria-label="厂商" data-i18n-aria-label="nav.provider" id="providerSeg"></div>
       <label class="select-wrap">
-        <span class="visually-hidden">客户端来源</span>
-        <select id="clientSelect" aria-label="客户端来源"><option value="">全部客户端</option></select>
+        <span class="visually-hidden" data-i18n="nav.client">客户端来源</span>
+        <select id="clientSelect" aria-label="客户端来源" data-i18n-aria-label="nav.client"><option value="" data-i18n="client.all">全部客户端</option></select>
       </label>
-      <div class="control-group" role="radiogroup" aria-label="时间范围" id="rangeSeg"></div>
-      <div class="control-group control-group-tight" role="radiogroup" aria-label="币种" id="currencySeg"></div>
+      <div class="control-group" role="radiogroup" aria-label="时间范围" data-i18n-aria-label="nav.range" id="rangeSeg"></div>
+      <div class="control-group control-group-tight" role="radiogroup" aria-label="币种" data-i18n-aria-label="nav.currency" id="currencySeg"></div>
+      <div class="preset-wrap">
+        <label class="select-wrap">
+          <span class="visually-hidden" data-i18n="preset.select">视图预设</span>
+          <select id="presetSelect" aria-label="视图预设" data-i18n-aria-label="preset.select"></select>
+        </label>
+        <details class="preset-manage" id="presetManage">
+          <summary data-i18n="preset.manage">管理预设</summary>
+          <div class="preset-panel">
+            <form id="presetForm" class="preset-form" novalidate>
+              <label for="presetName" data-i18n="preset.saveAs">把当前视图保存为</label>
+              <input id="presetName" maxlength="40" autocomplete="off" spellcheck="false" placeholder="如：只看本机 Codex 本周" data-i18n-placeholder="preset.namePlaceholder" />
+              <button type="submit" class="btn btn-ink btn-sm" data-i18n="common.save">保存</button>
+            </form>
+            <p id="presetMsg" class="hint" role="status" aria-live="polite"></p>
+            <ul id="presetList" class="preset-list" aria-label="我的预设" data-i18n-aria-label="preset.mine"></ul>
+          </div>
+        </details>
+      </div>
       <div class="controls-end">
-        <button id="refreshBtn" type="button" class="btn btn-line">
+        <label class="select-wrap select-auto">
+          <span class="visually-hidden" data-i18n="auto.label">自动刷新间隔</span>
+          <select id="autoRefreshSelect" aria-label="自动刷新间隔" data-i18n-aria-label="auto.label" aria-describedby="autoRefreshState"></select>
+        </label>
+        <span id="autoRefreshState" class="visually-hidden"></span>
+        <button id="refreshBtn" type="button" class="btn btn-line" aria-keyshortcuts="r">
           <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.76-4.24M16 3.5V7h-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          刷新
+          <span data-i18n="refresh">刷新</span>
         </button>
-        <a id="exportCsv" class="btn btn-line" href="/api/v1/export.csv" download>导出 CSV</a>
-        <a id="exportJson" class="btn btn-line" href="/api/v1/export.json" download>导出 JSON</a>
+        <button id="reportBtn" type="button" class="btn btn-line" aria-haspopup="dialog" aria-controls="reportDialogWrap" aria-keyshortcuts="s" data-i18n="report.button">账单摘要</button>
+        <button id="simBtn" type="button" class="btn btn-line" aria-haspopup="dialog" aria-controls="simDialogWrap" aria-keyshortcuts="m" data-i18n="sim.button">成本模拟</button>
+        <a id="exportCsv" class="btn btn-line" href="/api/v1/export.csv" download data-i18n="export.csv">导出 CSV</a>
+        <a id="exportJson" class="btn btn-line" href="/api/v1/export.json" download data-i18n="export.json">导出 JSON</a>
       </div>
     </nav>
 
     <main id="main" tabindex="-1">
       <p id="errorBanner" class="banner" role="alert" hidden></p>
+      <p id="printMeta" class="print-only"></p>
 
       <!-- Hero: the ledger strip -->
       <section class="ledger" aria-labelledby="ledgerTitle">
         <div class="ledger-head">
           <div>
-            <h2 id="ledgerTitle" class="ledger-title">今天花费</h2>
-            <p class="ledger-total" id="totalCost" aria-live="polite">
+            <div class="ledger-title-row">
+              <h2 id="ledgerTitle" class="ledger-title" data-i18n="rangeTitle.today">今天花费</h2>
+              <button id="compareBtn" type="button" class="chip" aria-pressed="false" title="与上一周期对比" data-i18n-title="ledger.compareTitle" data-i18n="ledger.compare">环比对比</button>
+              <span id="dayChip" class="chip chip-filter" hidden>
+                <span id="dayChipText"></span>
+                <button id="dayChipClear" type="button" class="chip-x" aria-label="取消按日筛选" data-i18n-aria-label="ledger.dayClear">×</button>
+              </span>
+              <span id="accountChip" class="chip chip-filter" hidden>
+                <span id="accountChipText"></span>
+                <button id="accountChipClear" type="button" class="chip-x" aria-label="取消账号筛选" data-i18n-aria-label="qi.accountClear">×</button>
+              </span>
+            </div>
+            <p class="ledger-total" id="totalCost">
               <span class="cur"></span><span class="int">—</span><span class="dec"></span>
             </p>
+            <p class="ledger-compare" id="compareLine" hidden></p>
             <p class="ledger-alt" id="totalCostAlt"></p>
           </div>
           <dl class="ledger-facts">
-            <div><dt>Token 总量</dt><dd id="totalTokens">—</dd></div>
-            <div><dt>请求数</dt><dd id="totalRequests">—</dd></div>
-            <div><dt>缓存命中</dt><dd id="cacheHit">—</dd></div>
+            <div><dt data-i18n="ledger.tokens">Token 总量</dt><dd id="totalTokens">—</dd><dd class="delta" data-delta="tokens" hidden></dd></div>
+            <div><dt data-i18n="ledger.requests">请求数</dt><dd id="totalRequests">—</dd><dd class="delta" data-delta="requests" hidden></dd></div>
+            <div><dt data-i18n="ledger.cacheHit">缓存命中</dt><dd id="cacheHit">—</dd><dd class="delta" data-delta="cacheHit" hidden></dd></div>
           </dl>
+        </div>
+
+        <!-- Projection + budget -->
+        <div class="forecast" id="forecastBlock" aria-labelledby="forecastTitle">
+          <div class="forecast-head">
+            <h3 id="forecastTitle" class="strip-caption-title" data-i18n="fc.title">预计花费</h3>
+            <details class="budget-edit" id="budgetEdit">
+              <summary data-i18n="budget.edit">设置预算</summary>
+              <form id="budgetForm" class="budget-form" novalidate>
+                <label for="budgetDaily"><span data-i18n="budget.daily">日预算</span> (<span data-cur-sym>¥</span>)</label>
+                <input id="budgetDaily" inputmode="decimal" autocomplete="off" maxlength="16" placeholder="不设置" data-i18n-placeholder="budget.unset" />
+                <label for="budgetMonthly"><span data-i18n="budget.monthly">月预算</span> (<span data-cur-sym>¥</span>)</label>
+                <input id="budgetMonthly" inputmode="decimal" autocomplete="off" maxlength="16" placeholder="不设置" data-i18n-placeholder="budget.unset" />
+                <div class="budget-actions">
+                  <button type="submit" class="btn btn-ink btn-sm" data-i18n="common.save">保存</button>
+                  <button id="budgetClear" type="button" class="btn btn-quiet btn-sm" data-i18n="budget.clear">清除预算</button>
+                </div>
+                <p id="budgetError" class="form-error" role="alert"></p>
+                <p class="hint" data-i18n="budget.hint">预算只保存在这台设备的浏览器里，达到 80% 和 100% 时会提示。</p>
+              </form>
+            </details>
+          </div>
+          <div class="forecast-grid">
+            <div class="forecast-card" id="forecastDay" data-level="none"></div>
+            <div class="forecast-card" id="forecastMonth" data-level="none"></div>
+          </div>
         </div>
 
         <div class="strip-block">
           <div class="strip-caption">
-            <span>按厂商拆分</span>
-            <div class="mini-seg" role="radiogroup" aria-label="拆分口径" id="stripMetricSeg"></div>
+            <span data-i18n="strip.byProvider">按厂商拆分</span>
+            <div class="mini-seg" role="radiogroup" aria-label="拆分口径" data-i18n-aria-label="strip.metric" id="stripMetricSeg"></div>
           </div>
-          <div class="strip strip-cost" id="providerStrip" role="img" aria-label="各厂商占比"></div>
+          <div class="strip strip-cost" id="providerStrip" role="img" aria-label="各厂商占比" data-i18n-aria-label="strip.providerAria"></div>
           <ul class="strip-legend" id="providerLegend"></ul>
         </div>
 
         <div class="strip-block strip-block-thin">
-          <div class="strip-caption"><span>Token 构成</span></div>
-          <div class="strip strip-thin" id="tokenStrip" role="img" aria-label="Token 构成"></div>
+          <div class="strip-caption"><span data-i18n="strip.tokens">Token 构成</span></div>
+          <div class="strip strip-thin" id="tokenStrip" role="img" aria-label="Token 构成" data-i18n-aria-label="strip.tokens"></div>
           <ul class="strip-legend strip-legend-tokens" id="tokenLegend"></ul>
         </div>
       </section>
@@ -106,47 +169,168 @@
         <!-- Trend -->
         <section class="panel trend" aria-labelledby="trendTitle">
           <header class="panel-head">
-            <h2 id="trendTitle">每日走势</h2>
-            <div class="mini-seg" role="radiogroup" aria-label="图表口径" id="chartMetricSeg"></div>
+            <h2 id="trendTitle" data-i18n="trend.daily">每日走势</h2>
+            <div class="panel-head-tools">
+              <div class="mini-seg" role="radiogroup" aria-label="图表类型" data-i18n-aria-label="trend.chartType" id="chartTypeSeg"></div>
+              <div class="mini-seg" role="radiogroup" aria-label="图表口径" data-i18n-aria-label="trend.metric" id="chartMetricSeg"></div>
+              <button id="trendSvgBtn" type="button" class="btn btn-quiet btn-sm svg-btn" aria-label="将走势图导出为 SVG 文件" data-i18n-aria-label="svg.trendAria" data-i18n="svg.export">导出 SVG</button>
+            </div>
           </header>
           <div class="chart-wrap" id="chartWrap">
-            <svg id="trendChart" class="chart" role="img" aria-label="按厂商堆叠的每日走势图" aria-describedby="chartHelp" tabindex="0"></svg>
+            <svg id="trendChart" class="chart" role="img" aria-label="按厂商堆叠的每日走势图" data-i18n-aria-label="chart.placeholderAria" aria-describedby="chartHelp" tabindex="0"></svg>
             <div id="chartTip" class="chart-tip" aria-live="polite" hidden></div>
           </div>
           <ul class="chart-legend" id="chartLegend"></ul>
-          <p id="chartHelp" class="visually-hidden">悬停或聚焦图表后用左右方向键查看每天的厂商明细。</p>
+          <dl class="trend-facts" id="trendFacts" aria-label="今日分时概览" data-i18n-aria-label="trend.factsAria" hidden></dl>
+          <p id="chartHelp" class="visually-hidden" data-i18n="trend.helpDay">悬停或聚焦图表后用左右方向键查看每天的厂商明细。</p>
         </section>
 
         <!-- All callable account quotas -->
         <section class="panel fleet" aria-labelledby="fleetTitle">
           <header class="panel-head quota-head">
             <div>
-              <h2 id="fleetTitle">全部可调用账号额度</h2>
-              <p class="fleet-sub" id="fleetSub">美服集群、本机 Orca 账号与网关的实时窗口</p>
+              <h2 id="fleetTitle" data-i18n="quota.title">全部可调用账号额度</h2>
+              <p class="fleet-sub" id="fleetSub" data-i18n="quota.sub">美服集群、本机 Orca 账号与网关的实时窗口</p>
             </div>
-            <button id="quotaRefreshBtn" type="button" class="btn btn-ink btn-sm" aria-describedby="quotaFeedback">
+            <button id="quotaRefreshBtn" type="button" class="btn btn-ink btn-sm" aria-describedby="quotaFeedback" aria-keyshortcuts="q">
               <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.76-4.24M16 3.5V7h-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span id="quotaRefreshLabel">刷新额度</span>
+              <span id="quotaRefreshLabel" data-i18n="quota.refresh">刷新额度</span>
             </button>
           </header>
           <dl class="quota-tally" id="quotaTally"></dl>
           <p class="quota-feedback" id="quotaFeedback" role="status" aria-live="polite"></p>
-          <div class="quota-groups" id="fleetList"></div>
+          <div class="quota-controls">
+            <div class="mini-seg quota-filter" role="radiogroup" aria-label="筛选账号" data-i18n-aria-label="qf.aria" id="quotaFilterSeg"></div>
+            <label class="quota-sort"><span data-i18n="qs.label">排序</span>
+              <select id="quotaSortSelect"></select>
+            </label>
+          </div>
+          <p id="quotaFilterNote" class="hint quota-filter-note" role="status" aria-live="polite"></p>
+          <div class="quota-groups" id="fleetList" role="region" aria-label="账号额度列表，可用方向键滚动" data-i18n-aria-label="quota.listAria" tabindex="0"></div>
         </section>
       </div>
+
+      <!-- 90-day activity heatmap -->
+      <section class="panel heat" aria-labelledby="heatTitle">
+        <header class="panel-head">
+          <div>
+            <h2 id="heatTitle" data-i18n="heat.title">近 90 天热力日历</h2>
+            <p class="fleet-sub" id="heatSub" data-i18n="sync.loading">正在加载…</p>
+          </div>
+          <div class="panel-head-tools">
+            <ul class="heat-legend" id="heatLegend" aria-label="颜色深浅图例" data-i18n-aria-label="heat.legend"></ul>
+            <button id="heatSvgBtn" type="button" class="btn btn-quiet btn-sm svg-btn" aria-label="将热力日历导出为 SVG 文件" data-i18n-aria-label="svg.heatAria" data-i18n="svg.export">导出 SVG</button>
+          </div>
+        </header>
+        <div class="heat-wrap" id="heatWrap">
+          <svg id="heatmap" class="heatmap" role="img" tabindex="0" aria-describedby="heatHelp" aria-label="近 90 天热力日历" data-i18n-aria-label="heat.title"></svg>
+          <div id="heatTip" class="chart-tip heat-tip" aria-live="polite" hidden></div>
+        </div>
+        <p id="heatHelp" class="visually-hidden" data-i18n="heat.help">聚焦后用左右方向键逐日查看、上下键跨一周，按回车或点击某天即可按该日筛选整页。</p>
+      </section>
 
       <!-- Drilldown -->
       <section class="panel drill" aria-labelledby="drillTitle">
         <header class="panel-head">
-          <h2 id="drillTitle" class="visually-hidden">明细</h2>
-          <div class="tabs" role="tablist" aria-label="明细维度" id="drillTabs"></div>
+          <h2 id="drillTitle" class="visually-hidden" data-i18n="drill.title">明细</h2>
+          <div class="tabs" role="tablist" aria-label="明细维度" data-i18n-aria-label="drill.tabs" id="drillTabs"></div>
         </header>
+        <div class="drill-tools" role="search">
+          <label class="drill-search">
+            <span class="visually-hidden" data-i18n="drill.search">搜索明细</span>
+            <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13 13l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <input id="drillSearch" type="search" placeholder="搜索名称、厂商、客户端…" data-i18n-placeholder="drill.searchPh" autocomplete="off" spellcheck="false" maxlength="80" aria-controls="drillPanel" aria-describedby="drillCount" aria-keyshortcuts="/" />
+          </label>
+          <button id="drillSearchClear" type="button" class="btn btn-quiet btn-sm" hidden data-i18n="common.clear">清空</button>
+          <span id="drillCount" class="drill-count" role="status" aria-live="polite"></span>
+          <span class="drill-hint" data-i18n="drill.hint">点表头排序 · 点 ▸ 或按 Enter 展开明细</span>
+        </div>
         <div id="drillPanel" role="tabpanel" tabindex="0" class="drill-body"></div>
       </section>
     </main>
 
+    <div id="shortcutHelp" class="overlay" hidden>
+      <div id="shortcutDialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="shortcutTitle">
+        <div class="dialog-head">
+          <h2 id="shortcutTitle" data-i18n="help.title">键盘快捷键</h2>
+          <button id="shortcutClose" type="button" class="btn btn-quiet btn-sm" aria-label="关闭快捷键帮助" data-i18n-aria-label="help.close" data-i18n="common.close">关闭</button>
+        </div>
+        <dl id="shortcutList" class="shortcut-list"></dl>
+        <p class="dialog-note" data-i18n="help.note">在输入框或下拉框中输入时，单键快捷键会自动停用。</p>
+      </div>
+    </div>
+
+    <div id="reportDialogWrap" class="overlay" hidden>
+      <div id="reportDialog" class="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="reportTitle" aria-describedby="reportHint">
+        <div class="dialog-head">
+          <h2 id="reportTitle" data-i18n="report.title">账单摘要</h2>
+          <button id="reportClose" type="button" class="btn btn-quiet btn-sm" aria-label="关闭账单摘要" data-i18n-aria-label="report.close" data-i18n="common.close">关闭</button>
+        </div>
+        <p id="reportHint" class="dialog-note" data-i18n="report.hint">按当前筛选生成，可直接粘贴给团队或存进笔记。名称中的特殊字符已转义。</p>
+        <div class="mini-seg report-format" role="radiogroup" aria-label="摘要格式" data-i18n-aria-label="report.format" id="reportFormatSeg"></div>
+        <label for="reportText" class="visually-hidden" data-i18n="report.content">摘要内容</label>
+        <textarea id="reportText" class="report-text" readonly rows="14" spellcheck="false"></textarea>
+        <div class="dialog-actions">
+          <button id="reportCopy" type="button" class="btn btn-ink btn-sm" data-i18n="report.copy">复制到剪贴板</button>
+          <button id="reportPrint" type="button" class="btn btn-line btn-sm" data-i18n="report.print">打印账单</button>
+        </div>
+        <p id="reportMsg" class="hint" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+
+    <div id="simDialogWrap" class="overlay" hidden>
+      <div id="simDialog" class="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="simTitle" aria-describedby="simHint">
+        <div class="dialog-head">
+          <h2 id="simTitle" data-i18n="sim.title">模型切换成本模拟</h2>
+          <button id="simClose" type="button" class="btn btn-quiet btn-sm" aria-label="关闭成本模拟" data-i18n-aria-label="sim.close" data-i18n="common.close">关闭</button>
+        </div>
+        <p id="simHint" class="dialog-note" data-i18n="sim.hint">基于当前筛选范围内的真实 Token 构成（输入 / 输出 / 缓存读写 / 推理），按服务端同源价目表估算换模型后的费用。</p>
+        <form id="simForm" class="sim-form" novalidate>
+          <label for="simSource" data-i18n="sim.source">源模型</label>
+          <select id="simSource"></select>
+          <label for="simTarget" data-i18n="sim.target">目标模型</label>
+          <select id="simTarget"></select>
+          <label for="simRatio" data-i18n="sim.ratio">替换比例</label>
+          <div class="sim-ratio">
+            <input id="simRatio" type="range" min="10" max="100" step="5" value="100" aria-describedby="simRatioHelp" />
+            <output id="simRatioOut" for="simRatio" class="tnum">100%</output>
+          </div>
+          <p id="simRatioHelp" class="hint sim-ratio-help"></p>
+        </form>
+        <p id="simStatus" class="hint" role="status" aria-live="polite"></p>
+        <div id="simResult" class="sim-result" hidden>
+          <dl id="simFacts" class="sim-facts"></dl>
+          <svg id="simChart" class="sim-chart"></svg>
+          <p id="simMix" class="hint"></p>
+          <p id="simRates" class="hint"></p>
+          <p class="hint" data-i18n="sim.reasonNote">推理 Token 已包含在输出 Token 中，按输出单价计费。</p>
+        </div>
+        <label for="simMd" class="visually-hidden" data-i18n="sim.copy">复制 Markdown 结论</label>
+        <textarea id="simMd" class="report-text" readonly rows="9" spellcheck="false" hidden></textarea>
+        <div class="dialog-actions">
+          <button id="simCopy" type="button" class="btn btn-ink btn-sm" data-i18n="sim.copy">复制 Markdown 结论</button>
+        </div>
+        <p id="simMsg" class="hint" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+
+    <div id="qiDialogWrap" class="overlay" hidden>
+      <div id="qiDialog" class="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="qiTitle" aria-describedby="qiHint">
+        <div class="dialog-head">
+          <h2 id="qiTitle" data-i18n="qi.title">账号洞察</h2>
+          <button id="qiClose" type="button" class="btn btn-quiet btn-sm" aria-label="关闭账号洞察" data-i18n-aria-label="qi.close" data-i18n="common.close">关闭</button>
+        </div>
+        <p id="qiHint" class="dialog-note"></p>
+        <div id="qiBody" class="qi-body"></div>
+        <div class="dialog-actions">
+          <button id="qiFocus" type="button" class="btn btn-ink btn-sm" data-i18n="qi.focus">只看该账号</button>
+        </div>
+        <p id="qiMsg" class="hint" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+
     <footer class="foot">
-      <p>只统计用量元数据，不保存对话内容。费用按公开价目折算，人民币按 <span id="fxRate">7.25</span> 汇率换算。</p>
+      <p><span data-i18n="foot.a">只统计用量元数据，不保存对话内容。费用按公开价目折算，人民币按 </span><span id="fxRate">7.25</span><span data-i18n="foot.b"> 汇率换算。</span></p>
     </footer>
   </div>
 </body>

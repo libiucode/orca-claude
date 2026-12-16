@@ -8,6 +8,7 @@ COPY package.json ./
 COPY src ./src
 COPY plugin ./plugin
 COPY scripts ./scripts
+COPY docs ./docs
 
 RUN mkdir -p /data && chown -R 1001:1001 /app /data
 

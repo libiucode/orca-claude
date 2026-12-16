@@ -4,13 +4,34 @@ import { DatabaseSync } from "node:sqlite";
 import { formatDayCst, inferClient } from "./parser.mjs";
 import { getModelRate, getProviderLabel, normalizeProvider, USD_TO_CNY_DEFAULT } from "./pricing.mjs";
 import { decorateQuota, QUOTA_GROUPS } from "./quotas.mjs";
+import { M, migrateRollups, rebuildLocked, RollupCube, verifyRollups } from "./rollups.mjs";
 
+const BUSY_TIMEOUT_MS = 5000;
+// Whoever upgrades a big DB first holds the write lock for the whole backfill; others opening it must wait that out.
+const MIGRATION_BUSY_TIMEOUT_MS = 120000;
+const DAY_MS = 86400000;
+const MAX_EXPORT_ROWS = 50000;
+// SQLite's default page cache is 2 MB; bulk imports touch random pages of a dozen B-trees.
+const PAGE_CACHE_KIB = 64 * 1024;
+// ~32 MB of WAL between checkpoints (default ~4 MB): a 2000-event batch dirties random pages in every index,
+// so the default checkpoints (and fsyncs) on nearly every batch. Durability semantics are unchanged.
+const WAL_CHECKPOINT_PAGES = 8000;
 const PROVIDER_ORDER = ["claude", "openai", "gemini", "moonshot", "minimax", "xai", "zhipu", "other", "system"];
 
 function roundMoney(v, digits = 6) {
   const factor = 10 ** digits;
   const r = Math.round(Number(v || 0) * factor) / factor;
   return r === 0 ? 0 : r;
+}
+
+/** Exact integer nano-dollars -> USD rounded to 6 digits. */
+function nanosToUsd(nanos) {
+  return Math.round(nanos / 1000) / 1e6;
+}
+
+/** SQLite BINARY (UTF-8 byte) order; JS "<" differs for characters outside the BMP. */
+function compareText(a, b) {
+  return a === b ? 0 : Buffer.compare(Buffer.from(a), Buffer.from(b));
 }
 
 function roundPct(part, total) {
@@ -43,6 +64,25 @@ const ACCOUNT_QUOTA_COLUMNS = [
   ["updated_at_ms", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
+/**
+ * Run `fn` inside BEGIN IMMEDIATE ... COMMIT. On failure everything is rolled back and the
+ * original error is rethrown (SQLite may already have rolled back on e.g. SQLITE_FULL, in
+ * which case a second ROLLBACK would throw and mask the real cause).
+ */
+export function inTransaction(db, fn) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw err;
+  }
+}
+
 function migrateAccountQuotas(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS account_quotas (quota_key TEXT PRIMARY KEY)`);
   const have = new Set(db.prepare("PRAGMA table_info(account_quotas)").all().map((c) => c.name));
@@ -65,19 +105,29 @@ function migrateAccountQuotas(db) {
   `);
 }
 
-function migrateSchema(db) {
-  const cols = new Set(db.prepare("PRAGMA table_info(usage_events)").all().map((c) => c.name));
+// Cursor identity columns used by the byte-exact fleet collector to detect inode rotation
+// and copy-truncate rewrites (file_id = "dev:ino", head_sig = "<len>:<sha256 prefix>").
+function migrateFileCursors(db) {
+  const have = new Set(db.prepare("PRAGMA table_info(file_cursors)").all().map((c) => c.name));
+  if (!have.has("file_id")) db.exec("ALTER TABLE file_cursors ADD COLUMN file_id TEXT NOT NULL DEFAULT ''");
+  if (!have.has("head_sig")) db.exec("ALTER TABLE file_cursors ADD COLUMN head_sig TEXT NOT NULL DEFAULT ''");
+}
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
+function migrateSchema(db) {
+  inTransaction(db, () => {
+    // Must be read while holding the write lock: another process may be migrating the same file.
+    const cols = new Set(db.prepare("PRAGMA table_info(usage_events)").all().map((c) => c.name));
     if (!cols.has("provider")) {
       db.exec("ALTER TABLE usage_events ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude'");
+      // Pre-provider rows all just became 'claude'; blank the ones that are not, so the backfill below classifies them.
+      db.exec("UPDATE usage_events SET provider = '' WHERE LOWER(canonical_model) NOT LIKE '%claude%'");
     }
     if (!cols.has("client")) {
       db.exec("ALTER TABLE usage_events ADD COLUMN client TEXT NOT NULL DEFAULT ''");
     }
 
-    // Non-destructive backfill for any legacy rows missing provider or misclassified as 'other'
+    // Non-destructive backfill for any legacy rows missing provider or misclassified as 'other'.
+    // '' and NULL are looked up separately: "IS NULL OR = ''" would force a full table scan on every startup.
     db.exec(`
       UPDATE usage_events
       SET provider = CASE
@@ -91,7 +141,11 @@ function migrateSchema(db) {
         WHEN LOWER(canonical_model) IN ('<synthetic>', 'synthetic', 'unknown') THEN 'system'
         ELSE 'claude'
       END
-      WHERE provider IS NULL OR provider = ''
+      WHERE rowid IN (
+        SELECT rowid FROM usage_events WHERE provider = ''
+        UNION ALL
+        SELECT rowid FROM usage_events WHERE provider IS NULL
+      )
     `);
 
     db.exec(`
@@ -102,7 +156,11 @@ function migrateSchema(db) {
         WHEN LOWER(canonical_model) LIKE 'glm-%' THEN 'zhipu'
         ELSE provider
       END
-      WHERE provider = 'other'
+      WHERE provider = 'other' AND (
+        LOWER(canonical_model) LIKE '%gemini%' OR LOWER(canonical_model) LIKE '%antigravity%'
+        OR LOWER(canonical_model) LIKE 'gpt-%' OR LOWER(canonical_model) LIKE 'o1%' OR LOWER(canonical_model) LIKE 'o3%' OR LOWER(canonical_model) LIKE 'o4%' OR LOWER(canonical_model) LIKE '%codex%'
+        OR LOWER(canonical_model) LIKE 'glm-%'
+      )
     `);
 
     // Backfill client dimension cleanly without touching existing non-empty values
@@ -118,103 +176,160 @@ function migrateSchema(db) {
         WHEN provider = 'gemini' THEN 'antigravity'
         ELSE 'claude-code'
       END
-      WHERE client IS NULL OR client = ''
+      WHERE rowid IN (
+        SELECT rowid FROM usage_events WHERE client = ''
+        UNION ALL
+        SELECT rowid FROM usage_events WHERE client IS NULL
+      )
     `);
 
     migrateAccountQuotas(db);
+    migrateFileCursors(db);
+    migrateRollups(db);
 
     db.exec(`
       CREATE INDEX IF NOT EXISTS idx_ue_provider_ts ON usage_events(provider, ts);
-      CREATE INDEX IF NOT EXISTS idx_ue_provider_day ON usage_events(provider, day_cst);
       CREATE INDEX IF NOT EXISTS idx_ue_client_ts ON usage_events(client, ts);
+      -- Finds the events of one rollup group in ts order (MIN/MAX upkeep) and of one day (archiving).
+      CREATE INDEX IF NOT EXISTS idx_ue_day_provider_ts ON usage_events(day_cst, provider, ts);
+      -- Lets getFilterOptions() hop between distinct devices instead of reading every event.
+      CREATE INDEX IF NOT EXISTS idx_ue_device_meta ON usage_events(device_id, device_name, source_type);
+      -- Incremental offline cache sync (order=ingested)
+      CREATE INDEX IF NOT EXISTS idx_ue_ingested ON usage_events(ingested_at, event_key);
+      -- Superseded by the two above / never chosen by the planner. Only indexes: no data is lost.
+      DROP INDEX IF EXISTS idx_ue_day;
+      DROP INDEX IF EXISTS idx_ue_provider_day;
+      DROP INDEX IF EXISTS idx_ue_month;
     `);
 
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  });
 }
 
-export function openUsageDb(dbPath) {
+export function openUsageDb(dbPath, { busyTimeoutMs = BUSY_TIMEOUT_MS, readOnly = false } = {}) {
+  const busyMs = Number.isInteger(Number(busyTimeoutMs)) && Number(busyTimeoutMs) >= 0 ? Number(busyTimeoutMs) : BUSY_TIMEOUT_MS;
+  if (readOnly) {
+    // Reader connection for worker threads: never runs DDL/migrations (the writer owns the
+    // schema); WAL lets it read a consistent snapshot while the main thread writes.
+    const ro = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      ro.exec(`PRAGMA busy_timeout = ${busyMs}; PRAGMA query_only = 1; PRAGMA cache_size = -${PAGE_CACHE_KIB};`);
+      return buildStore(ro, dbPath, { readOnly: true, busyMs });
+    } catch (err) {
+      try {
+        ro.close();
+      } catch {}
+      throw err;
+    }
+  }
   const dir = path.dirname(dbPath);
   if (dir && dir !== ".") {
     fs.mkdirSync(dir, { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    PRAGMA busy_timeout = 5000;
+  try {
+    return buildStore(db, dbPath, { readOnly: false, busyMs });
+  } catch (err) {
+    try {
+      db.close();
+    } catch {}
+    throw err;
+  }
+}
 
-    CREATE TABLE IF NOT EXISTS usage_events (
-      event_key TEXT PRIMARY KEY,
-      ts INTEGER NOT NULL,
-      day_cst TEXT NOT NULL,
-      month_cst TEXT NOT NULL,
-      device_id TEXT NOT NULL,
-      device_name TEXT NOT NULL,
-      source_type TEXT NOT NULL,
-      client TEXT NOT NULL DEFAULT 'claude-code',
-      account_id TEXT NOT NULL,
-      project TEXT NOT NULL,
-      session_id TEXT NOT NULL DEFAULT '',
-      request_id TEXT NOT NULL DEFAULT '',
-      message_id TEXT NOT NULL DEFAULT '',
-      raw_model TEXT NOT NULL,
-      canonical_model TEXT NOT NULL,
-      provider TEXT NOT NULL DEFAULT 'claude',
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_create_5m_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0,
-      thinking_tokens INTEGER NOT NULL DEFAULT 0,
-      total_tokens INTEGER NOT NULL DEFAULT 0,
-      cost_usd REAL NOT NULL DEFAULT 0,
-      ingested_at INTEGER NOT NULL
-    );
+/** Switching a rollback-journal DB to WAL needs an exclusive lock and can report BUSY without honouring busy_timeout. */
+function enableWal(db) {
+  const deadline = Date.now() + MIGRATION_BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (err) {
+      if (!/locked|busy/i.test(String(err?.message)) || Date.now() >= deadline) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 + Math.floor(Math.random() * 20));
+    }
+  }
+}
 
-    CREATE INDEX IF NOT EXISTS idx_ue_ts ON usage_events(ts);
-    CREATE INDEX IF NOT EXISTS idx_ue_day ON usage_events(day_cst);
-    CREATE INDEX IF NOT EXISTS idx_ue_month ON usage_events(month_cst);
-    CREATE INDEX IF NOT EXISTS idx_ue_account_ts ON usage_events(account_id, ts);
-    CREATE INDEX IF NOT EXISTS idx_ue_device_ts ON usage_events(device_id, ts);
-    CREATE INDEX IF NOT EXISTS idx_ue_project_ts ON usage_events(project, ts);
-    CREATE INDEX IF NOT EXISTS idx_ue_model_ts ON usage_events(canonical_model, ts);
+function buildStore(db, dbPath, { readOnly = false, busyMs = BUSY_TIMEOUT_MS } = {}) {
+  if (!readOnly) {
+    // busy_timeout first: every following statement may race with another process opening the same file.
+    db.exec(`PRAGMA busy_timeout = ${MIGRATION_BUSY_TIMEOUT_MS}`);
+    enableWal(db);
+    db.exec(`
+      PRAGMA synchronous = NORMAL;
+      PRAGMA cache_size = -${PAGE_CACHE_KIB};
+      PRAGMA wal_autocheckpoint = ${WAL_CHECKPOINT_PAGES};
 
-    CREATE TABLE IF NOT EXISTS devices (
-      device_id TEXT PRIMARY KEY,
-      device_name TEXT NOT NULL,
-      source_type TEXT NOT NULL,
-      platform TEXT NOT NULL DEFAULT '',
-      last_seen_at INTEGER NOT NULL,
-      total_batches INTEGER NOT NULL DEFAULT 0
-    );
+      CREATE TABLE IF NOT EXISTS usage_events (
+        event_key TEXT PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        day_cst TEXT NOT NULL,
+        month_cst TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        device_name TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        client TEXT NOT NULL DEFAULT 'claude-code',
+        account_id TEXT NOT NULL,
+        project TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL DEFAULT '',
+        message_id TEXT NOT NULL DEFAULT '',
+        raw_model TEXT NOT NULL,
+        canonical_model TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'claude',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_create_5m_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_create_1h_tokens INTEGER NOT NULL DEFAULT 0,
+        thinking_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        ingested_at INTEGER NOT NULL
+      );
 
-    CREATE TABLE IF NOT EXISTS fleet_quotas (
-      instance TEXT PRIMARY KEY,
-      env_name TEXT NOT NULL,
-      account_id TEXT NOT NULL,
-      five_hour_pct REAL,
-      five_hour_resets_at INTEGER DEFAULT 0,
-      five_hour_status TEXT DEFAULT '',
-      seven_day_pct REAL,
-      seven_day_resets_at INTEGER DEFAULT 0,
-      seven_day_status TEXT DEFAULT '',
-      updated_at INTEGER NOT NULL
-    );
+      CREATE INDEX IF NOT EXISTS idx_ue_ts ON usage_events(ts);
+      CREATE INDEX IF NOT EXISTS idx_ue_account_ts ON usage_events(account_id, ts);
+      CREATE INDEX IF NOT EXISTS idx_ue_device_ts ON usage_events(device_id, ts);
+      CREATE INDEX IF NOT EXISTS idx_ue_project_ts ON usage_events(project, ts);
+      CREATE INDEX IF NOT EXISTS idx_ue_model_ts ON usage_events(canonical_model, ts);
+      CREATE INDEX IF NOT EXISTS idx_ue_ingested ON usage_events(ingested_at, event_key);
 
-    CREATE TABLE IF NOT EXISTS file_cursors (
-      file_path TEXT PRIMARY KEY,
-      byte_offset INTEGER NOT NULL DEFAULT 0,
-      mtime_ms INTEGER NOT NULL DEFAULT 0,
-      size_bytes INTEGER NOT NULL DEFAULT 0,
-      updated_at INTEGER NOT NULL
-    );
-  `);
+      CREATE TABLE IF NOT EXISTS devices (
+        device_id TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        platform TEXT NOT NULL DEFAULT '',
+        last_seen_at INTEGER NOT NULL,
+        total_batches INTEGER NOT NULL DEFAULT 0
+      );
 
-  migrateSchema(db);
+      CREATE TABLE IF NOT EXISTS fleet_quotas (
+        instance TEXT PRIMARY KEY,
+        env_name TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        five_hour_pct REAL,
+        five_hour_resets_at INTEGER DEFAULT 0,
+        five_hour_status TEXT DEFAULT '',
+        seven_day_pct REAL,
+        seven_day_resets_at INTEGER DEFAULT 0,
+        seven_day_status TEXT DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS file_cursors (
+        file_path TEXT PRIMARY KEY,
+        byte_offset INTEGER NOT NULL DEFAULT 0,
+        mtime_ms INTEGER NOT NULL DEFAULT 0,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    migrateSchema(db);
+    db.exec(`PRAGMA busy_timeout = ${busyMs}`);
+  }
+  const cube = new RollupCube(db);
 
   const upsertEventStmt = db.prepare(`
     INSERT INTO usage_events (
@@ -236,6 +351,8 @@ export function openUsageDb(dbPath) {
     )
     ON CONFLICT(event_key) DO UPDATE SET
       ts = MAX(usage_events.ts, excluded.ts),
+      day_cst = CASE WHEN excluded.ts > usage_events.ts THEN excluded.day_cst ELSE usage_events.day_cst END,
+      month_cst = CASE WHEN excluded.ts > usage_events.ts THEN excluded.month_cst ELSE usage_events.month_cst END,
       input_tokens = MAX(usage_events.input_tokens, excluded.input_tokens),
       output_tokens = MAX(usage_events.output_tokens, excluded.output_tokens),
       cache_read_tokens = MAX(usage_events.cache_read_tokens, excluded.cache_read_tokens),
@@ -249,6 +366,20 @@ export function openUsageDb(dbPath) {
       account_id = CASE WHEN usage_events.account_id IN ('', 'unknown') AND excluded.account_id NOT IN ('', 'unknown') THEN excluded.account_id ELSE usage_events.account_id END,
       project = CASE WHEN usage_events.project IN ('', '(workspace)') AND excluded.project NOT IN ('', '(workspace)') THEN excluded.project ELSE usage_events.project END,
       ingested_at = excluded.ingested_at
+    -- Re-importing an identical (or older partial) event must not rewrite the row and its indexes.
+    WHERE excluded.ts > usage_events.ts
+      OR excluded.input_tokens > usage_events.input_tokens
+      OR excluded.output_tokens > usage_events.output_tokens
+      OR excluded.cache_read_tokens > usage_events.cache_read_tokens
+      OR excluded.cache_create_5m_tokens > usage_events.cache_create_5m_tokens
+      OR excluded.cache_create_1h_tokens > usage_events.cache_create_1h_tokens
+      OR excluded.thinking_tokens > usage_events.thinking_tokens
+      OR excluded.total_tokens > usage_events.total_tokens
+      OR excluded.cost_usd > usage_events.cost_usd
+      OR (usage_events.client = '' AND excluded.client != '')
+      OR (usage_events.provider IN ('', 'other') AND excluded.provider NOT IN ('', 'other'))
+      OR (usage_events.account_id IN ('', 'unknown') AND excluded.account_id NOT IN ('', 'unknown'))
+      OR (usage_events.project IN ('', '(workspace)') AND excluded.project NOT IN ('', '(workspace)'))
   `);
 
   const upsertDeviceStmt = db.prepare(`
@@ -281,15 +412,17 @@ export function openUsageDb(dbPath) {
       updated_at = excluded.updated_at
   `);
 
-  const getCursorStmt = db.prepare(`SELECT byte_offset, mtime_ms, size_bytes FROM file_cursors WHERE file_path = ?`);
+  const getCursorStmt = db.prepare(`SELECT byte_offset, mtime_ms, size_bytes, file_id, head_sig FROM file_cursors WHERE file_path = ?`);
   const setCursorStmt = db.prepare(`
-    INSERT INTO file_cursors (file_path, byte_offset, mtime_ms, size_bytes, updated_at)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO file_cursors (file_path, byte_offset, mtime_ms, size_bytes, updated_at, file_id, head_sig)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(file_path) DO UPDATE SET
       byte_offset = excluded.byte_offset,
       mtime_ms = excluded.mtime_ms,
       size_bytes = excluded.size_bytes,
-      updated_at = excluded.updated_at
+      updated_at = excluded.updated_at,
+      file_id = excluded.file_id,
+      head_sig = excluded.head_sig
   `);
 
   const upsertAccountQuotaStmt = db.prepare(`
@@ -344,17 +477,18 @@ export function openUsageDb(dbPath) {
   function ingestBatch(events, deviceMeta = null) {
     const now = Date.now();
     let accepted = 0;
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    inTransaction(db, () => {
       for (const ev of events) {
         if (!ev) continue;
         const provider = normalizeProvider(ev.provider) || "claude";
         const client = inferClient(ev.client, ev.source_type, provider);
+        // Ranges are day based, so day/month must always agree with ts.
+        const day = Number.isFinite(ev.ts) ? formatDayCst(ev.ts) : ev.day_cst;
         upsertEventStmt.run(
           ev.event_key,
           ev.ts,
-          ev.day_cst,
-          ev.month_cst,
+          day,
+          day?.slice(0, 7),
           ev.device_id,
           ev.device_name,
           ev.source_type,
@@ -388,11 +522,7 @@ export function openUsageDb(dbPath) {
           now,
         );
       }
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
+    });
     return { accepted };
   }
 
@@ -402,6 +532,10 @@ export function openUsageDb(dbPath) {
     const todayCst = formatDayCst(now);
     const startOfTodayCst = Date.parse(`${todayCst}T00:00:00+08:00`);
 
+    // Internal explicit window (period-over-period comparison); never parsed from the query string.
+    if (range === "window" && Number.isFinite(filters.fromTs) && Number.isFinite(filters.toTs)) {
+      return { fromTs: filters.fromTs, toTs: filters.toTs };
+    }
     if (range === "today") return { fromTs: startOfTodayCst, toTs: now + 86400000 };
     if (range === "7d") return { fromTs: startOfTodayCst - 6 * 86400000, toTs: now + 86400000 };
     if (range === "30d") return { fromTs: startOfTodayCst - 29 * 86400000, toTs: now + 86400000 };
@@ -421,18 +555,19 @@ export function openUsageDb(dbPath) {
     return { fromTs: 0, toTs: now + 86400000 };
   }
 
+  /** Event-level WHERE clause, for exports. Aggregates go through queryGroups(). */
   function buildWhere(filters = {}) {
     const clauses = [];
     const params = [];
     const { fromTs, toTs } = resolveTimeBounds(filters);
+    const clientFilter = String(filters.client || "").trim().toLowerCase();
+    const normProv = normalizeProvider(filters.provider);
     if (fromTs > 0) {
       clauses.push("ts >= ?");
       params.push(fromTs);
     }
-    if (toTs > 0) {
-      clauses.push("ts <= ?");
-      params.push(toTs);
-    }
+    clauses.push("ts <= ?");
+    const toTsIndex = params.push(toTs) - 1;
     if (filters.excludeSynthetic !== false) {
       clauses.push("canonical_model != '<synthetic>'");
     }
@@ -452,197 +587,163 @@ export function openUsageDb(dbPath) {
       clauses.push("canonical_model = ?");
       params.push(filters.model);
     }
-    const normProv = normalizeProvider(filters.provider);
     if (normProv) {
       clauses.push("provider = ?");
       params.push(normProv);
     }
-    const clientFilter = String(filters.client || "").trim().toLowerCase();
     if (clientFilter && clientFilter !== "all") {
       clauses.push("client = ?");
       params.push(clientFilter);
     }
     return {
-      whereSql: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
+      whereSql: `WHERE ${clauses.join(" AND ")}`,
       params,
+      toTsIndex,
     };
   }
 
-  function getSummary(filters = {}) {
-    const { whereSql, params } = buildWhere(filters);
-    const row = db
-      .prepare(`
-        SELECT
-          COUNT(*) AS requests,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_create_5m_tokens), 0) AS cache_create_5m_tokens,
-          COALESCE(SUM(cache_create_1h_tokens), 0) AS cache_create_1h_tokens,
-          COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
-          COALESCE(SUM(total_tokens), 0) AS total_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COUNT(DISTINCT account_id) AS active_accounts,
-          COUNT(DISTINCT device_id) AS active_devices,
-          COUNT(DISTINCT project) AS active_projects,
-          COUNT(DISTINCT canonical_model) AS active_models,
-          COUNT(DISTINCT provider) AS active_providers,
-          COUNT(DISTINCT client) AS active_clients,
-          MIN(ts) AS first_ts,
-          MAX(ts) AS last_ts
-        FROM usage_events
-        ${whereSql}
-      `)
-      .get(...params);
+  /**
+   * Translate a [fromTs, toTs] range into whole rollup days plus optional partial head/tail raw windows.
+   */
+  function resolveDays(filters) {
+    const { fromTs, toTs } = resolveTimeBounds(filters);
+    if (toTs < fromTs) return { fromDay: "9999-99-99", toDay: "" };
+    const fromDay = fromTs > 0 ? formatDayCst(fromTs) : "";
+    const lastDay = formatDayCst(toTs);
+    const fromDayStart = fromDay ? Date.parse(`${fromDay}T00:00:00+08:00`) : 0;
+    const lastDayStart = Date.parse(`${lastDay}T00:00:00+08:00`);
+    const partialHead = Boolean(fromDay && fromTs > fromDayStart);
+    const partialTail = toTs !== lastDayStart + DAY_MS - 1;
+    if (partialHead && fromDay === lastDay) {
+      return { fromDay: "9999-99-99", toDay: "", tail: { day: lastDay, from: fromTs, to: toTs } };
+    }
+    const res = {
+      fromDay: partialHead ? formatDayCst(fromDayStart + DAY_MS) : fromDay,
+      toDay: partialTail ? formatDayCst(lastDayStart - 1) : lastDay,
+    };
+    if (partialHead) res.head = { day: fromDay, from: fromTs, to: fromDayStart + DAY_MS - 1 };
+    if (partialTail) res.tail = { day: lastDay, from: Math.max(fromTs, lastDayStart), to: toTs };
+    return res;
+  }
 
-    const cacheWriteTokens = Number(row.cache_create_5m_tokens) + Number(row.cache_create_1h_tokens);
-    const totalInputSide = Number(row.input_tokens) + Number(row.cache_read_tokens) + cacheWriteTokens;
-    const cacheHitRate = totalInputSide > 0 ? Math.round((Number(row.cache_read_tokens) / totalInputSide) * 1000) / 10 : 0;
-    const costUsd = roundMoney(row.cost_usd, 6);
+  /** Every aggregate below is a grouping of usage_daily_rollups under the same filters buildWhere() understands. */
+  function queryGroups(filters, spec) {
+    const equals = {};
+    for (const dim of ["account", "device", "project", "model"]) if (filters[dim]) equals[dim] = filters[dim];
+    const provider = normalizeProvider(filters.provider);
+    if (provider) equals.provider = provider;
+    const client = String(filters.client || "").trim().toLowerCase();
+    if (client && client !== "all") equals.client = client;
+    return cube.group(cube.view(resolveDays(filters)), {
+      ...spec,
+      equals,
+      excludeModel: filters.excludeSynthetic !== false ? "<synthetic>" : "",
+    });
+  }
 
+  function statsOf(m) {
+    const costUsd = nanosToUsd(m[M.nanos]);
     return {
-      requests: Number(row.requests),
-      input_tokens: Number(row.input_tokens),
-      output_tokens: Number(row.output_tokens),
-      cache_read_tokens: Number(row.cache_read_tokens),
-      cache_create_5m_tokens: Number(row.cache_create_5m_tokens),
-      cache_create_1h_tokens: Number(row.cache_create_1h_tokens),
-      cache_write_tokens: cacheWriteTokens,
-      thinking_tokens: Number(row.thinking_tokens),
-      total_tokens: Number(row.total_tokens),
+      requests: m[M.requests],
+      input_tokens: m[M.input],
+      output_tokens: m[M.output],
+      cache_read_tokens: m[M.cacheRead],
+      cache_write_tokens: m[M.cache5m] + m[M.cache1h],
+      cache_create_5m_tokens: m[M.cache5m],
+      cache_create_1h_tokens: m[M.cache1h],
+      thinking_tokens: m[M.thinking],
+      total_tokens: m[M.total],
       cost_usd: costUsd,
       cost_cny: roundMoney(costUsd * USD_TO_CNY_DEFAULT, 4),
-      cache_hit_rate_pct: cacheHitRate,
-      active_accounts: Number(row.active_accounts),
-      active_devices: Number(row.active_devices),
-      active_projects: Number(row.active_projects),
-      active_models: Number(row.active_models),
-      active_providers: Number(row.active_providers),
-      active_clients: Number(row.active_clients),
-      first_ts: row.first_ts ? Number(row.first_ts) : null,
-      last_ts: row.last_ts ? Number(row.last_ts) : null,
+    };
+  }
+
+  function cacheHitRatePct(s) {
+    const inputSide = s.input_tokens + s.cache_read_tokens + s.cache_write_tokens;
+    return inputSide > 0 ? Math.round((s.cache_read_tokens / inputSide) * 1000) / 10 : 0;
+  }
+
+  const cleanList = (values) => values.map((s) => s.trim()).filter(Boolean);
+  const byCostDesc = (a, b) =>
+    b.m[M.nanos] - a.m[M.nanos] || b.m[M.total] - a.m[M.total] || compareText(a.key, b.key);
+  const sumMetric = (groups, k) => groups.reduce((acc, r) => acc + r.m[k], 0);
+  function compareProviders(a, b) {
+    const ia = PROVIDER_ORDER.indexOf(a);
+    const ib = PROVIDER_ORDER.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+  }
+
+  function getSummary(filters = {}) {
+    const [r] = queryGroups(filters, { distinct: ["account", "device", "project", "model", "provider", "client"] });
+    const s = statsOf(r ? r.m : new Float64Array(Object.keys(M).length));
+    const count = (dim) => (r ? r.distinct[dim].length : 0);
+    return {
+      requests: s.requests,
+      input_tokens: s.input_tokens,
+      output_tokens: s.output_tokens,
+      cache_read_tokens: s.cache_read_tokens,
+      cache_create_5m_tokens: s.cache_create_5m_tokens,
+      cache_create_1h_tokens: s.cache_create_1h_tokens,
+      cache_write_tokens: s.cache_write_tokens,
+      thinking_tokens: s.thinking_tokens,
+      total_tokens: s.total_tokens,
+      cost_usd: s.cost_usd,
+      cost_cny: s.cost_cny,
+      cache_hit_rate_pct: cacheHitRatePct(s),
+      active_accounts: count("account"),
+      active_devices: count("device"),
+      active_projects: count("project"),
+      active_models: count("model"),
+      active_providers: count("provider"),
+      active_clients: count("client"),
+      first_ts: r ? r.lo : null,
+      last_ts: r ? r.hi : null,
     };
   }
 
   function getProvidersSummary(filters = {}) {
-    const { whereSql, params } = buildWhere(filters);
-    const rows = db
-      .prepare(`
-        SELECT
-          provider AS key,
-          COUNT(*) AS requests,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_create_5m_tokens + cache_create_1h_tokens), 0) AS cache_write_tokens,
-          COALESCE(SUM(cache_create_5m_tokens), 0) AS cache_create_5m_tokens,
-          COALESCE(SUM(cache_create_1h_tokens), 0) AS cache_create_1h_tokens,
-          COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
-          COALESCE(SUM(total_tokens), 0) AS total_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COUNT(DISTINCT account_id) AS accounts_count,
-          COUNT(DISTINCT device_id) AS devices_count,
-          COUNT(DISTINCT canonical_model) AS models_count,
-          COUNT(DISTINCT project) AS projects_count,
-          GROUP_CONCAT(DISTINCT client) AS clients_csv,
-          MAX(ts) AS last_ts
-        FROM usage_events
-        ${whereSql}
-        GROUP BY provider
-        ORDER BY cost_usd DESC, total_tokens DESC
-      `)
-      .all(...params);
-
-    const grandTokens = rows.reduce((acc, r) => acc + Number(r.total_tokens || 0), 0);
-    const grandCost = rows.reduce((acc, r) => acc + Number(r.cost_usd || 0), 0);
-
-    return rows.map((r) => {
-      const inputTokens = Number(r.input_tokens);
-      const cacheReadTokens = Number(r.cache_read_tokens);
-      const cacheWriteTokens = Number(r.cache_write_tokens);
-      const totalInputSide = inputTokens + cacheReadTokens + cacheWriteTokens;
-      const costUsd = roundMoney(r.cost_usd, 6);
-      const clients = String(r.clients_csv || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .sort();
+    const groups = queryGroups(filters, { by: "provider", distinct: ["account", "device", "model", "project", "client"] }).sort(byCostDesc);
+    const grandTokens = sumMetric(groups, M.total);
+    const grandCost = sumMetric(groups, M.nanos);
+    return groups.map((r) => {
+      const stats = statsOf(r.m);
       return {
         provider: r.key,
         key: r.key,
         label: getProviderLabel(r.key),
-        requests: Number(r.requests),
-        input_tokens: inputTokens,
-        output_tokens: Number(r.output_tokens),
-        cache_read_tokens: cacheReadTokens,
-        cache_write_tokens: cacheWriteTokens,
-        cache_create_5m_tokens: Number(r.cache_create_5m_tokens),
-        cache_create_1h_tokens: Number(r.cache_create_1h_tokens),
-        thinking_tokens: Number(r.thinking_tokens),
-        total_tokens: Number(r.total_tokens),
-        cost_usd: costUsd,
-        cost_cny: roundMoney(costUsd * USD_TO_CNY_DEFAULT, 4),
-        token_share_pct: roundPct(r.total_tokens, grandTokens),
-        cost_share_pct: roundPct(r.cost_usd, grandCost),
-        cache_hit_rate_pct: totalInputSide > 0 ? Math.round((cacheReadTokens / totalInputSide) * 1000) / 10 : 0,
-        accounts_count: Number(r.accounts_count),
-        devices_count: Number(r.devices_count),
-        models_count: Number(r.models_count),
-        projects_count: Number(r.projects_count),
-        clients,
-        last_ts: Number(r.last_ts || 0),
+        ...stats,
+        token_share_pct: roundPct(r.m[M.total], grandTokens),
+        cost_share_pct: roundPct(r.m[M.nanos], grandCost),
+        cache_hit_rate_pct: cacheHitRatePct(stats),
+        accounts_count: r.distinct.account.length,
+        devices_count: r.distinct.device.length,
+        models_count: r.distinct.model.length,
+        projects_count: r.distinct.project.length,
+        clients: cleanList(r.distinct.client).sort(),
+        last_ts: r.hi,
       };
     });
   }
 
-  function getBreakdown(filters = {}, dimension = "account") {
-    if (dimension === "provider") {
+  const BREAKDOWN_DIMS = new Set(["account", "device", "project", "model", "client", "day", "month"]);
+
+  function getBreakdown(filters = {}, requested = "account") {
+    if (requested === "provider") {
       return getProvidersSummary(filters);
     }
-
-    const { whereSql, params } = buildWhere(filters);
-    const dimMap = {
-      account: { col: "account_id", labelCol: "account_id" },
-      device: { col: "device_id", labelCol: "MAX(device_name)" },
-      project: { col: "project", labelCol: "project" },
-      model: { col: "canonical_model", labelCol: "canonical_model" },
-      client: { col: "client", labelCol: "client" },
-      day: { col: "day_cst", labelCol: "day_cst" },
-      month: { col: "month_cst", labelCol: "month_cst" },
-    };
-    const spec = dimMap[dimension] || dimMap.account;
-    const orderClause = dimension === "day" || dimension === "month" ? `${spec.col} DESC` : `cost_usd DESC, total_tokens DESC`;
-
-    const rows = db
-      .prepare(`
-        SELECT
-          ${spec.col} AS key,
-          ${spec.labelCol} AS label,
-          COUNT(*) AS requests,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_create_5m_tokens + cache_create_1h_tokens), 0) AS cache_write_tokens,
-          COALESCE(SUM(cache_create_5m_tokens), 0) AS cache_create_5m_tokens,
-          COALESCE(SUM(cache_create_1h_tokens), 0) AS cache_create_1h_tokens,
-          COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
-          COALESCE(SUM(total_tokens), 0) AS total_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd,
-          COUNT(DISTINCT device_id) AS devices_count,
-          COUNT(DISTINCT account_id) AS accounts_count,
-          COUNT(DISTINCT canonical_model) AS models_count,
-          GROUP_CONCAT(DISTINCT provider) AS providers_csv,
-          MAX(ts) AS last_ts
-        FROM usage_events
-        ${whereSql}
-        GROUP BY ${spec.col}
-        ORDER BY ${orderClause}
-        LIMIT 200
-      `)
-      .all(...params);
-
-    const grandTokens = rows.reduce((acc, r) => acc + Number(r.total_tokens || 0), 0);
-    const grandCost = rows.reduce((acc, r) => acc + Number(r.cost_usd || 0), 0);
+    const dimension = BREAKDOWN_DIMS.has(requested) ? requested : "account";
+    const isTime = dimension === "day" || dimension === "month";
+    const distinct = ["device", "account", "model", "provider"];
+    if (dimension === "device") distinct.push("device_name");
+    const groups = queryGroups(filters, {
+      by: isTime ? "day" : dimension,
+      bucketOf: dimension === "month" ? (day) => day.slice(0, 7) : undefined,
+      distinct,
+    }).sort(isTime ? (a, b) => compareText(b.key, a.key) : byCostDesc);
+    // Shares are relative to every group, not just the 200 returned.
+    const grandTokens = sumMetric(groups, M.total);
+    const grandCost = sumMetric(groups, M.nanos);
+    const rows = groups.slice(0, 200);
 
     const quotasByAccount = new Map();
     if (dimension === "account") {
@@ -686,40 +787,21 @@ export function openUsageDb(dbPath) {
     }
 
     return rows.map((r) => {
-      const costUsd = roundMoney(r.cost_usd, 6);
-      const providers = String(r.providers_csv || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .sort((a, b) => {
-          const ia = PROVIDER_ORDER.indexOf(a);
-          const ib = PROVIDER_ORDER.indexOf(b);
-          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
-        });
+      const stats = statsOf(r.m);
       const item = {
         key: r.key,
-        label: r.label,
-        requests: Number(r.requests),
-        input_tokens: Number(r.input_tokens),
-        output_tokens: Number(r.output_tokens),
-        cache_read_tokens: Number(r.cache_read_tokens),
-        cache_write_tokens: Number(r.cache_write_tokens),
-        cache_create_5m_tokens: Number(r.cache_create_5m_tokens),
-        cache_create_1h_tokens: Number(r.cache_create_1h_tokens),
-        thinking_tokens: Number(r.thinking_tokens),
-        total_tokens: Number(r.total_tokens),
-        cost_usd: costUsd,
-        cost_cny: roundMoney(costUsd * USD_TO_CNY_DEFAULT, 4),
-        token_share_pct: roundPct(r.total_tokens, grandTokens),
-        cost_share_pct: roundPct(r.cost_usd, grandCost),
-        devices_count: Number(r.devices_count),
-        accounts_count: Number(r.accounts_count),
-        models_count: Number(r.models_count),
-        providers,
-        last_ts: Number(r.last_ts || 0),
+        label: dimension === "device" ? r.distinct.device_name.sort(compareText).at(-1) : r.key,
+        ...stats,
+        token_share_pct: roundPct(r.m[M.total], grandTokens),
+        cost_share_pct: roundPct(r.m[M.nanos], grandCost),
+        devices_count: r.distinct.device.length,
+        accounts_count: r.distinct.account.length,
+        models_count: r.distinct.model.length,
+        providers: cleanList(r.distinct.provider).sort(compareProviders),
+        last_ts: r.hi,
       };
       if (dimension === "model") {
-        item.provider = providers[0] || "other";
+        item.provider = item.providers[0] || "other";
         try {
           item.pricing_match = getModelRate(r.key, item.provider).matchedBy;
         } catch {
@@ -733,58 +815,60 @@ export function openUsageDb(dbPath) {
     });
   }
 
-  function bucketExpr(bucket) {
-    if (bucket === "month") return "month_cst";
-    if (bucket === "week") return "date(day_cst, 'weekday 1', '-7 days')";
-    return "day_cst";
+  function bucketFn(bucket) {
+    if (bucket === "month") return (day) => day.slice(0, 7);
+    if (bucket === "week") {
+      return (day) => {
+        const ms = Date.parse(`${day}T00:00:00Z`);
+        return new Date(ms - ((new Date(ms).getUTCDay() + 6) % 7) * DAY_MS).toISOString().slice(0, 10); // Monday
+      };
+    }
+    return (day) => day;
+  }
+
+  function bucketStats(m) {
+    const { cache_create_5m_tokens: _5m, cache_create_1h_tokens: _1h, ...stats } = statsOf(m);
+    return stats;
   }
 
   function getTimeseries(filters = {}, bucket = "day") {
-    const { whereSql, params } = buildWhere(filters);
-    const expr = bucketExpr(bucket);
-    const rows = db
-      .prepare(`
-        SELECT
-          ${expr} AS bucket,
-          COUNT(*) AS requests,
-          COALESCE(SUM(input_tokens), 0) AS input_tokens,
-          COALESCE(SUM(output_tokens), 0) AS output_tokens,
-          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-          COALESCE(SUM(cache_create_5m_tokens + cache_create_1h_tokens), 0) AS cache_write_tokens,
-          COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
-          COALESCE(SUM(total_tokens), 0) AS total_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd
-        FROM usage_events
-        ${whereSql}
-        GROUP BY bucket
-        ORDER BY bucket ASC
-      `)
-      .all(...params);
-
-    return rows.map((r) => {
-      const costUsd = roundMoney(r.cost_usd, 6);
-      return {
-        bucket: r.bucket,
-        requests: Number(r.requests),
-        input_tokens: Number(r.input_tokens),
-        output_tokens: Number(r.output_tokens),
-        cache_read_tokens: Number(r.cache_read_tokens),
-        cache_write_tokens: Number(r.cache_write_tokens),
-        thinking_tokens: Number(r.thinking_tokens),
-        total_tokens: Number(r.total_tokens),
-        cost_usd: costUsd,
-        cost_cny: roundMoney(costUsd * USD_TO_CNY_DEFAULT, 4),
-      };
-    });
+    return queryGroups(filters, { by: "day", bucketOf: bucketFn(bucket) })
+      .sort((a, b) => compareText(a.key, b.key))
+      .map((r) => ({ bucket: r.key, ...bucketStats(r.m) }));
   }
 
   function getTimeseriesByProvider(filters = {}, bucket = "day") {
+    const rows = queryGroups(filters, { by: "day", bucketOf: bucketFn(bucket), split: true }).sort(
+      (a, b) => compareText(a.key, b.key) || compareText(a.split, b.split),
+    );
+    const byBucket = new Map();
+    for (const r of rows) {
+      let entry = byBucket.get(r.key);
+      if (!entry) {
+        entry = { bucket: r.key, requests: 0, total_tokens: 0, cost_usd: 0, cost_cny: 0, providers: {} };
+        byBucket.set(r.key, entry);
+      }
+      const stats = bucketStats(r.m);
+      entry.providers[r.split] = stats;
+      entry.requests += stats.requests;
+      entry.total_tokens += stats.total_tokens;
+      entry.cost_usd = roundMoney(entry.cost_usd + stats.cost_usd, 6);
+      entry.cost_cny = roundMoney(entry.cost_usd * USD_TO_CNY_DEFAULT, 4);
+    }
+    return [...byBucket.values()];
+  }
+
+  /**
+   * 24 zero-filled hourly buckets (China Standard Time, UTC+8) split by provider.
+   * Used by the "today" view so the trend chart shows intraday shape instead of a single bar.
+   * Shape per row matches getTimeseriesByProvider rows plus { hour, bucket: "HH:00" }.
+   */
+  function getHourlyByProvider(filters = {}) {
     const { whereSql, params } = buildWhere(filters);
-    const expr = bucketExpr(bucket);
     const rows = db
       .prepare(`
         SELECT
-          ${expr} AS bucket,
+          CAST(((ts / 1000 + 8 * 3600) % 86400) / 3600 AS INTEGER) AS hour,
           provider,
           COUNT(*) AS requests,
           COALESCE(SUM(input_tokens), 0) AS input_tokens,
@@ -796,25 +880,24 @@ export function openUsageDb(dbPath) {
           COALESCE(SUM(cost_usd), 0) AS cost_usd
         FROM usage_events
         ${whereSql}
-        GROUP BY bucket, provider
-        ORDER BY bucket ASC, provider ASC
+        GROUP BY hour, provider
+        ORDER BY hour ASC, provider ASC
       `)
       .all(...params);
 
-    const byBucket = new Map();
+    const out = Array.from({ length: 24 }, (_, hour) => ({
+      bucket: `${String(hour).padStart(2, "0")}:00`,
+      hour,
+      requests: 0,
+      total_tokens: 0,
+      cost_usd: 0,
+      cost_cny: 0,
+      providers: {},
+    }));
     for (const r of rows) {
-      let entry = byBucket.get(r.bucket);
-      if (!entry) {
-        entry = {
-          bucket: r.bucket,
-          requests: 0,
-          total_tokens: 0,
-          cost_usd: 0,
-          cost_cny: 0,
-          providers: {},
-        };
-        byBucket.set(r.bucket, entry);
-      }
+      const hour = Number(r.hour);
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) continue;
+      const entry = out[hour];
       const costUsd = roundMoney(r.cost_usd, 6);
       const pStats = {
         requests: Number(r.requests),
@@ -833,40 +916,99 @@ export function openUsageDb(dbPath) {
       entry.cost_usd = roundMoney(entry.cost_usd + costUsd, 6);
       entry.cost_cny = roundMoney(entry.cost_usd * USD_TO_CNY_DEFAULT, 4);
     }
+    return out;
+  }
 
-    return [...byBucket.values()];
+  /**
+   * Sorted distinct values of a column that leads an index, via a loose index scan: one B-tree
+   * seek per distinct value rather than `SELECT DISTINCT`, which visits every event.
+   */
+  function distinctValues(col) {
+    return db
+      .prepare(`
+        WITH RECURSIVE d(v) AS (
+          SELECT MIN(${col}) FROM usage_events
+          UNION ALL
+          SELECT (SELECT MIN(${col}) FROM usage_events WHERE ${col} > d.v) FROM d WHERE d.v IS NOT NULL
+        )
+        SELECT v FROM d WHERE v IS NOT NULL
+      `)
+      .all()
+      .map((r) => r.v);
+  }
+
+  /** Same loose scan for per-device metadata: idx_ue_device_meta has few distinct (name, source) pairs per device. */
+  function deviceOptions() {
+    const nextName = db.prepare("SELECT MIN(device_name) AS v FROM usage_events WHERE device_id = ? AND device_name > ?");
+    const firstName = db.prepare("SELECT MIN(device_name) AS v FROM usage_events WHERE device_id = ?");
+    const maxSource = db.prepare("SELECT MAX(source_type) AS v FROM usage_events WHERE device_id = ? AND device_name = ?");
+    const maxTs = db.prepare("SELECT MAX(ts) AS v FROM usage_events WHERE device_id = ?");
+    const max = db.prepare("SELECT MAX(?, ?) AS v"); // SQLite's own (BINARY) text ordering, not UTF-16
+    const devices = distinctValues("device_id").map((id) => {
+      let name = null;
+      let source = null;
+      for (let n = firstName.get(id).v; n !== null; n = nextName.get(id, n).v) {
+        name = n; // ascending, so the last one is MAX(device_name)
+        const s = maxSource.get(id, n).v;
+        source = source === null ? s : max.get(source, s).v;
+      }
+      return { device_id: id, device_name: name, source_type: source, last_ts: maxTs.get(id).v };
+    });
+    return devices.sort((a, b) => b.last_ts - a.last_ts);
+  }
+
+  // Options that only exist in archived history. Read once per archive run, not per request.
+  const archiveGenerationStmt = db.prepare("SELECT value FROM usage_rollup_meta WHERE key = 'archive_generation'");
+  let archivedOptions = { generation: null, rows: [] };
+  function archivedOptionRows() {
+    const generation = archiveGenerationStmt.get()?.value ?? null;
+    if (generation !== archivedOptions.generation) {
+      const rows = db
+        .prepare(`
+          SELECT provider, client, account_id, device_id, device_name, source_type, project_name, model, MAX(max_ts) AS last_ts
+          FROM usage_daily_rollups WHERE is_archived = 1
+          GROUP BY provider, client, account_id, device_id, device_name, source_type, project_name, model
+        `)
+        .all();
+      archivedOptions = { generation, rows };
+    }
+    return archivedOptions.rows;
   }
 
   function getFilterOptions() {
-    const accounts = db.prepare("SELECT DISTINCT account_id FROM usage_events ORDER BY account_id").all().map((r) => r.account_id);
-    const devices = db
-      .prepare(`
-        SELECT device_id, MAX(device_name) AS device_name, MAX(source_type) AS source_type, MAX(ts) AS last_ts
-        FROM usage_events
-        GROUP BY device_id
-        ORDER BY last_ts DESC
-      `)
-      .all();
-    const projects = db.prepare("SELECT DISTINCT project FROM usage_events ORDER BY project").all().map((r) => r.project);
-    const models = db
-      .prepare("SELECT DISTINCT canonical_model FROM usage_events WHERE canonical_model != '<synthetic>' ORDER BY canonical_model")
-      .all()
-      .map((r) => r.canonical_model);
-    const rawProviders = db
-      .prepare("SELECT DISTINCT provider FROM usage_events WHERE canonical_model != '<synthetic>'")
-      .all()
-      .map((r) => r.provider)
-      .filter(Boolean)
-      .sort((a, b) => {
-        const ia = PROVIDER_ORDER.indexOf(a);
-        const ib = PROVIDER_ORDER.indexOf(b);
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
-      });
-    const providers = rawProviders.map((key) => ({ key, label: getProviderLabel(key) }));
-    const clients = db
-      .prepare("SELECT DISTINCT client FROM usage_events WHERE client != '' ORDER BY client")
-      .all()
-      .map((r) => r.client);
+    const archived = archivedOptionRows();
+    const merged = (liveCol, archivedCol) => {
+      const live = distinctValues(liveCol);
+      return archived.length ? [...new Set([...live, ...archived.map((r) => r[archivedCol])])].sort(compareText) : live;
+    };
+    const accounts = merged("account_id", "account_id");
+    const devices = deviceOptions();
+    if (archived.length) {
+      const byId = new Map(devices.map((d) => [d.device_id, d]));
+      const maxText = (a, b) => (compareText(a, b) >= 0 ? a : b);
+      for (const r of archived) {
+        const d = byId.get(r.device_id);
+        if (!d) {
+          byId.set(r.device_id, { device_id: r.device_id, device_name: r.device_name, source_type: r.source_type, last_ts: r.last_ts });
+          devices.push(byId.get(r.device_id));
+          continue;
+        }
+        d.device_name = maxText(d.device_name, r.device_name);
+        d.source_type = maxText(d.source_type, r.source_type);
+        d.last_ts = Math.max(d.last_ts, r.last_ts);
+      }
+      devices.sort((a, b) => b.last_ts - a.last_ts);
+    }
+    const projects = merged("project", "project_name");
+    const models = merged("canonical_model", "model").filter((m) => m !== "<synthetic>");
+    const hasRealEvent = db.prepare(
+      "SELECT EXISTS (SELECT 1 FROM usage_events WHERE provider = ? AND canonical_model != '<synthetic>') AS found",
+    );
+    const providers = merged("provider", "provider")
+      .filter((p) => p && (hasRealEvent.get(p).found || archived.some((r) => r.provider === p && r.model !== "<synthetic>")))
+      .sort(compareProviders)
+      .map((key) => ({ key, label: getProviderLabel(key) }));
+    const clients = merged("client", "client").filter(Boolean);
     const registeredDevices = db.prepare("SELECT * FROM devices ORDER BY last_seen_at DESC").all();
     return { accounts, devices, projects, models, providers, clients, registeredDevices };
   }
@@ -930,8 +1072,7 @@ export function openUsageDb(dbPath) {
   function upsertAccountQuotas(records, { snapshotDeviceId = "", snapshotSource = "" } = {}) {
     let accepted = 0;
     let removed = 0;
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    inTransaction(db, () => {
       for (const q of records) {
         const res = upsertAccountQuotaStmt.run(
           q.quota_key, q.provider, q.source, q.group_label || "", q.account_id, q.account_label,
@@ -957,11 +1098,7 @@ export function openUsageDb(dbPath) {
           .run(snapshotDeviceId, snapshotSource, ...keep);
         removed = Number(res.changes || 0);
       }
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
+    });
     return { accepted, removed };
   }
 
@@ -978,12 +1115,9 @@ export function openUsageDb(dbPath) {
   }
 
   function todayCostByAccount() {
-    const { fromTs, toTs } = resolveTimeBounds({ range: "today" });
     const map = new Map();
-    for (const r of db
-      .prepare("SELECT account_id, SUM(cost_usd) AS cost, COUNT(*) AS n FROM usage_events WHERE ts >= ? AND ts < ? GROUP BY account_id")
-      .all(fromTs, toTs)) {
-      map.set(r.account_id, { cost: Number(r.cost || 0), requests: Number(r.n || 0) });
+    for (const r of queryGroups({ range: "today", excludeSynthetic: false }, { by: "account" })) {
+      map.set(r.key, { cost: r.m[M.nanos] / 1e9, requests: r.m[M.requests] });
     }
     return map;
   }
@@ -1065,22 +1199,127 @@ export function openUsageDb(dbPath) {
     return { accounts, summary, groups };
   }
 
-  function exportEvents(filters = {}, limit = 10000) {
-    const { whereSql, params } = buildWhere(filters);
-    return db
-      .prepare(`
-        SELECT
+  const EXPORT_COLUMNS = `
           day_cst, ts, account_id, device_name, device_id, source_type, client, project,
           canonical_model, raw_model, provider,
           input_tokens, output_tokens, cache_read_tokens,
           cache_create_5m_tokens, cache_create_1h_tokens, thinking_tokens,
-          total_tokens, cost_usd, request_id, session_id
+          total_tokens, cost_usd, request_id, session_id`;
+
+  /** Exportable (raw) events matching the filters, and matching events that only survive as archived totals. */
+  function countExportEvents(filters = {}) {
+    const [r] = queryGroups(filters, {});
+    const archivedCount = r ? r.m[M.archived] : 0;
+    return { totalCount: r ? r.m[M.requests] - archivedCount : 0, archivedCount };
+  }
+
+  /**
+   * One-shot export, newest first, at most 50,000 rows. The returned array also carries (non-enumerable)
+   * `totalCount`, `truncated` and `archivedCount`. Use iterateExportEvents() for everything.
+   * Incremental mode (`incremental: true`, used by the client's offline cache) pages in
+   * (ingested_at, event_key) order from an exclusive cursor, so re-ingested (upserted) events are picked up again.
+   */
+  function exportEvents(filters = {}, limit = 10000, { incremental = false, since = 0, afterKey = "" } = {}) {
+    const { whereSql, params } = buildWhere(filters);
+    const lim = Math.min(MAX_EXPORT_ROWS, Math.max(1, Math.trunc(Number(limit)) || 10000));
+    if (incremental) {
+      const cursorSql = "(ingested_at > ? OR (ingested_at = ? AND event_key > ?))";
+      const where = whereSql ? `${whereSql} AND ${cursorSql}` : `WHERE ${cursorSql}`;
+      const sinceNum = Math.max(0, Math.floor(Number(since) || 0));
+      return db
+        .prepare(`
+          SELECT event_key, ingested_at, month_cst, message_id, ${EXPORT_COLUMNS}
+          FROM usage_events
+          ${where}
+          ORDER BY ingested_at ASC, event_key ASC
+          LIMIT ?
+        `)
+        .all(...params, sinceNum, sinceNum, String(afterKey || ""), lim);
+    }
+    const rows = db
+      .prepare(`SELECT ${EXPORT_COLUMNS} FROM usage_events ${whereSql} ORDER BY ts DESC, rowid DESC LIMIT ?`)
+      .all(...params, lim);
+    const { totalCount, archivedCount } = countExportEvents(filters);
+    for (const [key, value] of Object.entries({ totalCount, archivedCount, truncated: rows.length < totalCount })) {
+      Object.defineProperty(rows, key, { value });
+    }
+    return rows;
+  }
+
+  /**
+   * Stream every matching event, newest first, as pages of { rows, cursor } using a (ts, event_key) keyset cursor.
+   * Only one page is in memory at a time. Pass a page's `cursor` back as `after` to resume.
+   *
+   * By default all pages come from one read snapshot on a private connection, so concurrent ingests (which can
+   * move an event to a later ts) neither drop nor repeat rows. Finish, break out of, or return() the iterator
+   * promptly: an open snapshot keeps the WAL from being recycled.
+   */
+  function* iterateExportEvents(filters = {}, { batchSize = 2000, after = null, snapshot = true } = {}) {
+    const size = Math.min(20000, Math.max(1, Math.trunc(Number(batchSize)) || 2000));
+    const { whereSql, params, toTsIndex } = buildWhere(filters);
+    const toTs = params[toTsIndex];
+    const own = snapshot && dbPath !== ":memory:" && dbPath !== "";
+    const conn = own ? new DatabaseSync(dbPath, { readOnly: true }) : db;
+    try {
+      if (own) conn.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; BEGIN`);
+      const page = conn.prepare(`
+        SELECT event_key, ${EXPORT_COLUMNS} FROM usage_events
+        ${whereSql} AND (ts < ? OR event_key < ?)
+        ORDER BY ts DESC, event_key DESC LIMIT ?`);
+      let cursor = after ? { ts: Number(after.ts), event_key: String(after.event_key) } : { ts: toTs + 1, event_key: "" };
+      for (;;) {
+        // The cursor tightens the range's own upper bound, so each page is an index seek, not a rescan from the top.
+        params[toTsIndex] = Math.min(toTs, cursor.ts);
+        const rows = page.all(...params, cursor.ts, cursor.event_key, size);
+        if (!rows.length) return;
+        const last = rows[rows.length - 1];
+        cursor = { ts: last.ts, event_key: last.event_key };
+        yield { rows, cursor };
+        if (rows.length < size) return;
+      }
+    } finally {
+      if (own) conn.close();
+    }
+  }
+
+  /**
+   * Redacted per-event rows for the "Events" drilldown, newest first, keyset-paginated on
+   * (ts, rowid) so pages never overlap or skip rows even while new events arrive.
+   * Only statistics columns leave the database: no request/session/message ids, raw
+   * model strings, device ids or event keys.
+   */
+  function listEvents(filters = {}, { limit = EVENTS_DEFAULT_LIMIT, cursor = null } = {}) {
+    const { whereSql, params } = buildWhere(filters);
+    const lim = clampEventsLimit(limit);
+    const clauses = whereSql ? [whereSql.replace(/^WHERE /, "")] : [];
+    const args = [...params];
+    if (cursor) {
+      clauses.push("(ts < ? OR (ts = ? AND rowid < ?))");
+      args.push(cursor.ts, cursor.ts, cursor.id);
+    }
+    const rows = db
+      .prepare(`
+        SELECT
+          rowid AS rid, ts, day_cst, account_id, device_name, source_type, client, project,
+          canonical_model, provider,
+          input_tokens, output_tokens, cache_read_tokens,
+          cache_create_5m_tokens, cache_create_1h_tokens, thinking_tokens,
+          total_tokens, cost_usd
         FROM usage_events
-        ${whereSql}
-        ORDER BY ts DESC
+        ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
+        ORDER BY ts DESC, rowid DESC
         LIMIT ?
       `)
-      .all(...params, Math.min(50000, Math.max(1, Number(limit) || 10000)));
+      .all(...args, lim + 1);
+    const hasMore = rows.length > lim;
+    const page = rows.slice(0, lim).map(redactEventRow);
+    const last = hasMore ? rows[lim - 1] : null;
+    return {
+      rows: page,
+      hasMore,
+      nextCursor: last ? encodeEventCursor({ ts: Number(last.ts), id: Number(last.rid) }) : null,
+      limit: lim,
+    };
   }
 
   function upsertFleetQuota(q) {
@@ -1102,8 +1341,16 @@ export function openUsageDb(dbPath) {
     return getCursorStmt.get(filePath) || null;
   }
 
-  function setFileCursor(filePath, byteOffset, mtimeMs, sizeBytes) {
-    setCursorStmt.run(filePath, byteOffset, Math.floor(mtimeMs), sizeBytes, Date.now());
+  function setFileCursor(filePath, byteOffset, mtimeMs, sizeBytes, identity = {}) {
+    setCursorStmt.run(
+      filePath,
+      byteOffset,
+      Math.floor(mtimeMs),
+      sizeBytes,
+      Date.now(),
+      String(identity.fileId || ""),
+      String(identity.headSig || ""),
+    );
   }
 
   return {
@@ -1114,6 +1361,7 @@ export function openUsageDb(dbPath) {
     getBreakdown,
     getTimeseries,
     getTimeseriesByProvider,
+    getHourlyByProvider,
     getFilterOptions,
     getFleetQuotas,
     getAllQuotas,
@@ -1121,9 +1369,83 @@ export function openUsageDb(dbPath) {
     touchAccountQuota,
     listAccountQuotas,
     exportEvents,
+    countExportEvents,
+    iterateExportEvents,
+    listEvents,
+    verifyRollupIntegrity: (opts) => verifyRollups(db, opts),
+    rebuildRollups: () => inTransaction(db, () => rebuildLocked(db)),
     upsertFleetQuota,
     getFileCursor,
     setFileCursor,
     close: () => db.close(),
+  };
+}
+
+// ---------- Events stream (redacted, cursor-paginated) ----------
+
+export const EVENTS_DEFAULT_LIMIT = 50;
+export const EVENTS_MAX_LIMIT = 200;
+
+/** Fields an events row may carry. Anything else (ids, raw strings, content) never leaves the DB. */
+export const EVENT_FIELDS = Object.freeze([
+  "id", "ts", "day_cst", "account_id", "device_name", "source_type", "client", "project", "model", "provider",
+  "input_tokens", "output_tokens", "cache_read_tokens", "cache_create_5m_tokens", "cache_create_1h_tokens",
+  "cache_write_tokens", "thinking_tokens", "total_tokens", "cost_usd", "cache_hit_rate_pct",
+]);
+
+export function clampEventsLimit(v) {
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n) || n <= 0) return EVENTS_DEFAULT_LIMIT;
+  return Math.min(EVENTS_MAX_LIMIT, n);
+}
+
+/** Opaque cursor: base64url("v1:<ts>:<rowid>"). */
+export function encodeEventCursor({ ts, id }) {
+  return Buffer.from(`v1:${Math.trunc(ts)}:${Math.trunc(id)}`, "utf8").toString("base64url");
+}
+
+/** Decode a cursor; returns null for anything malformed (callers restart from the newest row). */
+export function decodeEventCursor(str) {
+  const s = String(str ?? "");
+  if (!s || s.length > 64 || !/^[A-Za-z0-9_-]+$/.test(s)) return null;
+  let raw;
+  try {
+    raw = Buffer.from(s, "base64url").toString("utf8");
+  } catch {
+    return null;
+  }
+  const m = /^v1:(\d{1,16}):(\d{1,16})$/.exec(raw);
+  if (!m) return null;
+  const ts = Number(m[1]);
+  const id = Number(m[2]);
+  if (!Number.isSafeInteger(ts) || !Number.isSafeInteger(id) || id <= 0) return null;
+  return { ts, id };
+}
+
+function redactEventRow(r) {
+  const n = (v) => Number(v) || 0;
+  const cacheWrite = n(r.cache_create_5m_tokens) + n(r.cache_create_1h_tokens);
+  const inputSide = n(r.input_tokens) + n(r.cache_read_tokens) + cacheWrite;
+  return {
+    id: `e${n(r.rid)}`,
+    ts: n(r.ts),
+    day_cst: String(r.day_cst || ""),
+    account_id: String(r.account_id || ""),
+    device_name: String(r.device_name || ""),
+    source_type: String(r.source_type || ""),
+    client: String(r.client || ""),
+    project: String(r.project || ""),
+    model: String(r.canonical_model || ""),
+    provider: String(r.provider || ""),
+    input_tokens: n(r.input_tokens),
+    output_tokens: n(r.output_tokens),
+    cache_read_tokens: n(r.cache_read_tokens),
+    cache_create_5m_tokens: n(r.cache_create_5m_tokens),
+    cache_create_1h_tokens: n(r.cache_create_1h_tokens),
+    cache_write_tokens: cacheWrite,
+    thinking_tokens: n(r.thinking_tokens),
+    total_tokens: n(r.total_tokens),
+    cost_usd: Math.round(n(r.cost_usd) * 1e6) / 1e6,
+    cache_hit_rate_pct: inputSide > 0 ? Math.round((n(r.cache_read_tokens) / inputSide) * 1000) / 10 : 0,
   };
 }

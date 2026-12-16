@@ -1,0 +1,7052 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "UsageHub API",
+    "version": "1.0.0",
+    "description": "Cross-device, multi-account AI usage aggregation hub. All JSON errors use the `Error` envelope. Responses carry `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and a CSP. Rate limits are keyed on the client IP (see TRUST_PROXY).",
+    "license": {
+      "name": "Proprietary"
+    }
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "name": "meta"
+    },
+    {
+      "name": "auth"
+    },
+    {
+      "name": "ingest"
+    },
+    {
+      "name": "dashboard"
+    },
+    {
+      "name": "quotas"
+    },
+    {
+      "name": "export"
+    },
+    {
+      "name": "admin"
+    },
+    {
+      "name": "observability"
+    },
+    {
+      "name": "ui"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    },
+    {
+      "usageToken": []
+    },
+    {
+      "sessionCookie": []
+    }
+  ],
+  "paths": {
+    "/api/v1/events/stream": {
+      "get": {
+        "operationId": "eventsStream",
+        "summary": "Live data-version change stream (SSE)",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Server-Sent Events stream of **redacted** data-version signals (no usage data).\nFrames: `retry: 3000`, then `event: hello` (SseHello), `event: version` (SseVersion; coalesced ~100 ms after writes),\nheartbeat comments `: ping <ts>` every SSE_HEARTBEAT_MS (default 15 s), and `event: shutdown` before graceful close.\nLimits: SSE_MAX_CLIENTS (64) global, SSE_MAX_PER_IP (8); slow consumers (>256 KiB buffered) are dropped.\nClients should refetch (with If-None-Match) when a version changes.",
+        "responses": {
+          "200": {
+            "description": "text/event-stream",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "summary": "Liveness",
+        "tags": [
+          "meta"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Liveness (alias of /healthz)",
+        "tags": [
+          "meta"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "summary": "This document",
+        "tags": [
+          "meta"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "openapi",
+                    "paths"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/auth/status": {
+      "get": {
+        "operationId": "authStatus",
+        "summary": "Is the caller authenticated?",
+        "tags": [
+          "auth"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthStatus"
+                }
+              }
+            }
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "operationId": "login",
+        "summary": "Exchange the dashboard token for an HttpOnly session cookie",
+        "tags": [
+          "auth"
+        ],
+        "security": [],
+        "description": "Rate limit 15 attempts / 5 min per client. Sets `cuh_session` (HttpOnly; SameSite=Lax; Secure per COOKIE_SECURE).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginResponse"
+                }
+              }
+            },
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "Clear the session cookie",
+        "tags": [
+          "auth"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkOnly"
+                }
+              }
+            },
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/api/v1/ingest": {
+      "post": {
+        "operationId": "ingestEvents",
+        "summary": "Ingest usage events",
+        "tags": [
+          "ingest"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          }
+        ],
+        "description": "Rate limit 180/min per client. Body cap 4 MiB. Max 5000 events per batch.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/events/ingest": {
+      "post": {
+        "operationId": "ingestEventsAlias",
+        "summary": "Ingest usage events (alias of /api/v1/ingest)",
+        "tags": [
+          "ingest"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          }
+        ],
+        "description": "Rate limit 180/min per client. Body cap 4 MiB. Max 5000 events per batch.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/quotas/ingest": {
+      "post": {
+        "operationId": "ingestQuotas",
+        "summary": "Ingest sanitized account quota snapshots",
+        "tags": [
+          "quotas"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          }
+        ],
+        "description": "Rate limit 120/min per client. Body cap 1 MiB. Max 500 records.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuotaIngestRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaIngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/dashboard": {
+      "get": {
+        "operationId": "dashboard",
+        "summary": "Full dashboard payload",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "week",
+                "month"
+              ]
+            },
+            "description": "Unknown values fall back to day grouping."
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/dashboard": {
+      "get": {
+        "operationId": "dashboardAlias",
+        "summary": "Full dashboard payload (alias)",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "week",
+                "month"
+              ]
+            },
+            "description": "Unknown values fall back to day grouping."
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/providers": {
+      "get": {
+        "operationId": "providers",
+        "summary": "Per-provider summary",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvidersResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/providers": {
+      "get": {
+        "operationId": "providersAlias",
+        "summary": "Per-provider summary",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvidersResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/summary": {
+      "get": {
+        "operationId": "summary",
+        "summary": "Totals for the filter",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SummaryResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/breakdown": {
+      "get": {
+        "operationId": "breakdown",
+        "summary": "Grouped totals (top 200)",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "account",
+                "device",
+                "project",
+                "model",
+                "client",
+                "day",
+                "month",
+                "provider"
+              ],
+              "default": "account"
+            },
+            "description": "Unknown values group by account."
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BreakdownResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/timeseries": {
+      "get": {
+        "operationId": "timeseries",
+        "summary": "Bucketed time series",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "week",
+                "month"
+              ]
+            },
+            "description": "Unknown values fall back to day grouping."
+          },
+          {
+            "name": "groupBy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "provider"
+              ]
+            }
+          },
+          {
+            "name": "splitProvider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimeseriesResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/devices": {
+      "get": {
+        "operationId": "devices",
+        "summary": "Per-device totals and registered devices",
+        "tags": [
+          "dashboard"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicesResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/quotas": {
+      "get": {
+        "operationId": "quotas",
+        "summary": "All callable accounts with live quota state",
+        "tags": [
+          "quotas"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotasResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "parameters": [
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ]
+      }
+    },
+    "/api/v1/quotas/refresh": {
+      "post": {
+        "operationId": "refreshQuotas",
+        "summary": "Fan out to the refresh bridges, then return fresh quotas",
+        "tags": [
+          "quotas"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Concurrent calls share one in-flight refresh (singleflight, `coalesced: true`); calls within QUOTA_REFRESH_MIN_INTERVAL_MS return the cached result (`debounced: true`) unless force. Bridge failures never fail the request: `partial: true` and per-source status. Rate limit 20/min per client. Body cap 16 KiB (malformed JSON tolerated).",
+        "parameters": [
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefreshResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/rescan": {
+      "post": {
+        "operationId": "rescan",
+        "summary": "Rescan the host fleet directories",
+        "tags": [
+          "quotas"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RescanRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RescanResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/sync-fleet": {
+      "post": {
+        "operationId": "syncFleet",
+        "summary": "Alias of /api/v1/rescan",
+        "tags": [
+          "quotas"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RescanRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RescanResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/onboarding": {
+      "get": {
+        "operationId": "onboarding",
+        "summary": "Client install command (token masked)",
+        "tags": [
+          "meta"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OnboardingResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/export.json": {
+      "get": {
+        "operationId": "exportJson",
+        "summary": "Raw events as JSON attachment (credential patterns redacted)",
+        "tags": [
+          "export"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50000,
+              "default": 10000
+            },
+            "description": "Clamped to 1..50000; invalid -> default."
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportJsonResponse"
+                }
+              }
+            },
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/export.csv": {
+      "get": {
+        "operationId": "exportCsv",
+        "summary": "Raw events as RFC 4180 CSV (formula-injection safe)",
+        "tags": [
+          "export"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Cells beginning with = + - @ TAB CR (or fullwidth variants) are prefixed with ' and quoted. Header row is fixed.",
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50000,
+              "default": 20000
+            },
+            "description": "Clamped to 1..50000; invalid -> default."
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            },
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "day_cst,ts,account_id,device_name,source_type,client,project,canonical_model,raw_model,provider,input_tokens,output_tokens,cache_read_tokens,cache_create_5m_tokens,cache_create_1h_tokens,thinking_tokens,total_tokens,cost_usd,request_id,session_id\n"
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/tokens": {
+      "get": {
+        "operationId": "listTokens",
+        "summary": "List API tokens (never hashes or plaintext)",
+        "tags": [
+          "admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin).",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createToken",
+        "summary": "Create a role-scoped API token; the plaintext is returned exactly once",
+        "tags": [
+          "admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin). Only SHA-256(token) and the public prefix are stored. Default expiry 90 days (`expires_in_days: 0` = never). Scopes apply to read/ingest tokens only. At most 500 active tokens.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenCreateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/tokens/{id}": {
+      "delete": {
+        "operationId": "revokeToken",
+        "summary": "Revoke a token (immediate; also ends sessions opened with it). Idempotent.",
+        "tags": [
+          "admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin).",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenRevokeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/audit": {
+      "get": {
+        "operationId": "auditQuery",
+        "summary": "Query the append-only audit log (newest first, keyset pagination)",
+        "tags": [
+          "admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin). Records auth-failure bursts, rejected revoked/expired tokens, 403s, logins, token lifecycle, quota refresh, rescans, exports and webhook changes. Never contains secrets.",
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact action, or a prefix ending in `*` (e.g. `token.*`)."
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "epoch ms"
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Return ids below this (from next_before)."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditQueryResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/audit/verify": {
+      "get": {
+        "operationId": "auditVerify",
+        "summary": "Recompute the HMAC hash chain over the whole audit log",
+        "tags": [
+          "admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin).",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditVerifyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "metrics",
+        "summary": "OpenMetrics 1.0 exposition (Prometheus scrape target)",
+        "tags": [
+          "observability"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Requires role `read` or `admin`. Bounded cardinality: `route` is a route template (unknown paths -> `unmatched`), methods/statuses come from fixed sets, and a hard series cap folds the rest into `overflow`. Families: usagehub_http_requests_total, usagehub_http_request_duration_seconds (histogram), cache hits/misses/coalesced/evictions, read-pool workers/busy/queued/tasks/crashes/restarts, SSE clients/connections, SQLite db/WAL bytes, event-loop lag, auth failures, API tokens, audit rows, process memory.",
+        "responses": {
+          "200": {
+            "description": "OpenMetrics text, terminated by `# EOF`",
+            "content": {
+              "application/openmetrics-text": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics": {
+      "get": {
+        "operationId": "diagnostics",
+        "summary": "Event-loop lag percentiles, memory profile and component health",
+        "tags": [
+          "observability"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "description": "Requires role `read` or `admin`. Event-loop lag = monitorEventLoopDelay sample minus its resolution; `current` is the open window (EVENT_LOOP_WINDOW_MS, default 60 s), `previous` the last closed one.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiagnosticsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/plugin/{name}": {
+      "get": {
+        "operationId": "pluginFile",
+        "summary": "Download a whitelisted plugin file",
+        "tags": [
+          "meta"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "plugin.json",
+                "hooks.json",
+                "SKILL.md",
+                "usage-reporter.mjs",
+                "hook-sync.mjs"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              },
+              "application/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/pricing": {
+      "get": {
+        "operationId": "pricing",
+        "summary": "Public pricing catalog and exact per-model billing rates for what-if simulation",
+        "tags": [
+          "analytics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "models",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated model@provider pairs (at most 200)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PricingResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "listEvents",
+        "summary": "Redacted per-event drilldown stream with keyset cursor pagination",
+        "tags": [
+          "analytics"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "required": false,
+            "name": "range",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "today",
+                "7d",
+                "30d",
+                "90d",
+                "month",
+                "all",
+                "custom"
+              ]
+            },
+            "description": "Unknown values behave like `all`. Default `30d` (`today` for dashboard)."
+          },
+          {
+            "required": false,
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "description": "With range=custom (CST day)."
+          },
+          {
+            "required": false,
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          },
+          {
+            "required": false,
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "device",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "project",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "model",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "provider",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Provider key or alias; `all` = no filter."
+          },
+          {
+            "required": false,
+            "name": "client",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "required": false,
+            "name": "includeSynthetic",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque base64url keyset cursor from previous page."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "ETag from a previous response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventsResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/install.sh": {
+      "get": {
+        "operationId": "installScript",
+        "summary": "Public client installer (no secrets)",
+        "tags": [
+          "meta"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Shell script",
+            "content": {
+              "text/x-shellscript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/install.ps1": {
+      "get": {
+        "operationId": "installScriptWindows",
+        "summary": "Public Windows PowerShell client installer (no secrets)",
+        "tags": [
+          "meta"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "PowerShell script",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/": {
+      "get": {
+        "operationId": "ui",
+        "summary": "Dashboard HTML shell (strict nonce CSP)",
+        "tags": [
+          "ui"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "HTML",
+            "headers": {
+              "Content-Security-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ui/{asset}": {
+      "get": {
+        "operationId": "uiAsset",
+        "summary": "Static UI asset under src/ui (traversal-safe)",
+        "tags": [
+          "ui"
+        ],
+        "security": [],
+        "parameters": [
+          {
+            "name": "asset",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Asset"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "INGEST_TOKEN / DASHBOARD_TOKEN (legacy, role admin unless INGEST_TOKEN_ROLE=ingest; constant-time compared) or a role-scoped `cuh_<id>_<secret>` API token (read | ingest | admin)."
+      },
+      "usageToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Usage-Token"
+      },
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "cuh_session",
+        "description": "HMAC-signed session from /api/auth/login (dashboard routes only). Sessions opened with an API token carry its role and end when it is revoked or expires."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Malformed JSON, non-object body, batch over limit, or invalid request target.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing, invalid, expired or revoked credentials (`unauthorized` / `invalid_token`). The precise reason is audited, never disclosed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Authenticated but not allowed (RBAC least privilege). Codes: `forbidden` (role lacks the permission), `scope_violation` (outside allowed_devices / allowed_providers), `scope_filter_required` (several values in scope: pick one with ?provider= / ?device=), `scope_not_supported` (endpoint cannot be scoped).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Resource limit reached (`too_many_tokens`, `too_many_webhooks`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "Known route, wrong method. `Allow` lists the permitted method.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "headers": {
+          "Allow": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "Body exceeds the route limit; the connection is closed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Per-client rate limit (`rate_limited` / `too_many_attempts`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Unknown route or asset (`not_found`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "Transient overload; retry after `Retry-After` seconds. Codes: `database_busy` (SQLite lock beyond busy_timeout), `server_busy` (read-worker queue full), `query_timeout`, `worker_crashed` (worker auto-restarts), `shutting_down`, `too_many_streams` (SSE limit).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "NotModified": {
+        "description": "If-None-Match matched the current ETag: no body. ETags change on every write that affects the resource (data version) and are never reused across restarts.",
+        "headers": {
+          "ETag": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected failure (`internal_error`); details are never returned.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "error": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "Machine-readable code or redacted message. Never contains stack traces or credentials."
+          }
+        },
+        "required": [
+          "ok",
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Uniform error envelope for every non-2xx JSON response."
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "ts": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "ts"
+        ],
+        "additionalProperties": false
+      },
+      "AuthStatus": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "authenticated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "authenticated"
+        ],
+        "additionalProperties": false
+      },
+      "LoginRequest": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "additionalProperties": true
+      },
+      "LoginResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "authenticated": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok",
+          "authenticated"
+        ],
+        "additionalProperties": false
+      },
+      "OkOnly": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      },
+      "FiltersApplied": {
+        "type": "object",
+        "properties": {
+          "range": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "client": {
+            "type": "string"
+          },
+          "excludeSynthetic": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "range",
+          "from",
+          "to",
+          "account",
+          "device",
+          "project",
+          "model",
+          "provider",
+          "client",
+          "excludeSynthetic"
+        ],
+        "additionalProperties": false
+      },
+      "Summary": {
+        "type": "object",
+        "properties": {
+          "requests": {
+            "type": "integer"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_create_5m_tokens": {
+            "type": "integer"
+          },
+          "cache_create_1h_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "thinking_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cost_cny": {
+            "type": "number"
+          },
+          "cache_hit_rate_pct": {
+            "type": "number"
+          },
+          "active_accounts": {
+            "type": "integer"
+          },
+          "active_devices": {
+            "type": "integer"
+          },
+          "active_projects": {
+            "type": "integer"
+          },
+          "active_models": {
+            "type": "integer"
+          },
+          "active_providers": {
+            "type": "integer"
+          },
+          "active_clients": {
+            "type": "integer"
+          },
+          "first_ts": {
+            "type": "integer"
+          },
+          "last_ts": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requests",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_create_5m_tokens",
+          "cache_create_1h_tokens",
+          "cache_write_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cost_usd",
+          "cost_cny",
+          "cache_hit_rate_pct",
+          "active_accounts",
+          "active_devices",
+          "active_projects",
+          "active_models",
+          "active_providers",
+          "active_clients",
+          "first_ts",
+          "last_ts"
+        ],
+        "additionalProperties": false
+      },
+      "AccountQuotaBrief": {
+        "type": "object",
+        "properties": {
+          "env_name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "plan_type": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "cooldown",
+              "metered",
+              "pending",
+              "error"
+            ]
+          },
+          "five_hour_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "five_hour_resets_at": {
+            "type": "integer"
+          },
+          "seven_day_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "seven_day_resets_at": {
+            "type": "integer"
+          },
+          "monthly_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "monthly_resets_at": {
+            "type": "integer"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaBucket"
+            }
+          },
+          "updated_at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "env_name",
+          "provider",
+          "plan_type",
+          "state",
+          "five_hour_pct",
+          "five_hour_resets_at",
+          "seven_day_pct",
+          "seven_day_resets_at",
+          "monthly_pct",
+          "monthly_resets_at",
+          "buckets",
+          "updated_at"
+        ],
+        "additionalProperties": true
+      },
+      "BreakdownRow": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "thinking_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cost_cny": {
+            "type": "number"
+          },
+          "cache_create_5m_tokens": {
+            "type": "integer"
+          },
+          "cache_create_1h_tokens": {
+            "type": "integer"
+          },
+          "token_share_pct": {
+            "type": "number"
+          },
+          "cost_share_pct": {
+            "type": "number"
+          },
+          "devices_count": {
+            "type": "integer"
+          },
+          "accounts_count": {
+            "type": "integer"
+          },
+          "models_count": {
+            "type": "integer"
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "last_ts": {
+            "type": "integer"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "pricing_match": {
+            "type": "string"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/AccountQuotaBrief"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "requests",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cost_usd",
+          "cost_cny",
+          "cache_create_5m_tokens",
+          "cache_create_1h_tokens",
+          "token_share_pct",
+          "cost_share_pct",
+          "devices_count",
+          "accounts_count",
+          "models_count",
+          "providers",
+          "last_ts"
+        ],
+        "additionalProperties": false
+      },
+      "ProviderRow": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "thinking_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cost_cny": {
+            "type": "number"
+          },
+          "cache_create_5m_tokens": {
+            "type": "integer"
+          },
+          "cache_create_1h_tokens": {
+            "type": "integer"
+          },
+          "token_share_pct": {
+            "type": "number"
+          },
+          "cost_share_pct": {
+            "type": "number"
+          },
+          "cache_hit_rate_pct": {
+            "type": "number"
+          },
+          "accounts_count": {
+            "type": "integer"
+          },
+          "devices_count": {
+            "type": "integer"
+          },
+          "models_count": {
+            "type": "integer"
+          },
+          "projects_count": {
+            "type": "integer"
+          },
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "last_ts": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "provider",
+          "key",
+          "label",
+          "requests",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cost_usd",
+          "cost_cny",
+          "cache_create_5m_tokens",
+          "cache_create_1h_tokens",
+          "token_share_pct",
+          "cost_share_pct",
+          "cache_hit_rate_pct",
+          "accounts_count",
+          "devices_count",
+          "models_count",
+          "projects_count",
+          "clients",
+          "last_ts"
+        ],
+        "additionalProperties": false
+      },
+      "TimeseriesRow": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "thinking_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cost_cny": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "bucket",
+          "requests",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cost_usd",
+          "cost_cny"
+        ],
+        "additionalProperties": false
+      },
+      "TimeseriesProviderRow": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cost_cny": {
+            "type": "number"
+          },
+          "providers": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderBucket"
+            }
+          }
+        },
+        "required": [
+          "bucket",
+          "requests",
+          "total_tokens",
+          "cost_usd",
+          "cost_cny",
+          "providers"
+        ],
+        "additionalProperties": false
+      },
+      "HourlyProviderRow": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "hour": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cost_cny": {
+            "type": "number"
+          },
+          "providers": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderBucket"
+            }
+          }
+        },
+        "required": [
+          "bucket",
+          "hour",
+          "requests",
+          "total_tokens",
+          "cost_usd",
+          "cost_cny",
+          "providers"
+        ],
+        "additionalProperties": false
+      },
+      "ForecastBucket": {
+        "type": "object",
+        "properties": {
+          "cost_usd": {
+            "type": "number"
+          },
+          "elapsed_ms": {
+            "type": "integer"
+          },
+          "period_ms": {
+            "type": "integer"
+          },
+          "byProvider": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "provider": {
+                  "type": "string"
+                },
+                "cost_usd": {
+                  "type": "number"
+                },
+                "total_tokens": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "provider",
+                "cost_usd",
+                "total_tokens"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "cost_usd",
+          "elapsed_ms",
+          "period_ms",
+          "byProvider"
+        ],
+        "additionalProperties": false
+      },
+      "ForecastBlock": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "$ref": "#/components/schemas/ForecastBucket"
+          },
+          "month": {
+            "$ref": "#/components/schemas/ForecastBucket"
+          }
+        },
+        "required": [
+          "day",
+          "month"
+        ],
+        "additionalProperties": false
+      },
+      "ComparisonBlock": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "labelKey": {
+            "type": "string"
+          },
+          "labelN": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fromTs": {
+            "type": "integer"
+          },
+          "toTs": {
+            "type": "integer"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          }
+        },
+        "required": [
+          "label",
+          "labelKey",
+          "labelN",
+          "fromTs",
+          "toTs",
+          "summary"
+        ],
+        "additionalProperties": false
+      },
+      "PricingEntry": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "display": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "input": {
+            "type": "number"
+          },
+          "output": {
+            "type": "number"
+          },
+          "cacheRead": {
+            "type": "number"
+          },
+          "cacheWrite5m": {
+            "type": "number"
+          },
+          "cacheWrite1h": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "display",
+          "provider",
+          "input",
+          "output",
+          "cacheRead",
+          "cacheWrite5m",
+          "cacheWrite1h"
+        ],
+        "additionalProperties": false
+      },
+      "PricingLookup": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "canonical": {
+            "type": "string"
+          },
+          "display": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "isFallback": {
+            "type": "boolean"
+          },
+          "matchedBy": {
+            "type": "string"
+          },
+          "input": {
+            "type": "number"
+          },
+          "output": {
+            "type": "number"
+          },
+          "cacheRead": {
+            "type": "number"
+          },
+          "cacheWrite5m": {
+            "type": "number"
+          },
+          "cacheWrite1h": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "canonical",
+          "display",
+          "provider",
+          "isFallback",
+          "matchedBy",
+          "input",
+          "output",
+          "cacheRead",
+          "cacheWrite5m",
+          "cacheWrite1h"
+        ],
+        "additionalProperties": false
+      },
+      "PricingResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "unit": {
+            "type": "string",
+            "const": "usd_per_1m_tokens"
+          },
+          "usdToCny": {
+            "type": "number"
+          },
+          "catalog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PricingEntry"
+            }
+          },
+          "models": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PricingLookup"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "unit",
+          "usdToCny",
+          "catalog",
+          "models"
+        ],
+        "additionalProperties": false
+      },
+      "RedactedEventRow": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "ts": {
+            "type": "integer"
+          },
+          "day_cst": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "source_type": {
+            "type": "string"
+          },
+          "client": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_create_5m_tokens": {
+            "type": "integer"
+          },
+          "cache_create_1h_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "thinking_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cache_hit_rate_pct": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "ts",
+          "day_cst",
+          "account_id",
+          "device_name",
+          "source_type",
+          "client",
+          "project",
+          "model",
+          "provider",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_create_5m_tokens",
+          "cache_create_1h_tokens",
+          "cache_write_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cost_usd",
+          "cache_hit_rate_pct"
+        ],
+        "additionalProperties": false
+      },
+      "EventsResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "filtersApplied": {
+            "type": "object",
+            "properties": {
+              "range": {
+                "type": "string"
+              },
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "client": {
+                "type": "string"
+              },
+              "account": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "range",
+              "from",
+              "to",
+              "provider",
+              "client",
+              "account",
+              "model",
+              "project"
+            ],
+            "additionalProperties": false
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RedactedEventRow"
+            }
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "cursorReset": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "filtersApplied",
+          "rows",
+          "hasMore",
+          "nextCursor",
+          "limit",
+          "cursorReset"
+        ],
+        "additionalProperties": false
+      },
+      "ProviderBucket": {
+        "type": "object",
+        "properties": {
+          "requests": {
+            "type": "integer"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "thinking_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "cost_cny": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "requests",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cost_usd",
+          "cost_cny"
+        ],
+        "additionalProperties": false
+      },
+      "RegisteredDevice": {
+        "type": "object",
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "source_type": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "last_seen_at": {
+            "type": "integer"
+          },
+          "total_batches": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device_id",
+          "device_name",
+          "source_type",
+          "platform",
+          "last_seen_at",
+          "total_batches"
+        ],
+        "additionalProperties": false
+      },
+      "FilterOptions": {
+        "type": "object",
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "device_id": {
+                  "type": "string"
+                },
+                "device_name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source_type": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "last_ts": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "device_id",
+                "device_name",
+                "source_type",
+                "last_ts"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "registeredDevices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegisteredDevice"
+            }
+          }
+        },
+        "required": [
+          "accounts",
+          "devices",
+          "projects",
+          "models",
+          "providers",
+          "clients",
+          "registeredDevices"
+        ],
+        "additionalProperties": false
+      },
+      "QuotaBucket": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "resets_at": {
+            "type": "integer"
+          },
+          "window_minutes": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "label",
+          "pct",
+          "resets_at",
+          "window_minutes"
+        ],
+        "additionalProperties": false
+      },
+      "QuotaCredits": {
+        "type": "object",
+        "properties": {
+          "available_count": {
+            "type": "integer"
+          },
+          "total_earned_count": {
+            "type": "integer"
+          },
+          "next_expires_at": {
+            "type": "integer"
+          },
+          "prepaid_balance": {
+            "type": "number"
+          },
+          "currency": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "QuotaAccount": {
+        "type": "object",
+        "properties": {
+          "quota_key": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "group_label": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "account_label": {
+            "type": "string"
+          },
+          "node_name": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "plan_type": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "metered",
+              "pending",
+              "error",
+              "unavailable",
+              "cooldown"
+            ]
+          },
+          "five_hour_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "five_hour_resets_at": {
+            "type": "integer"
+          },
+          "seven_day_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "seven_day_resets_at": {
+            "type": "integer"
+          },
+          "monthly_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "monthly_resets_at": {
+            "type": "integer"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaBucket"
+            }
+          },
+          "credits": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaCredits"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cooldown_until": {
+            "type": "integer"
+          },
+          "cooldown_reason": {
+            "type": "string"
+          },
+          "error_message": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "type": "integer"
+          },
+          "group_key": {
+            "type": "string",
+            "enum": [
+              "us_fleet",
+              "gemini",
+              "codex",
+              "claude",
+              "other"
+            ]
+          },
+          "peak_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "cooldown",
+              "metered",
+              "pending",
+              "error"
+            ]
+          },
+          "callable": {
+            "type": "boolean"
+          },
+          "today_cost_usd": {
+            "type": "number"
+          },
+          "today_cost_cny": {
+            "type": "number"
+          },
+          "today_requests": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "quota_key",
+          "provider",
+          "source",
+          "group_label",
+          "account_id",
+          "account_label",
+          "node_name",
+          "device_id",
+          "plan_type",
+          "status",
+          "five_hour_pct",
+          "five_hour_resets_at",
+          "seven_day_pct",
+          "seven_day_resets_at",
+          "monthly_pct",
+          "monthly_resets_at",
+          "buckets",
+          "credits",
+          "aliases",
+          "cooldown_until",
+          "cooldown_reason",
+          "error_message",
+          "updated_at_ms",
+          "group_key",
+          "peak_pct",
+          "stale",
+          "state",
+          "callable",
+          "today_cost_usd",
+          "today_cost_cny",
+          "today_requests"
+        ],
+        "additionalProperties": false
+      },
+      "QuotaSummary": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer"
+          },
+          "available": {
+            "type": "integer"
+          },
+          "ok": {
+            "type": "integer"
+          },
+          "warn": {
+            "type": "integer"
+          },
+          "cooldown": {
+            "type": "integer"
+          },
+          "metered": {
+            "type": "integer"
+          },
+          "pending": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "integer"
+          },
+          "fleet_nodes": {
+            "type": "integer"
+          },
+          "local_accounts": {
+            "type": "integer"
+          },
+          "last_refreshed_ms": {
+            "type": "integer"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                },
+                "available": {
+                  "type": "integer"
+                },
+                "last_updated_ms": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "count",
+                "available",
+                "last_updated_ms"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "last_bridge_refresh": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "available",
+          "ok",
+          "warn",
+          "cooldown",
+          "metered",
+          "pending",
+          "error",
+          "fleet_nodes",
+          "local_accounts",
+          "last_refreshed_ms",
+          "groups",
+          "last_bridge_refresh"
+        ],
+        "additionalProperties": false
+      },
+      "FleetQuota": {
+        "type": "object",
+        "properties": {
+          "instance": {
+            "type": "string"
+          },
+          "env_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "five_hour_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "five_hour_resets_at": {
+            "type": "integer"
+          },
+          "five_hour_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seven_day_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "seven_day_resets_at": {
+            "type": "integer"
+          },
+          "seven_day_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instance",
+          "env_name",
+          "account_id",
+          "five_hour_pct",
+          "five_hour_resets_at",
+          "five_hour_status",
+          "seven_day_pct",
+          "seven_day_resets_at",
+          "seven_day_status",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "FleetSyncReport": {
+        "description": "Result of the last host fleet scan; `skipped` when no FLEET_INSTANCES_DIR, `error` (redacted) on failure.",
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "skipped": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": "string"
+              },
+              "instances_scanned": {
+                "type": "integer"
+              },
+              "files_scanned": {
+                "type": "integer"
+              },
+              "events_ingested": {
+                "type": "integer"
+              },
+              "quotas_updated": {
+                "type": "integer"
+              },
+              "nodes_discovered": {
+                "type": "integer"
+              },
+              "ran_at": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true
+          }
+        ]
+      },
+      "RefreshSource": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(fleet|local(-\\d+)?)$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fleet",
+              "local"
+            ]
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "",
+              "unix",
+              "http"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "Redacted target: scheme://host/path or unix:<basename>; never userinfo or query."
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "refreshed",
+              "unauthorized",
+              "error",
+              "timeout",
+              "offline",
+              "not_configured"
+            ]
+          },
+          "http_status": {
+            "type": "integer"
+          },
+          "accounts": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "debounced": {
+            "type": "boolean"
+          },
+          "coalesced": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          },
+          "ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "transport",
+          "target",
+          "ok",
+          "status",
+          "accounts",
+          "error",
+          "ms"
+        ],
+        "additionalProperties": false
+      },
+      "QuotasResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "quotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetQuota"
+            }
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaAccount"
+            }
+          },
+          "allQuotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaAccount"
+            }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/QuotaSummary"
+          },
+          "fleetQuotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetQuota"
+            }
+          },
+          "serverTime": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "quotas",
+          "accounts",
+          "allQuotas",
+          "summary",
+          "fleetQuotas",
+          "serverTime"
+        ],
+        "additionalProperties": false
+      },
+      "RefreshResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "refreshedAt": {
+            "type": "integer"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RefreshSource"
+            }
+          },
+          "rescan": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "ok"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "error"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "debounced": {
+            "const": true
+          },
+          "coalesced": {
+            "const": true
+          },
+          "error": {
+            "type": "string"
+          },
+          "quotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetQuota"
+            }
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaAccount"
+            }
+          },
+          "allQuotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaAccount"
+            }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/QuotaSummary"
+          },
+          "fleetQuotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetQuota"
+            }
+          },
+          "serverTime": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "refreshedAt",
+          "partial",
+          "sources",
+          "quotas",
+          "accounts",
+          "allQuotas",
+          "summary",
+          "fleetQuotas",
+          "serverTime"
+        ],
+        "additionalProperties": false
+      },
+      "DashboardResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "filtersApplied": {
+            "$ref": "#/components/schemas/FiltersApplied"
+          },
+          "usdToCny": {
+            "type": "number"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          },
+          "timeseries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimeseriesRow"
+            }
+          },
+          "timeseriesByProvider": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimeseriesProviderRow"
+            }
+          },
+          "hourlyByProvider": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/HourlyProviderRow"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "byProvider": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderRow"
+            }
+          },
+          "byClient": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownRow"
+            }
+          },
+          "byAccount": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownRow"
+            }
+          },
+          "byDevice": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownRow"
+            }
+          },
+          "byProject": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownRow"
+            }
+          },
+          "byModel": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownRow"
+            }
+          },
+          "byDay": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownRow"
+            }
+          },
+          "filterOptions": {
+            "$ref": "#/components/schemas/FilterOptions"
+          },
+          "quotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetQuota"
+            }
+          },
+          "fleetQuotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetQuota"
+            }
+          },
+          "allQuotas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaAccount"
+            }
+          },
+          "quotaSummary": {
+            "$ref": "#/components/schemas/QuotaSummary"
+          },
+          "lastFleetSync": {
+            "$ref": "#/components/schemas/FleetSyncReport"
+          },
+          "forecast": {
+            "$ref": "#/components/schemas/ForecastBlock"
+          },
+          "comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ComparisonBlock"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "serverTime": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "filtersApplied",
+          "usdToCny",
+          "summary",
+          "timeseries",
+          "timeseriesByProvider",
+          "hourlyByProvider",
+          "byProvider",
+          "byClient",
+          "byAccount",
+          "byDevice",
+          "byProject",
+          "byModel",
+          "byDay",
+          "filterOptions",
+          "quotas",
+          "fleetQuotas",
+          "allQuotas",
+          "quotaSummary",
+          "lastFleetSync",
+          "forecast",
+          "serverTime"
+        ],
+        "additionalProperties": false
+      },
+      "ProvidersResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "filtersApplied": {
+            "$ref": "#/components/schemas/FiltersApplied"
+          },
+          "usdToCny": {
+            "type": "number"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderRow"
+            }
+          },
+          "serverTime": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "filtersApplied",
+          "usdToCny",
+          "summary",
+          "providers",
+          "serverTime"
+        ],
+        "additionalProperties": false
+      },
+      "SummaryResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "filtersApplied": {
+            "$ref": "#/components/schemas/FiltersApplied"
+          },
+          "usdToCny": {
+            "type": "number"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          }
+        },
+        "required": [
+          "ok",
+          "filtersApplied",
+          "usdToCny",
+          "summary"
+        ],
+        "additionalProperties": false
+      },
+      "BreakdownResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "by": {
+            "type": "string"
+          },
+          "filtersApplied": {
+            "$ref": "#/components/schemas/FiltersApplied"
+          },
+          "usdToCny": {
+            "type": "number"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/BreakdownRow"
+                },
+                {
+                  "$ref": "#/components/schemas/ProviderRow"
+                }
+              ]
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "by",
+          "filtersApplied",
+          "usdToCny",
+          "summary",
+          "rows"
+        ],
+        "additionalProperties": false
+      },
+      "TimeseriesResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "filtersApplied": {
+            "$ref": "#/components/schemas/FiltersApplied"
+          },
+          "usdToCny": {
+            "type": "number"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TimeseriesRow"
+                },
+                {
+                  "$ref": "#/components/schemas/HourlyProviderRow"
+                }
+              ]
+            }
+          },
+          "byProvider": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TimeseriesProviderRow"
+                },
+                {
+                  "$ref": "#/components/schemas/HourlyProviderRow"
+                }
+              ]
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "bucket",
+          "filtersApplied",
+          "usdToCny",
+          "rows"
+        ],
+        "additionalProperties": false
+      },
+      "DevicesResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "filtersApplied": {
+            "$ref": "#/components/schemas/FiltersApplied"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BreakdownRow"
+            }
+          },
+          "registered": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegisteredDevice"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "filtersApplied",
+          "devices",
+          "registered"
+        ],
+        "additionalProperties": false
+      },
+      "OnboardingResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "publicBase": {
+            "type": "string",
+            "pattern": "^https?://"
+          },
+          "installCommand": {
+            "type": "string"
+          },
+          "installCommandWindows": {
+            "type": "string"
+          },
+          "tokenHint": {
+            "type": "string",
+            "pattern": "^.{0,6}\\.\\.\\..{0,4}$",
+            "description": "First 6 and last 4 chars only."
+          }
+        },
+        "required": [
+          "ok",
+          "publicBase",
+          "installCommand",
+          "installCommandWindows",
+          "tokenHint"
+        ],
+        "additionalProperties": false
+      },
+      "ExportRow": {
+        "type": "object",
+        "properties": {
+          "day_cst": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "ts": {
+            "type": "integer"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "source_type": {
+            "type": "string"
+          },
+          "client": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "canonical_model": {
+            "type": "string"
+          },
+          "raw_model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "input_tokens": {
+            "type": "integer"
+          },
+          "output_tokens": {
+            "type": "integer"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_create_5m_tokens": {
+            "type": "integer"
+          },
+          "cache_create_1h_tokens": {
+            "type": "integer"
+          },
+          "thinking_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "day_cst",
+          "ts",
+          "account_id",
+          "device_name",
+          "device_id",
+          "source_type",
+          "client",
+          "project",
+          "canonical_model",
+          "raw_model",
+          "provider",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_create_5m_tokens",
+          "cache_create_1h_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cost_usd",
+          "request_id",
+          "session_id"
+        ],
+        "additionalProperties": false
+      },
+      "ExportJsonResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50000
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportRow"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "count",
+          "rows"
+        ],
+        "additionalProperties": false
+      },
+      "IngestEvent": {
+        "type": "object",
+        "description": "One usage event. Unknown fields are ignored; events with zero tokens are skipped.",
+        "properties": {
+          "ts": {
+            "type": "number",
+            "description": "epoch ms"
+          },
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_read_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_create_5m_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_create_1h_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "thinking_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "raw_model": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "provider": {
+            "type": "string"
+          },
+          "client": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "device_id": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "device_name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "source_type": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "project": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "session_id": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "request_id": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "message_id": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "event_key": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{16,64}$"
+          }
+        },
+        "additionalProperties": true
+      },
+      "DeviceMeta": {
+        "type": "object",
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "source_type": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "IngestRequest": {
+        "type": "object",
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/DeviceMeta"
+          },
+          "events": {
+            "type": "array",
+            "maxItems": 5000,
+            "items": {
+              "$ref": "#/components/schemas/IngestEvent"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "IngestResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "server_time": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "accepted",
+          "skipped",
+          "server_time"
+        ],
+        "additionalProperties": false
+      },
+      "QuotaRecordIn": {
+        "type": "object",
+        "description": "Whitelisted quota record. Fields that look like credentials are dropped server-side.",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "account_label": {
+            "type": "string"
+          },
+          "quota_key": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "metered",
+              "pending",
+              "error",
+              "unavailable",
+              "cooldown"
+            ]
+          },
+          "plan_type": {
+            "type": "string"
+          },
+          "five_hour_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "five_hour_resets_at": {
+            "type": [
+              "number",
+              "string"
+            ]
+          },
+          "seven_day_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "seven_day_resets_at": {
+            "type": [
+              "number",
+              "string"
+            ]
+          },
+          "monthly_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "monthly_resets_at": {
+            "type": [
+              "number",
+              "string"
+            ]
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "credits": {
+            "type": "object"
+          },
+          "cooldown_until": {
+            "type": [
+              "number",
+              "string"
+            ]
+          },
+          "cooldown_reason": {
+            "type": "string"
+          },
+          "error_message": {
+            "type": "string"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "updated_at_ms": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": true
+      },
+      "QuotaIngestRequest": {
+        "type": "object",
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/DeviceMeta"
+          },
+          "source": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": "boolean",
+            "description": "Replace all previous records of this device+source."
+          },
+          "quotas": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "$ref": "#/components/schemas/QuotaRecordIn"
+            }
+          },
+          "accounts": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "$ref": "#/components/schemas/QuotaRecordIn"
+            },
+            "description": "Alias of quotas."
+          }
+        },
+        "additionalProperties": true
+      },
+      "QuotaIngestResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "removed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "server_time": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "accepted",
+          "skipped",
+          "removed",
+          "server_time"
+        ],
+        "additionalProperties": false
+      },
+      "RefreshRequest": {
+        "type": "object",
+        "properties": {
+          "force": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "RescanRequest": {
+        "type": "object",
+        "properties": {
+          "full": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "RescanResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "report": {
+            "$ref": "#/components/schemas/FleetSyncReport"
+          }
+        },
+        "required": [
+          "ok",
+          "report"
+        ],
+        "additionalProperties": false
+      },
+      "SseHello": {
+        "type": "object",
+        "properties": {
+          "eventsVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "quotasVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "heartbeatMs": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "eventsVersion",
+          "quotasVersion",
+          "heartbeatMs"
+        ],
+        "additionalProperties": false
+      },
+      "SseVersion": {
+        "type": "object",
+        "properties": {
+          "eventsVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "quotasVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "ingest",
+                "quota_ingest",
+                "quota_refresh",
+                "quota_rescan",
+                "fleet_sync"
+              ]
+            }
+          },
+          "ts": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "eventsVersion",
+          "quotasVersion",
+          "reasons",
+          "ts"
+        ],
+        "additionalProperties": false
+      },
+      "SseShutdown": {
+        "type": "object",
+        "properties": {
+          "reconnectMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reconnectMs"
+        ],
+        "additionalProperties": false
+      },
+      "TokenRecord": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{8}$"
+          },
+          "prefix": {
+            "type": "string",
+            "pattern": "^cuh_[a-f0-9]{8}$",
+            "description": "Public identifier; safe to log."
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "read",
+              "ingest",
+              "admin"
+            ]
+          },
+          "allowed_devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "integer"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "integer",
+            "description": "epoch ms; 0 = never"
+          },
+          "revoked_at": {
+            "type": "integer",
+            "description": "epoch ms; 0 = active"
+          },
+          "last_used_at": {
+            "type": "integer",
+            "description": "epoch ms, updated at most once a minute"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "expired",
+              "revoked"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "prefix",
+          "name",
+          "role",
+          "allowed_devices",
+          "allowed_providers",
+          "created_at",
+          "created_by",
+          "expires_at",
+          "revoked_at",
+          "last_used_at",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "TokenCreateRequest": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "read",
+              "ingest",
+              "admin"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "expires_in_days": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 3650,
+            "default": 90
+          },
+          "expires_at": {
+            "type": "integer",
+            "description": "epoch ms (future, <= 10 years); overrides expires_in_days"
+          },
+          "allowed_devices": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:@-]{1,80}$"
+            }
+          },
+          "allowed_providers": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "additionalProperties": true
+      },
+      "TokenCreateResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "token": {
+            "type": "string",
+            "pattern": "^cuh_[a-f0-9]{8}_[A-Za-z0-9_-]{43}$",
+            "description": "Shown once."
+          },
+          "record": {
+            "$ref": "#/components/schemas/TokenRecord"
+          }
+        },
+        "required": [
+          "ok",
+          "token",
+          "record"
+        ],
+        "additionalProperties": false
+      },
+      "TokenListResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenRecord"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "tokens"
+        ],
+        "additionalProperties": false
+      },
+      "TokenRevokeResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "record": {
+            "$ref": "#/components/schemas/TokenRecord"
+          }
+        },
+        "required": [
+          "ok",
+          "record"
+        ],
+        "additionalProperties": false
+      },
+      "EventLoopWindow": {
+        "type": "object",
+        "properties": {
+          "samples": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "p50Ms": {
+            "type": "number"
+          },
+          "p90Ms": {
+            "type": "number"
+          },
+          "p99Ms": {
+            "type": "number"
+          },
+          "maxMs": {
+            "type": "number"
+          },
+          "meanMs": {
+            "type": "number"
+          },
+          "stddevMs": {
+            "type": "number"
+          },
+          "windowStart": {
+            "type": "integer"
+          },
+          "windowMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "samples",
+          "p50Ms",
+          "p90Ms",
+          "p99Ms",
+          "maxMs",
+          "meanMs",
+          "stddevMs",
+          "windowStart",
+          "windowMs"
+        ],
+        "additionalProperties": false
+      },
+      "DiagnosticsResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "ts": {
+            "type": "integer"
+          },
+          "uptimeS": {
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "eventLoop": {
+            "type": "object",
+            "properties": {
+              "resolutionMs": {
+                "type": "integer"
+              },
+              "current": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EventLoopWindow"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "previous": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EventLoopWindow"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "resolutionMs",
+              "current",
+              "previous"
+            ],
+            "additionalProperties": false
+          },
+          "memory": {
+            "type": "object",
+            "properties": {
+              "rss": {
+                "type": "integer"
+              },
+              "heapUsed": {
+                "type": "integer"
+              },
+              "heapTotal": {
+                "type": "integer"
+              },
+              "external": {
+                "type": "integer"
+              },
+              "arrayBuffers": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "rss",
+              "heapUsed",
+              "heapTotal",
+              "external",
+              "arrayBuffers"
+            ],
+            "additionalProperties": false
+          },
+          "readPool": {
+            "type": "object",
+            "properties": {
+              "size": {
+                "type": "integer"
+              },
+              "completed": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              },
+              "rejected": {
+                "type": "integer"
+              },
+              "timeouts": {
+                "type": "integer"
+              },
+              "crashes": {
+                "type": "integer"
+              },
+              "restarts": {
+                "type": "integer"
+              },
+              "maxQueued": {
+                "type": "integer"
+              },
+              "queueMax": {
+                "type": "integer"
+              },
+              "workers": {
+                "type": "integer"
+              },
+              "busy": {
+                "type": "integer"
+              },
+              "queued": {
+                "type": "integer"
+              },
+              "closing": {
+                "type": "boolean"
+              },
+              "health": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "busy",
+                  "saturated",
+                  "inline",
+                  "closing"
+                ]
+              }
+            },
+            "required": [
+              "size",
+              "completed",
+              "failed",
+              "rejected",
+              "timeouts",
+              "crashes",
+              "restarts",
+              "maxQueued",
+              "queueMax",
+              "workers",
+              "busy",
+              "queued",
+              "closing",
+              "health"
+            ],
+            "additionalProperties": false
+          },
+          "cache": {
+            "type": "object",
+            "properties": {
+              "hits": {
+                "type": "integer"
+              },
+              "misses": {
+                "type": "integer"
+              },
+              "coalesced": {
+                "type": "integer"
+              },
+              "evictions": {
+                "type": "integer"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "oversize": {
+                "type": "integer"
+              },
+              "entries": {
+                "type": "integer"
+              },
+              "inflight": {
+                "type": "integer"
+              },
+              "disabled": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "hits",
+              "misses",
+              "coalesced",
+              "evictions",
+              "bytes",
+              "oversize",
+              "entries",
+              "inflight",
+              "disabled"
+            ],
+            "additionalProperties": false
+          },
+          "sse": {
+            "type": "object",
+            "properties": {
+              "opened": {
+                "type": "integer"
+              },
+              "closed": {
+                "type": "integer"
+              },
+              "rejected": {
+                "type": "integer"
+              },
+              "dropped": {
+                "type": "integer"
+              },
+              "broadcasts": {
+                "type": "integer"
+              },
+              "clients": {
+                "type": "integer"
+              },
+              "lastId": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "opened",
+              "closed",
+              "rejected",
+              "dropped",
+              "broadcasts",
+              "clients",
+              "lastId"
+            ],
+            "additionalProperties": false
+          },
+          "db": {
+            "type": "object",
+            "properties": {
+              "dbBytes": {
+                "type": "integer"
+              },
+              "walBytes": {
+                "type": "integer"
+              },
+              "shmBytes": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dbBytes",
+              "walBytes",
+              "shmBytes"
+            ],
+            "additionalProperties": false
+          },
+          "versions": {
+            "type": "object",
+            "properties": {
+              "eventsVersion": {
+                "type": "integer"
+              },
+              "quotasVersion": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "eventsVersion",
+              "quotasVersion"
+            ],
+            "additionalProperties": false
+          },
+          "http": {
+            "type": "object",
+            "properties": {
+              "inflight": {
+                "type": "integer"
+              },
+              "notModified": {
+                "type": "integer"
+              },
+              "internalErrors": {
+                "type": "integer"
+              },
+              "busyErrors": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "inflight",
+              "notModified",
+              "internalErrors",
+              "busyErrors"
+            ],
+            "additionalProperties": false
+          },
+          "audit": {
+            "type": "object",
+            "properties": {
+              "written": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "written",
+              "failed"
+            ],
+            "additionalProperties": false
+          },
+          "tokens": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "ts",
+          "uptimeS",
+          "node",
+          "eventLoop",
+          "memory",
+          "readPool",
+          "cache",
+          "sse",
+          "db",
+          "versions",
+          "http",
+          "audit",
+          "tokens"
+        ],
+        "additionalProperties": false
+      },
+      "AuditEvent": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "ts": {
+            "type": "integer"
+          },
+          "actor": {
+            "type": "string",
+            "description": "legacy:ingest | legacy:dashboard | session:legacy | token:cuh_<id> | session:cuh_<id> | anonymous"
+          },
+          "role": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "ip": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "details": {
+            "type": "object"
+          },
+          "hash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "id",
+          "ts",
+          "actor",
+          "role",
+          "action",
+          "target",
+          "ip",
+          "status",
+          "details",
+          "hash"
+        ],
+        "additionalProperties": false
+      },
+      "AuditQueryResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEvent"
+            }
+          },
+          "next_before": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "events",
+          "next_before"
+        ],
+        "additionalProperties": false
+      },
+      "AuditVerifyResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "checked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "foreign_key_rows": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Rows signed with a previous AUDIT_HMAC_KEY (chain-linked but not re-verifiable)."
+          },
+          "first_invalid_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "ok",
+          "valid",
+          "checked",
+          "foreign_key_rows",
+          "first_invalid_id",
+          "head"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

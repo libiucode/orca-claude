@@ -4,12 +4,59 @@ import { calculateCostUsd, normalizeModel, normalizeProvider } from "./pricing.m
 
 const CST_OFFSET_MS = 8 * 3600 * 1000;
 
+// Plausible usage-event time window: 2000-01-01T00:00:00Z .. 2100-01-01T00:00:00Z.
+export const MIN_VALID_TS_MS = 946684800000;
+export const MAX_VALID_TS_MS = 4102444800000;
+// No single API call can legitimately report more than 100B tokens in one counter.
+// Anything above is corrupt / adversarial and is treated as 0 (never billed, never overflows sums).
+export const MAX_TOKENS_PER_FIELD = 100_000_000_000;
+
+const NUMERIC_STRING_RE = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Truncate to at most `max` UTF-16 code units without splitting a surrogate pair
+ * (a dangling high surrogate would become U+FFFD / invalid UTF-8 downstream).
+ */
+export function clip(value, max) {
+  const s = String(value ?? "");
+  if (s.length <= max) return s;
+  const code = s.charCodeAt(max - 1);
+  return code >= 0xd800 && code <= 0xdbff ? s.slice(0, max - 1) : s.slice(0, max);
+}
+
+/**
+ * Coerce an identifier-like JSON value to a trimmed string.
+ * Only strings and finite numbers are accepted: objects/arrays/booleans would otherwise
+ * stringify to "[object Object]" / "true" and collide across unrelated events in dedup keys.
+ */
+export function scalarId(v) {
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  if (typeof v === "bigint") return String(v);
+  return "";
+}
+
+function stripBom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+// Single-entry memo: consecutive log lines almost always fall on the same CST day.
+let lastDayIndex = NaN;
+let lastDayStr = "";
+
 export function formatDayCst(tsMs) {
-  const d = new Date(Number(tsMs) + CST_OFFSET_MS);
+  let n = Number(tsMs);
+  // Date supports +-8.64e15 ms; anything beyond would render "NaN-NaN-NaN"
+  if (!Number.isFinite(n) || Math.abs(n) > 8.64e15 - CST_OFFSET_MS) n = Date.now();
+  const dayIndex = Math.floor((n + CST_OFFSET_MS) / 86_400_000);
+  if (dayIndex === lastDayIndex) return lastDayStr;
+  const d = new Date(dayIndex * 86_400_000);
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, "0");
   const day = String(d.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  lastDayIndex = dayIndex;
+  lastDayStr = `${y}-${m}-${day}`;
+  return lastDayStr;
 }
 
 function cleanPathLike(raw) {
@@ -49,11 +96,52 @@ export function isScratchOrTempPath(rawPath) {
   return false;
 }
 
+/**
+ * Split a POSIX / Windows path into segments, dropping a leading drive letter and
+ * resolving "." / ".." lexically (no filesystem access, so symlinks are never followed).
+ */
+export function splitPathSegments(rawPath) {
+  const out = [];
+  const segs = String(rawPath || "").split(/[/\\]+/);
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (!seg || seg === ".") continue;
+    if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue;
+    if (seg === "..") {
+      out.pop();
+      continue;
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
+const HOME_ROOTS = new Set(["Users", "home"]);
+
+function isBareHome(parts) {
+  return (parts.length === 2 && HOME_ROOTS.has(parts[0])) || (parts.length === 1 && parts[0] === "root");
+}
+
+// Memo for normalizeProjectName: every line of a session repeats the same cwd / project dir.
+const PROJECT_CACHE_MAX = 256;
+const projectCache = new Map();
+
 export function normalizeProjectName(cwd, fallbackDirName = "") {
-  const rawCwd = cleanPathLike(cwd);
+  if (typeof cwd !== "string" && cwd != null) cwd = "";
+  if (typeof fallbackDirName !== "string") fallbackDirName = "";
+  const key = `${cwd ?? ""}\u0000${fallbackDirName}`;
+  const hit = projectCache.get(key);
+  if (hit !== undefined) return hit;
+  const name = computeProjectName(cwd, fallbackDirName);
+  if (projectCache.size >= PROJECT_CACHE_MAX) projectCache.clear();
+  projectCache.set(key, name);
+  return name;
+}
+
+function computeProjectName(cwd, fallbackDirName) {
+  const rawCwd = typeof cwd === "string" ? cleanPathLike(cwd) : "";
   if (rawCwd && rawCwd !== "/" && rawCwd !== "~") {
-    const cleaned = rawCwd.replace(/[/\\]+$/, "");
-    const parts = cleaned.split(/[/\\]/).filter(Boolean);
+    const parts = splitPathSegments(rawCwd);
     // Unify Orca worktrees: /.../orca/workspaces/<repo>/<branch> -> <repo>
     const orcaWsIdx = parts.lastIndexOf("workspaces");
     if (
@@ -62,41 +150,44 @@ export function normalizeProjectName(cwd, fallbackDirName = "") {
       parts.length >= orcaWsIdx + 3
     ) {
       const repo = parts[orcaWsIdx + 1];
-      if (repo) return repo.slice(0, 80);
+      if (repo) return clip(repo, 80);
     }
     const last = parts[parts.length - 1] || "";
     if (last && !["workspaces", "projects", "coder", "home", "Users", "root"].includes(last)) {
       // Avoid leaking bare OS username when cwd is user home dir
-      if (parts.length === 2 && (parts[0] === "Users" || parts[0] === "home")) {
-        return "(workspace)";
-      }
-      return last.slice(0, 80);
+      if (isBareHome(parts)) return "(workspace)";
+      return clip(last, 80);
     }
-    if (last === "workspaces" || last === "projects") {
+    if (last === "workspaces" || last === "projects" || isBareHome(parts)) {
       return "(workspace)";
     }
   }
-  const fb = String(fallbackDirName || "").trim();
-  if (!fb || fb === "-" || fb === "-home-coder-workspaces") return "(workspace)";
-  // Claude encodes "/home/coder/workspaces/demo-app" as "-home-coder-workspaces-demo-app"
+  const fb = (typeof fallbackDirName === "string" ? fallbackDirName : "").trim();
+  if (!fb || fb === "-" || fb === "-home-coder-workspaces" || fb === "-home-coder" || fb === "-root") {
+    return "(workspace)";
+  }
+  // Claude encodes "/home/coder/workspaces/codecove" as "-home-coder-workspaces-codecove"
   const prefixes = [
     "-home-coder-workspaces-",
     "-Users-",
+    "-home-",
     "-root-",
   ];
   for (const pfx of prefixes) {
     if (fb.startsWith(pfx)) {
       const rest = fb.slice(pfx.length);
-      if (pfx === "-home-coder-workspaces-") return rest.slice(0, 80) || "(workspace)";
+      if (pfx === "-home-coder-workspaces-") return clip(rest, 80) || "(workspace)";
       // Take last meaningful dash segment for macOS encoded paths
       const segs = rest.split("-").filter(Boolean);
+      // "-Users-alice" / "-home-bob" encode a bare home dir: never surface the OS username
+      if (pfx !== "-root-" && segs.length <= 1) return "(workspace)";
       if (segs.length >= 2 && segs[segs.length - 2] === "bot") {
         return `bot-${segs[segs.length - 1]}`;
       }
-      return (segs[segs.length - 1] || rest).slice(0, 80);
+      return clip(segs[segs.length - 1] || rest, 80) || "(workspace)";
     }
   }
-  return path.basename(fb).slice(0, 80) || "(workspace)";
+  return clip(path.basename(fb), 80) || "(workspace)";
 }
 
 export function normalizeWorkspaceUrisToProject(workspaceUris) {
@@ -121,9 +212,15 @@ export function normalizeWorkspaceUrisToProject(workspaceUris) {
   return "(workspace)";
 }
 
+// One-shot crypto.hash (Node >= 21.7) avoids the Hash object allocation; output is byte-identical.
+const sha256Hex =
+  typeof crypto.hash === "function"
+    ? (s) => crypto.hash("sha256", s, "hex")
+    : (s) => crypto.createHash("sha256").update(s).digest("hex");
+
 export function buildEventKey({ requestId, messageId, deviceId, sessionId, uuid, material }) {
   if (material) {
-    return crypto.createHash("sha256").update(String(material)).digest("hex").slice(0, 32);
+    return sha256Hex(String(material)).slice(0, 32);
   }
   const req = String(requestId || "").trim();
   const msg = String(messageId || "").trim();
@@ -137,17 +234,34 @@ export function buildEventKey({ requestId, messageId, deviceId, sessionId, uuid,
   } else {
     mat = `dev:${deviceId || ""}|sess:${sessionId || ""}|uuid:${uuid || ""}`;
   }
-  return crypto.createHash("sha256").update(mat).digest("hex").slice(0, 32);
+  return sha256Hex(mat).slice(0, 32);
 }
 
+/**
+ * Strict token counter coercion. Accepts finite non-negative numbers and plain numeric strings;
+ * rejects booleans, arrays ([7] -> 7 via Number()), objects, hex/garbage strings, NaN/Infinity,
+ * negatives and absurd values above MAX_TOKENS_PER_FIELD. Floats are floored.
+ */
 export function nonNegInt(v) {
-  const n = Math.floor(Number(v));
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  let n;
+  if (typeof v === "number") {
+    n = v;
+  } else if (typeof v === "string") {
+    const t = v.trim();
+    if (!NUMERIC_STRING_RE.test(t)) return 0;
+    n = Number(t);
+  } else if (typeof v === "bigint") {
+    n = Number(v);
+  } else {
+    return 0;
+  }
+  if (!Number.isFinite(n) || n <= 0 || n > MAX_TOKENS_PER_FIELD) return 0;
+  return Math.floor(n);
 }
 
 export function inferClient(rawClient, sourceType = "", provider = "") {
   const c = String(rawClient || "").trim().toLowerCase();
-  if (c) return c.slice(0, 32);
+  if (c) return clip(c, 32);
   const st = String(sourceType || "").toLowerCase();
   if (st.includes("codex")) return "codex";
   if (st.includes("antigravity") || st.includes("agy")) return "antigravity";
@@ -160,16 +274,38 @@ export function inferClient(rawClient, sourceType = "", provider = "") {
   return "claude-code";
 }
 
-function parseTimestampMs(rawTs, fallbackTs) {
-  if (typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 946684800000) {
-    return Math.floor(rawTs);
+function coerceEpochMs(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return NaN;
+  // Unix seconds (e.g. Magpie `t`, some gateways) -> milliseconds
+  if (n >= MIN_VALID_TS_MS / 1000 && n < MAX_VALID_TS_MS / 1000) n *= 1000;
+  return n > MIN_VALID_TS_MS && n <= MAX_VALID_TS_MS ? Math.floor(n) : NaN;
+}
+
+function rawTsToMs(rawTs) {
+  if (typeof rawTs === "number") return coerceEpochMs(rawTs);
+  if (typeof rawTs === "string") {
+    const t = rawTs.trim();
+    if (!t) return NaN;
+    if (NUMERIC_STRING_RE.test(t)) return coerceEpochMs(Number(t));
+    return coerceEpochMs(Date.parse(t));
   }
-  if (typeof rawTs === "string" && rawTs.trim()) {
-    const parsed = Date.parse(rawTs);
-    if (Number.isFinite(parsed) && parsed > 946684800000) return Math.floor(parsed);
-  }
-  const fb = Number(fallbackTs);
-  return Number.isFinite(fb) && fb > 946684800000 ? Math.floor(fb) : Date.now();
+  return NaN;
+}
+
+/** Strict variant: returns NaN (never a fallback) for missing / malformed / out-of-window values. */
+export function tryParseTimestampMs(rawTs) {
+  return rawTsToMs(rawTs);
+}
+
+/**
+ * Parse a usage timestamp (ISO string, epoch ms, epoch seconds, numeric string).
+ * Out-of-window / malformed values fall back to `fallbackTs`, then to now — never NaN.
+ */
+export function parseTimestampMs(rawTs, fallbackTs) {
+  const ms = rawTsToMs(rawTs);
+  if (Number.isFinite(ms)) return ms;
+  const fb = rawTsToMs(typeof fallbackTs === "string" ? fallbackTs : Number(fallbackTs));
+  return Number.isFinite(fb) ? fb : Date.now();
 }
 
 /**
@@ -188,9 +324,19 @@ export function parseClaudeJsonlLine(line, context = {}) {
   } catch {
     return null;
   }
+  return parseClaudeJsonlObject(obj, context);
+}
 
-  const msg = obj && typeof obj.message === "object" ? obj.message : null;
-  const usage = msg && typeof msg.usage === "object" ? msg.usage : null;
+/**
+ * Object-level variant of parseClaudeJsonlLine() for an already JSON-parsed line (single-parse mixed-stream
+ * router). Callers must apply the same textual pre-checks as the line variant.
+ */
+export function parseClaudeJsonlObject(obj, context = {}) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+
+  if (!obj || typeof obj !== "object") return null;
+  const msg = obj.message && typeof obj.message === "object" ? obj.message : null;
+  const usage = msg && msg.usage && typeof msg.usage === "object" ? msg.usage : null;
   if (!usage) return null;
 
   const inputTokens = nonNegInt(usage.input_tokens);
@@ -210,15 +356,15 @@ export function parseClaudeJsonlLine(line, context = {}) {
   const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreate5mTokens + cacheCreate1hTokens;
   if (totalTokens === 0) return null;
 
-  const rawModel = String(msg.model || obj.model || "unknown").trim();
+  const rawModel = scalarId(msg.model) || scalarId(obj.model) || "unknown";
   const ts = parseTimestampMs(obj.timestamp, context.fallbackTs);
   const dayCst = formatDayCst(ts);
   const monthCst = dayCst.slice(0, 7);
 
-  const requestId = String(obj.requestId || obj.request_id || "").trim();
-  const messageId = String(msg.id || "").trim();
-  const sessionId = String(obj.sessionId || obj.session_id || context.sessionId || "").trim();
-  const uuid = String(obj.uuid || "").trim();
+  const requestId = scalarId(obj.requestId) || scalarId(obj.request_id);
+  const messageId = scalarId(msg.id);
+  const sessionId = scalarId(obj.sessionId) || scalarId(obj.session_id) || scalarId(context.sessionId);
+  const uuid = scalarId(obj.uuid);
   const deviceId = String(context.deviceId || "unknown").trim();
   const deviceName = String(context.deviceName || deviceId).trim();
   const sourceType = String(context.sourceType || "plugin").trim();
@@ -241,18 +387,18 @@ export function parseClaudeJsonlLine(line, context = {}) {
     ts,
     day_cst: dayCst,
     month_cst: monthCst,
-    device_id: deviceId.slice(0, 80),
-    device_name: deviceName.slice(0, 80),
-    source_type: sourceType.slice(0, 32),
-    client: client.slice(0, 32),
-    account_id: accountId.slice(0, 120),
-    project: project.slice(0, 80),
-    session_id: sessionId.slice(0, 80),
-    request_id: requestId.slice(0, 80),
-    message_id: messageId.slice(0, 80),
-    raw_model: rawModel.slice(0, 120),
-    canonical_model: canonicalModel.slice(0, 80),
-    provider: provider.slice(0, 32),
+    device_id: clip(deviceId, 80),
+    device_name: clip(deviceName, 80),
+    source_type: clip(sourceType, 32),
+    client: clip(client, 32),
+    account_id: clip(accountId, 120),
+    project: clip(project, 80),
+    session_id: clip(sessionId, 80),
+    request_id: clip(requestId, 80),
+    message_id: clip(messageId, 80),
+    raw_model: clip(rawModel, 120),
+    canonical_model: clip(canonicalModel, 80),
+    provider: clip(provider, 32),
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     cache_read_tokens: cacheReadTokens,
@@ -276,12 +422,30 @@ export function createCodexParserState(initial = {}) {
     modelProvider: String(initial.modelProvider || ""),
     originator: String(initial.originator || ""),
     currentModel: String(initial.currentModel || ""),
-    turnModels: initial.turnModels && typeof initial.turnModels === "object" ? { ...initial.turnModels } : {},
+    // Null-prototype map: turn ids like "toString" / "__proto__" must never resolve to Object.prototype members
+    turnModels: copyTurnModels(initial.turnModels),
     hasUsageRecord: Boolean(initial.hasUsageRecord),
-    lastTotalTokens: Number(initial.lastTotalTokens || 0),
-    lastTotalOutput: Number(initial.lastTotalOutput || 0),
-    fallbackSeq: Number(initial.fallbackSeq || 0),
+    lastTotalTokens: nonNegInt(initial.lastTotalTokens),
+    lastTotalOutput: nonNegInt(initial.lastTotalOutput),
+    fallbackSeq: nonNegInt(initial.fallbackSeq),
   };
+}
+
+const MAX_TURN_MODELS = 64;
+
+function copyTurnModels(src) {
+  const out = Object.create(null);
+  if (!src || typeof src !== "object" || Array.isArray(src)) return out;
+  for (const k of Object.keys(src)) {
+    const v = scalarId(src[k]);
+    if (v) out[k] = v;
+  }
+  return out;
+}
+
+function lookupTurnModel(state, turnId) {
+  if (!turnId || !state.turnModels) return "";
+  return Object.prototype.hasOwnProperty.call(state.turnModels, turnId) ? scalarId(state.turnModels[turnId]) : "";
 }
 
 /**
@@ -308,32 +472,47 @@ export function parseCodexJsonlLine(line, state, context = {}) {
   } catch {
     return null;
   }
+  return parseCodexJsonlObject(obj, state, context);
+}
 
-  const p = obj && typeof obj.payload === "object" ? obj.payload : null;
+/**
+ * Object-level variant of parseCodexJsonlLine() for an already JSON-parsed line (single-parse mixed-stream
+ * router). Callers must apply the same textual pre-checks as the line variant.
+ */
+export function parseCodexJsonlObject(obj, state, context = {}) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+
+  const p = obj && obj.payload && typeof obj.payload === "object" ? obj.payload : null;
   if (!p) return null;
+  if (!state.turnModels || Object.getPrototypeOf(state.turnModels) !== null) {
+    state.turnModels = copyTurnModels(state.turnModels);
+  }
 
   if (obj.type === "session_meta") {
-    if (p.id || p.session_id) state.sessionId = String(p.id || p.session_id).trim();
-    if (p.cwd) state.cwd = String(p.cwd).trim();
-    if (p.model_provider) state.modelProvider = String(p.model_provider).trim();
-    if (p.originator) state.originator = String(p.originator).trim();
-    if (p.model) state.currentModel = String(p.model).trim();
+    const sid = scalarId(p.id) || scalarId(p.session_id);
+    if (sid) state.sessionId = sid;
+    if (scalarId(p.cwd)) state.cwd = scalarId(p.cwd);
+    if (scalarId(p.model_provider)) state.modelProvider = scalarId(p.model_provider);
+    if (scalarId(p.originator)) state.originator = scalarId(p.originator);
+    if (scalarId(p.model)) state.currentModel = scalarId(p.model);
     return null;
   }
 
   if (obj.type === "turn_context") {
-    if (p.model) {
-      state.currentModel = String(p.model).trim();
-      if (p.turn_id) {
-        // Keep turnModels bounded for cursor serialization
-        const keys = Object.keys(state.turnModels);
-        if (keys.length > 64) {
-          delete state.turnModels[keys[0]];
+    const model = scalarId(p.model);
+    if (model) {
+      state.currentModel = model;
+      const turnId = scalarId(p.turn_id);
+      if (turnId) {
+        // Keep turnModels bounded (FIFO) for cursor serialization
+        if (!Object.prototype.hasOwnProperty.call(state.turnModels, turnId)) {
+          const keys = Object.keys(state.turnModels);
+          for (let i = 0; i <= keys.length - MAX_TURN_MODELS; i++) delete state.turnModels[keys[i]];
         }
-        state.turnModels[String(p.turn_id)] = state.currentModel;
+        state.turnModels[turnId] = model;
       }
     }
-    if (p.cwd) state.cwd = String(p.cwd).trim();
+    if (scalarId(p.cwd)) state.cwd = scalarId(p.cwd);
     return null;
   }
 
@@ -347,13 +526,18 @@ export function parseCodexJsonlLine(line, state, context = {}) {
   if (obj.type === "token_usage_record" && p.usage && typeof p.usage === "object") {
     state.hasUsageRecord = true;
     usage = p.usage;
-    responseId = String(p.response_id || "").trim();
-    turnId = String(p.turn_id || "").trim();
-    sessionId = String(p.session_id || p.thread_id || sessionId).trim();
-    rawModel = String(p.model || (turnId && state.turnModels[turnId]) || state.currentModel || context.defaultModel || "gpt-5").trim();
+    responseId = scalarId(p.response_id);
+    turnId = scalarId(p.turn_id);
+    sessionId = scalarId(p.session_id) || scalarId(p.thread_id) || scalarId(sessionId);
+    rawModel =
+      scalarId(p.model) ||
+      lookupTurnModel(state, turnId) ||
+      scalarId(state.currentModel) ||
+      scalarId(context.defaultModel) ||
+      "gpt-5";
     keyMaterial = responseId
       ? `codex|resp:${responseId}`
-      : `codex|sess:${sessionId}|turn:${turnId}|ord:${obj.ordinal ?? ""}|ts:${obj.timestamp || ""}`;
+      : `codex|sess:${sessionId}|turn:${turnId}|ord:${scalarId(obj.ordinal)}|ts:${scalarId(obj.timestamp)}`;
   } else if (
     obj.type === "event_msg" &&
     p.type === "token_count" &&
@@ -361,8 +545,8 @@ export function parseCodexJsonlLine(line, state, context = {}) {
     p.info &&
     typeof p.info === "object"
   ) {
-    const tot = p.info.total_token_usage;
-    const last = p.info.last_token_usage;
+    const tot = p.info.total_token_usage && typeof p.info.total_token_usage === "object" ? p.info.total_token_usage : null;
+    const last = p.info.last_token_usage && typeof p.info.last_token_usage === "object" ? p.info.last_token_usage : null;
     if (!tot && !last) return null;
     const totTokens = nonNegInt(tot?.total_tokens);
     const totOut = nonNegInt(tot?.output_tokens);
@@ -376,7 +560,7 @@ export function parseCodexJsonlLine(line, state, context = {}) {
     }
     usage = last || tot;
     state.fallbackSeq += 1;
-    rawModel = String(p.info.model || state.currentModel || context.defaultModel || "gpt-5").trim();
+    rawModel = scalarId(p.info.model) || scalarId(state.currentModel) || scalarId(context.defaultModel) || "gpt-5";
     keyMaterial = `codex|tc|sess:${sessionId}|tot:${totTokens}|out:${totOut}|seq:${state.fallbackSeq}`;
   } else {
     return null;
@@ -424,18 +608,18 @@ export function parseCodexJsonlLine(line, state, context = {}) {
     ts,
     day_cst: dayCst,
     month_cst: monthCst,
-    device_id: deviceId.slice(0, 80),
-    device_name: deviceName.slice(0, 80),
-    source_type: sourceType.slice(0, 32),
-    client: client.slice(0, 32),
-    account_id: accountId.slice(0, 120),
-    project: project.slice(0, 80),
-    session_id: sessionId.slice(0, 80),
-    request_id: responseId.slice(0, 80),
-    message_id: turnId.slice(0, 80),
-    raw_model: rawModel.slice(0, 120),
-    canonical_model: canonicalModel.slice(0, 80),
-    provider: provider.slice(0, 32),
+    device_id: clip(deviceId, 80),
+    device_name: clip(deviceName, 80),
+    source_type: clip(sourceType, 32),
+    client: clip(client, 32),
+    account_id: clip(accountId, 120),
+    project: clip(project, 80),
+    session_id: clip(sessionId, 80),
+    request_id: clip(responseId, 80),
+    message_id: clip(turnId, 80),
+    raw_model: clip(rawModel, 120),
+    canonical_model: clip(canonicalModel, 80),
+    provider: clip(provider, 32),
     input_tokens: uncachedInputTokens,
     output_tokens: outputTokens,
     cache_read_tokens: cacheReadTokens,
@@ -470,6 +654,15 @@ export function parseAntigravityTranscriptLine(line, state, context = {}) {
   } catch {
     return null;
   }
+  return parseAntigravityTranscriptObject(obj, state, context);
+}
+
+/**
+ * Object-level variant of parseAntigravityTranscriptLine() for an already JSON-parsed line (single-parse mixed-stream
+ * router). Callers must apply the same textual pre-checks as the line variant.
+ */
+export function parseAntigravityTranscriptObject(obj, state, context = {}) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
   if (!obj || typeof obj !== "object") return null;
 
   // Antigravity transcript.jsonl records uncached `input_tokens`, `cache_read_tokens`, `output_tokens` separately.
@@ -480,14 +673,14 @@ export function parseAntigravityTranscriptLine(line, state, context = {}) {
   const totalTokens = inputTokens + outputTokens + cacheReadTokens;
   if (totalTokens === 0) return null;
 
-  const modelFromLine = String(obj.model || "").trim();
+  const modelFromLine = scalarId(obj.model);
   if (modelFromLine) {
     state.lastModel = modelFromLine;
   }
-  const rawModel = modelFromLine || state.lastModel || String(context.defaultModel || "gemini-antigravity");
+  const rawModel = modelFromLine || scalarId(state.lastModel) || scalarId(context.defaultModel) || "gemini-antigravity";
 
-  const conversationId = String(context.conversationId || context.sessionId || "").trim();
-  const stepIndex = obj.step_index != null ? String(obj.step_index) : "";
+  const conversationId = scalarId(context.conversationId) || scalarId(context.sessionId);
+  const stepIndex = scalarId(obj.step_index);
   const ts = parseTimestampMs(obj.created_at || obj.timestamp, context.fallbackTs);
   const dayCst = formatDayCst(ts);
   const monthCst = dayCst.slice(0, 7);
@@ -518,18 +711,18 @@ export function parseAntigravityTranscriptLine(line, state, context = {}) {
     ts,
     day_cst: dayCst,
     month_cst: monthCst,
-    device_id: deviceId.slice(0, 80),
-    device_name: deviceName.slice(0, 80),
-    source_type: sourceType.slice(0, 32),
-    client: client.slice(0, 32),
-    account_id: accountId.slice(0, 120),
-    project: project.slice(0, 80),
-    session_id: conversationId.slice(0, 80),
-    request_id: stepIndex ? `step:${stepIndex}`.slice(0, 80) : "",
-    message_id: String(obj.type || "").slice(0, 80),
-    raw_model: rawModel.slice(0, 120),
-    canonical_model: canonicalModel.slice(0, 80),
-    provider: provider.slice(0, 32),
+    device_id: clip(deviceId, 80),
+    device_name: clip(deviceName, 80),
+    source_type: clip(sourceType, 32),
+    client: clip(client, 32),
+    account_id: clip(accountId, 120),
+    project: clip(project, 80),
+    session_id: clip(conversationId, 80),
+    request_id: stepIndex ? clip(`step:${stepIndex}`, 80) : "",
+    message_id: clip(scalarId(obj.type), 80),
+    raw_model: clip(rawModel, 120),
+    canonical_model: clip(canonicalModel, 80),
+    provider: clip(provider, 32),
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     cache_read_tokens: cacheReadTokens,
@@ -548,13 +741,13 @@ export function parseAntigravityTranscriptLine(line, state, context = {}) {
 export function parseGeminiCliSessionJson(jsonText, context = {}) {
   let obj;
   try {
-    obj = typeof jsonText === "string" ? JSON.parse(jsonText) : jsonText;
+    obj = typeof jsonText === "string" ? JSON.parse(stripBom(jsonText)) : jsonText;
   } catch {
     return [];
   }
   if (!obj || typeof obj !== "object" || !Array.isArray(obj.messages)) return [];
 
-  const sessionId = String(obj.sessionId || obj.session_id || context.sessionId || "").trim();
+  const sessionId = scalarId(obj.sessionId) || scalarId(obj.session_id) || scalarId(context.sessionId);
   const deviceId = String(context.deviceId || "unknown").trim();
   const deviceName = String(context.deviceName || deviceId).trim();
   const sourceType = String(context.sourceType || "gemini_cli_local").trim();
@@ -580,8 +773,8 @@ export function parseGeminiCliSessionJson(jsonText, context = {}) {
     const totalTokens = uncachedInputTokens + cacheReadTokens + outputTokens + toolTokens;
     if (totalTokens === 0) continue;
 
-    const rawModel = String(m.model || obj.model || "gemini-2.5-pro").trim();
-    const msgId = String(m.id || `idx:${i}`).trim();
+    const rawModel = scalarId(m.model) || scalarId(obj.model) || "gemini-2.5-pro";
+    const msgId = scalarId(m.id) || `idx:${i}`;
     const ts = parseTimestampMs(m.timestamp || obj.lastUpdated || obj.startTime, context.fallbackTs);
     const dayCst = formatDayCst(ts);
     const monthCst = dayCst.slice(0, 7);
@@ -605,18 +798,18 @@ export function parseGeminiCliSessionJson(jsonText, context = {}) {
       ts,
       day_cst: dayCst,
       month_cst: monthCst,
-      device_id: deviceId.slice(0, 80),
-      device_name: deviceName.slice(0, 80),
-      source_type: sourceType.slice(0, 32),
-      client: client.slice(0, 32),
-      account_id: accountId.slice(0, 120),
-      project: project.slice(0, 80),
-      session_id: sessionId.slice(0, 80),
-      request_id: msgId.slice(0, 80),
-      message_id: msgId.slice(0, 80),
-      raw_model: rawModel.slice(0, 120),
-      canonical_model: canonicalModel.slice(0, 80),
-      provider: provider.slice(0, 32),
+      device_id: clip(deviceId, 80),
+      device_name: clip(deviceName, 80),
+      source_type: clip(sourceType, 32),
+      client: clip(client, 32),
+      account_id: clip(accountId, 120),
+      project: clip(project, 80),
+      session_id: clip(sessionId, 80),
+      request_id: clip(msgId, 80),
+      message_id: clip(msgId, 80),
+      raw_model: clip(rawModel, 120),
+      canonical_model: clip(canonicalModel, 80),
+      provider: clip(provider, 32),
       input_tokens: uncachedInputTokens + toolTokens,
       output_tokens: outputTokens,
       cache_read_tokens: cacheReadTokens,
@@ -643,9 +836,18 @@ export function parseMagpieUsageLine(line, context = {}) {
   } catch {
     return null;
   }
+  return parseMagpieUsageObject(obj, context);
+}
+
+/**
+ * Object-level variant of parseMagpieUsageLine() for an already JSON-parsed line (single-parse mixed-stream
+ * router). Callers must apply the same textual pre-checks as the line variant.
+ */
+export function parseMagpieUsageObject(obj, context = {}) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
   if (!obj || typeof obj !== "object") return null;
 
-  const agent = String(obj.agent || "").trim().toLowerCase();
+  const agent = scalarId(obj.agent).toLowerCase();
   if (context.skipNativeAgents !== false && (agent === "claude" || agent === "codex")) {
     return null;
   }
@@ -657,7 +859,7 @@ export function parseMagpieUsageLine(line, context = {}) {
   const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreate5mTokens;
   if (totalTokens === 0) return null;
 
-  const rawModel = String(obj.model || "unknown").trim();
+  const rawModel = scalarId(obj.model) || "unknown";
   const ts = parseTimestampMs(obj.t, context.fallbackTs);
   const dayCst = formatDayCst(ts);
   const monthCst = dayCst.slice(0, 7);
@@ -666,9 +868,9 @@ export function parseMagpieUsageLine(line, context = {}) {
   const deviceName = String(context.deviceName || deviceId).trim();
   const sourceType = String(context.sourceType || "magpie_local").trim();
   const client = inferClient(context.client || (agent ? `magpie:${agent}` : "magpie"), sourceType, "");
-  const routeProvider = String(obj.provider || "magpie").trim();
+  const routeProvider = scalarId(obj.provider) || "magpie";
   const accountId = String(context.accountId || `magpie:${routeProvider}`).trim();
-  const project = String(context.project || (agent || "magpie")).trim().slice(0, 80);
+  const project = clip(String(context.project || (agent || "magpie")).trim(), 80);
 
   const { canonicalModel, provider, costUsd } = calculateCostUsd({
     model: rawModel,
@@ -679,25 +881,25 @@ export function parseMagpieUsageLine(line, context = {}) {
     cacheCreate1hTokens: 0,
   });
 
-  const keyMaterial = `magpie|dev:${deviceId}|t:${obj.t || ts}|agent:${agent}|m:${rawModel}|in:${inputTokens}|out:${outputTokens}|cr:${cacheReadTokens}|cw:${cacheCreate5mTokens}`;
+  const keyMaterial = `magpie|dev:${deviceId}|t:${scalarId(obj.t) || ts}|agent:${agent}|m:${rawModel}|in:${inputTokens}|out:${outputTokens}|cr:${cacheReadTokens}|cw:${cacheCreate5mTokens}`;
 
   return {
     event_key: buildEventKey({ material: keyMaterial }),
     ts,
     day_cst: dayCst,
     month_cst: monthCst,
-    device_id: deviceId.slice(0, 80),
-    device_name: deviceName.slice(0, 80),
-    source_type: sourceType.slice(0, 32),
-    client: client.slice(0, 32),
-    account_id: accountId.slice(0, 120),
+    device_id: clip(deviceId, 80),
+    device_name: clip(deviceName, 80),
+    source_type: clip(sourceType, 32),
+    client: clip(client, 32),
+    account_id: clip(accountId, 120),
     project,
     session_id: "",
     request_id: "",
     message_id: "",
-    raw_model: rawModel.slice(0, 120),
-    canonical_model: canonicalModel.slice(0, 80),
-    provider: provider.slice(0, 32),
+    raw_model: clip(rawModel, 120),
+    canonical_model: clip(canonicalModel, 80),
+    provider: clip(provider, 32),
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     cache_read_tokens: cacheReadTokens,
@@ -725,27 +927,26 @@ export function sanitizeIngestedEvent(raw, deviceDefaults = {}) {
   const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreate5mTokens + cacheCreate1hTokens;
   if (totalTokens === 0) return null;
 
-  const tsNum = Number(raw.ts);
-  const ts = Number.isFinite(tsNum) && tsNum > 946684800000 ? Math.floor(tsNum) : Date.now();
+  const ts = parseTimestampMs(raw.ts);
   const dayCst = formatDayCst(ts);
   const monthCst = dayCst.slice(0, 7);
 
-  const deviceId = String(raw.device_id || deviceDefaults.device_id || "unknown").trim().slice(0, 80);
-  const deviceName = String(raw.device_name || deviceDefaults.device_name || deviceId).trim().slice(0, 80);
-  const sourceType = String(raw.source_type || deviceDefaults.source_type || "plugin").trim().slice(0, 32);
-  const accountId = String(raw.account_id || deviceDefaults.account_id || "unknown").trim().slice(0, 120);
-  const project = String(raw.project || "(workspace)").trim().slice(0, 80) || "(workspace)";
-  const sessionId = String(raw.session_id || "").trim().slice(0, 80);
-  const requestId = String(raw.request_id || "").trim().slice(0, 80);
-  const messageId = String(raw.message_id || "").trim().slice(0, 80);
-  const rawModel = String(raw.raw_model || raw.model || "unknown").trim().slice(0, 120);
+  const deviceId = clip(String(raw.device_id || deviceDefaults.device_id || "unknown").trim(), 80);
+  const deviceName = clip(String(raw.device_name || deviceDefaults.device_name || deviceId).trim(), 80);
+  const sourceType = clip(String(raw.source_type || deviceDefaults.source_type || "plugin").trim(), 32);
+  const accountId = clip(String(raw.account_id || deviceDefaults.account_id || "unknown").trim(), 120);
+  const project = clip(String(raw.project || "(workspace)").trim(), 80) || "(workspace)";
+  const sessionId = clip(scalarId(raw.session_id), 80);
+  const requestId = clip(scalarId(raw.request_id), 80);
+  const messageId = clip(scalarId(raw.message_id), 80);
+  const rawModel = clip(scalarId(raw.raw_model) || scalarId(raw.model) || "unknown", 120);
 
   const eventKey =
     typeof raw.event_key === "string" && /^[a-f0-9]{16,64}$/.test(raw.event_key)
       ? raw.event_key
-      : buildEventKey({ requestId, messageId, deviceId, sessionId, uuid: raw.uuid || "" });
+      : buildEventKey({ requestId, messageId, deviceId, sessionId, uuid: scalarId(raw.uuid) });
 
-  const providerHint = normalizeProvider(raw.provider || "");
+  const providerHint = normalizeProvider(scalarId(raw.provider));
   const { canonicalModel, provider, costUsd } = calculateCostUsd({
     model: rawModel,
     providerHint,
@@ -773,8 +974,8 @@ export function sanitizeIngestedEvent(raw, deviceDefaults = {}) {
     request_id: requestId,
     message_id: messageId,
     raw_model: rawModel,
-    canonical_model: normalizeModel(canonicalModel).slice(0, 80),
-    provider: provider.slice(0, 32),
+    canonical_model: clip(normalizeModel(canonicalModel), 80),
+    provider: clip(provider, 32),
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     cache_read_tokens: cacheReadTokens,

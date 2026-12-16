@@ -22,7 +22,14 @@ const SECRETISH = /(sk-[A-Za-z0-9_-]{8,}|sk_live|eyJ[A-Za-z0-9_-]{10,}|bearer\s+
 /** Redact credentials, tokens, headers, and URL userinfo from logs/errors/HTTP responses. */
 export function redactSecrets(input, max = 300) {
   if (input == null) return "";
-  let s = String(input).replace(/[\u0000-\u001f\u007f]/g, " ");
+  const s = redactSecretTokens(String(input).replace(/[\u0000-\u001f\u007f]/g, " ")).trim();
+  return max > 0 ? s.slice(0, max) : s;
+}
+
+/** Credential-pattern redaction only: preserves whitespace/newlines and length (for data exports). */
+export function redactSecretTokens(input) {
+  if (input == null) return "";
+  let s = String(input);
   // URLs with user:pass@host
   s = s.replace(/\b((?:https?|socks5h?|socks4a?|ftp|ssh|wss?):\/\/)[^\s/@:"'`]+:[^\s/@"'`]+@/gi, "$1<REDACTED>@");
   // Sensitive headers & Bearer tokens
@@ -32,8 +39,7 @@ export function redactSecrets(input, max = 300) {
   s = s.replace(/\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|xox[abp]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, "<REDACTED>");
   // Key-value secrets
   s = s.replace(/\b((?:access_token|refresh_token|oauth_token|api[_-]?key|refresh_secret|password|passwd|EGRESS_PROXY_URL)\s*[:=]\s*["']?)[^\s"',;\}]+/gi, "$1<REDACTED>");
-  s = s.trim();
-  return max > 0 ? s.slice(0, max) : s;
+  return s;
 }
 
 export function cleanStr(v, max = 120) {
@@ -319,8 +325,9 @@ function postUnix(socketPath, reqPath, headers, timeoutMs) {
         const chunks = [];
         let size = 0;
         res.on("data", (c) => {
-          size += c.length;
-          if (size <= 256 * 1024) chunks.push(c);
+          if (size >= 256 * 1024) return;
+          chunks.push(c.subarray(0, 256 * 1024 - size));
+          size += Math.min(c.length, 256 * 1024 - size);
         });
         res.on("end", () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString("utf8") }));
         res.on("error", reject);
@@ -330,6 +337,31 @@ function postUnix(socketPath, reqPath, headers, timeoutMs) {
     req.on("error", reject);
     req.end("{}");
   });
+}
+
+/** Read at most maxBytes of a fetch Response body; a hostile/huge upstream can't exhaust memory. */
+export async function readCappedText(res, maxBytes) {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const room = maxBytes - size;
+      if (value.length >= room) {
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, room));
+        size = maxBytes;
+        break;
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.length));
+      size += value.length;
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks, size).toString("utf8");
 }
 
 async function postUrl(url, headers, timeoutMs) {
@@ -343,10 +375,10 @@ async function postUrl(url, headers, timeoutMs) {
       signal: ctrl.signal,
       redirect: "error",
     });
-    const text = (await res.text()).slice(0, 256 * 1024);
+    const text = await readCappedText(res, 256 * 1024);
     return { status: res.status, text };
   } catch (err) {
-    if (err && err.name === "AbortError") throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+    if (err && (err.name === "AbortError" || err.name === "TimeoutError")) throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
     throw err;
   } finally {
     clearTimeout(timer);
