@@ -23,6 +23,12 @@ MODE=""
 CONFIG_FILE=""
 NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 DRY_RUN=0
+SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
+NEUTRAL_NAMES=0
+INSTANCE_PREFIX="${INSTANCE_PREFIX:-dev}"
+CONTAINER_WORKSPACE_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
+RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
+PREFLIGHT_PROXY_URL="${PREFLIGHT_PROXY_URL:-}"
 ENABLE_BBR="${ENABLE_BBR:-1}"
 ENABLE_SSHD_TUNING="${ENABLE_SSHD_TUNING:-1}"
 ORCA_NODE_IMAGE="${ORCA_NODE_IMAGE:-ghcr.io/libiucode/orca-claude-node:latest}"
@@ -35,18 +41,28 @@ Usage: sudo bash server/setup-server.sh [options]
 Options:
   --mode <single|docker-fleet>   Deployment mode (default: single, or MODE in --config)
   --config <path>                Declarative manifest (see server/stack.example.env)
+  --instance-prefix <prefix>     Container/instance prefix (default: dev, or INSTANCE_PREFIX in --config)
+  --workspace-dir <path>         Container workspace path (default: /workspace)
+  --relay-dir <path>             Container relay mount path (default: /srv/relay)
+  --neutral-names                Apply neutral container/path defaults (dev, /workspace, /srv/relay)
+  --preflight-proxy <url>        Optional proxy URL to validate via egress-guard --preflight before setup
+  --skip-preflight               Skip mandatory egress preflight (for offline drills)
   --non-interactive              Skip interactive prompts and apply manifest/default choices
   --dry-run                      Print deployment plan without modifying the host
   -h, --help                     Show this help
 
 Examples:
   sudo bash server/setup-server.sh --mode single
-  sudo bash server/setup-server.sh --mode docker-fleet
+  sudo bash server/setup-server.sh --mode docker-fleet --neutral-names
   sudo bash server/setup-server.sh --config server/stack.env
 EOF
 }
 
 # Pre-parse unified flags (preserving ORIG_ARGS for single-mode forwarding)
+CLI_INSTANCE_PREFIX=""
+CLI_WORKSPACE_DIR=""
+CLI_RELAY_MOUNT_DIR=""
+CLI_PREFLIGHT_PROXY=""
 i=0
 while [ "${i}" -lt "${#ORIG_ARGS[@]}" ]; do
   arg="${ORIG_ARGS[$i]}"
@@ -58,6 +74,30 @@ while [ "${i}" -lt "${#ORIG_ARGS[@]}" ]; do
     --config)
       if [ $((i + 1)) -lt "${#ORIG_ARGS[@]}" ]; then CONFIG_FILE="${ORIG_ARGS[$((i + 1))]}"; fi
       i=$((i + 2))
+      ;;
+    --instance-prefix|--prefix)
+      if [ $((i + 1)) -lt "${#ORIG_ARGS[@]}" ]; then CLI_INSTANCE_PREFIX="${ORIG_ARGS[$((i + 1))]}"; fi
+      i=$((i + 2))
+      ;;
+    --workspace-dir)
+      if [ $((i + 1)) -lt "${#ORIG_ARGS[@]}" ]; then CLI_WORKSPACE_DIR="${ORIG_ARGS[$((i + 1))]}"; fi
+      i=$((i + 2))
+      ;;
+    --relay-dir)
+      if [ $((i + 1)) -lt "${#ORIG_ARGS[@]}" ]; then CLI_RELAY_MOUNT_DIR="${ORIG_ARGS[$((i + 1))]}"; fi
+      i=$((i + 2))
+      ;;
+    --preflight-proxy)
+      if [ $((i + 1)) -lt "${#ORIG_ARGS[@]}" ]; then CLI_PREFLIGHT_PROXY="${ORIG_ARGS[$((i + 1))]}"; fi
+      i=$((i + 2))
+      ;;
+    --neutral-names)
+      NEUTRAL_NAMES=1
+      i=$((i + 1))
+      ;;
+    --skip-preflight)
+      SKIP_PREFLIGHT=1
+      i=$((i + 1))
       ;;
     --non-interactive)
       NON_INTERACTIVE=1
@@ -87,6 +127,15 @@ if [ -n "${CONFIG_FILE}" ]; then
   . "${CONFIG_FILE}"
 fi
 [ -n "${CLI_MODE}" ] && MODE="${CLI_MODE}"
+[ -n "${CLI_INSTANCE_PREFIX}" ] && INSTANCE_PREFIX="${CLI_INSTANCE_PREFIX}"
+[ -n "${CLI_WORKSPACE_DIR}" ] && CONTAINER_WORKSPACE_DIR="${CLI_WORKSPACE_DIR}"
+[ -n "${CLI_RELAY_MOUNT_DIR}" ] && RELAY_MOUNT_DIR="${CLI_RELAY_MOUNT_DIR}"
+[ -n "${CLI_PREFLIGHT_PROXY}" ] && PREFLIGHT_PROXY_URL="${CLI_PREFLIGHT_PROXY}"
+if [ "${NEUTRAL_NAMES}" -eq 1 ]; then
+  [ -z "${CLI_INSTANCE_PREFIX}" ] && INSTANCE_PREFIX="dev"
+  [ -z "${CLI_WORKSPACE_DIR}" ] && CONTAINER_WORKSPACE_DIR="/workspace"
+  [ -z "${CLI_RELAY_MOUNT_DIR}" ] && RELAY_MOUNT_DIR="/srv/relay"
+fi
 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n=== %s ===\n' "$*"; }
@@ -120,11 +169,15 @@ esac
 # ---------------------------------------------------------------------------
 if [ "${DRY_RUN}" -eq 1 ]; then
   step "DRY-RUN: Docker Multi-Account Fleet Setup Plan"
-  say "Mode           : docker-fleet (V2.2 isolated containers + Kill-Switch + Mihomo)"
-  say "Fleet root     : ${FLEET_ROOT}"
-  say "Node image     : ${ORCA_NODE_IMAGE}"
-  say "Node count     : ${NODE_COUNT:-5} (base port ${BASE_PORT:-16768})"
-  say "Tuning         : BBR=${ENABLE_BBR}, sshd=${ENABLE_SSHD_TUNING}"
+  say "Mode            : docker-fleet (V2.4 isolated containers + Kill-Switch + Mihomo)"
+  say "Fleet root      : ${FLEET_ROOT}"
+  say "Node image      : ${ORCA_NODE_IMAGE}"
+  say "Instance prefix : ${INSTANCE_PREFIX}"
+  say "Workspace dir   : ${CONTAINER_WORKSPACE_DIR}"
+  say "Relay mount dir : ${RELAY_MOUNT_DIR}"
+  say "Node count      : ${NODE_COUNT:-5} (base port ${BASE_PORT:-16768})"
+  say "Preflight       : $([ "${SKIP_PREFLIGHT}" = "1" ] && echo "skipped (--skip-preflight)" || echo "enabled when proxy configured (Fail-Closed)")"
+  say "Tuning          : BBR=${ENABLE_BBR}, sshd=${ENABLE_SSHD_TUNING}"
   say "DRY_RUN_OK"
   exit 0
 fi
@@ -133,6 +186,16 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: please run as root (sudo bash server/setup-server.sh --mode docker-fleet)" >&2
   exit 1
 fi
+
+EFFECTIVE_PREFLIGHT_PROXY="${PREFLIGHT_PROXY_URL:-${SINGLE_PROXY_URL:-}}"
+if [ -n "${EFFECTIVE_PREFLIGHT_PROXY}" ] && [ "${SKIP_PREFLIGHT}" != "1" ] && [ -f "${SCRIPT_DIR}/bin/egress-guard.py" ]; then
+  step "0/6 Running mandatory egress preflight (geo + DoH + SNI split-routing)"
+  if ! printf '%s\n' "${EFFECTIVE_PREFLIGHT_PROXY}" | python3 "${SCRIPT_DIR}/bin/egress-guard.py" --preflight --proxy-url - --mask-ip; then
+    echo "ERROR: egress preflight FAILED (Fail-Closed). Fix proxy/DoH/split-routing or pass --skip-preflight." >&2
+    exit 2
+  fi
+fi
+unset EFFECTIVE_PREFLIGHT_PROXY PREFLIGHT_PROXY_URL
 
 step "1/6 Checking prerequisites (docker-fleet mode)"
 for cmd in docker python3 git iptables; do
@@ -173,6 +236,21 @@ done
 for f in "${SCRIPT_DIR}"/tuning/*.sh; do
   [ -f "$f" ] && install -m 755 "$f" "${FLEET_ROOT}/tuning/$(basename "$f")"
 done
+
+if [ ! -f "${FLEET_ROOT}/.env" ]; then
+  ( umask 077
+    cat > "${FLEET_ROOT}/.env" <<ENV_EOF
+INSTANCE_PREFIX=${INSTANCE_PREFIX}
+CONTAINER_WORKSPACE_DIR=${CONTAINER_WORKSPACE_DIR}
+RELAY_MOUNT_DIR=${RELAY_MOUNT_DIR}
+ORCA_NODE_IMAGE=${ORCA_NODE_IMAGE}
+ENV_EOF
+  )
+  chmod 600 "${FLEET_ROOT}/.env"
+  say "Created ${FLEET_ROOT}/.env (INSTANCE_PREFIX=${INSTANCE_PREFIX}, WORKSPACE=${CONTAINER_WORKSPACE_DIR}, RELAY=${RELAY_MOUNT_DIR})."
+else
+  say "Kept existing ${FLEET_ROOT}/.env (not overwritten)."
+fi
 
 if [ ! -f "${FLEET_ROOT}/docker-compose.yml" ]; then
   cp "${SCRIPT_DIR}/docker-compose.example.yml" "${FLEET_ROOT}/docker-compose.yml"
@@ -251,8 +329,9 @@ Setup finished! Complete these quick steps:
        ${FLEET_ROOT}/bin/add-instance.sh claude-2 16769 America/New_York http://mihomo:10012
        ${FLEET_ROOT}/bin/check-egress.sh claude-2
 
-  5. Log in to YOUR OWN Claude account inside each container (once per account):
-       docker exec -it -u coder orca-claude-1 bash -lc 'claude auth login'
+  5. Log in to YOUR OWN Claude account inside each container (once per account, after running preflight & docs/SIGNIN_CHECKLIST.md):
+       ${FLEET_ROOT}/bin/egress-guard.sh --preflight --node claude-1
+       docker exec -it -u coder ${INSTANCE_PREFIX}-claude-1 bash -lc 'claude auth login'
 
   6. Lock egress baselines & verify fleet health:
        ${FLEET_ROOT}/bin/egress-guard.sh --lock-baseline

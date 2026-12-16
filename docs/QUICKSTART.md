@@ -1,8 +1,8 @@
 # 小白从零搭建指南（Quickstart）
 
-本指南提供两条完整路径：
+本指南提供两条完整路径（也可以直接把 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 交给你的 AI 助手一键自动完成安装与验收）：
 - **路径 A：免 Docker 单账号极速版（推荐 80% 个人用户，2C2G VPS 约 3 分钟跑通）**
-- **路径 B：Docker 多账号物理隔离版（可选进阶，2–5+ 账号防关联隔离 + 限流自动接力）**
+- **路径 B：Docker 多账号物理隔离版（可选进阶，2–5+ 账号防关联隔离 + 限流自动接力 + v2.4 中性命名与强制预检）**
 
 ---
 
@@ -73,7 +73,12 @@ powershell -ExecutionPolicy Bypass -File .\orca-client-my-laptop\install-bundle.
 
 ### A.4 由本人完成一次 Claude 账号登录并跑通第一条命令
 
+> 上号前请先核对 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)**（干净独立浏览器 Profile、固定同出口代理、成对语言对齐 `en-US,en`）。
+
 ```bash
+# 0. 若配置了代理，先执行一次性出口 + DoH + SNI 分流预检
+orca-claude egress-check --preflight --mask-ip
+
 # 1. 使用者本人在自己的 VPS 实例上完成一次 OAuth 登录（或填个人 API Key）
 ssh root@203.0.113.10 "su - coder -c 'claude auth login'"
 
@@ -126,18 +131,18 @@ cd /opt/orca-fleet && docker build -t orca-claude-node:v2 .
 nano /opt/orca-fleet/mihomo/config.yaml
 cd /opt/orca-fleet && docker compose up -d mihomo
 
-# 2. 添加节点并校验出口 IP 纯净度
-/opt/orca-fleet/bin/add-instance.sh claude-1 16768 America/Los_Angeles http://mihomo:10011
-/opt/orca-fleet/bin/check-egress.sh claude-1
+# 2. 添加节点（v2.4 默认在创建前自动执行 --preflight 校验 DoH/地区/SNI 分流，--neutral-names 启用中性容器前缀与路径）
+printf '%s\n' 'http://mihomo:10011' | /opt/orca-fleet/bin/add-instance.sh --neutral-names claude-1 16768 America/Los_Angeles -
+/opt/orca-fleet/bin/egress-guard.sh --preflight --node claude-1 --mask-ip
 
-/opt/orca-fleet/bin/add-instance.sh claude-2 16769 America/New_York http://mihomo:10012
-/opt/orca-fleet/bin/check-egress.sh claude-2
+printf '%s\n' 'http://mihomo:10012' | /opt/orca-fleet/bin/add-instance.sh --neutral-names claude-2 16769 America/New_York -
+/opt/orca-fleet/bin/egress-guard.sh --preflight --node claude-2 --mask-ip
 
 # 3. 锁定出口基准（防代理漂移熔断）
 /opt/orca-fleet/bin/egress-guard.sh --lock-baseline
 
-# 4. 在每个容器内由账号持有人本人登录一次 Claude
-docker exec -it -u coder orca-claude-1 bash -lc 'claude auth login'
+# 4. 对照 docs/SIGNIN_CHECKLIST.md 后，在每个容器内由账号持有人本人登录一次 Claude
+docker exec -it -u coder dev-claude-1 bash -lc 'claude auth login'
 
 # 5. 检查服务端总览
 /opt/orca-fleet/bin/fleet-status.sh --check-rtt

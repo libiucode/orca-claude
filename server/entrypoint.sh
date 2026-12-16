@@ -27,9 +27,21 @@ if [ -f "/usr/share/zoneinfo/${TARGET_TZ}" ]; then
 fi
 export TZ="${TARGET_TZ}"
 
-# 2. Ensure isolated coder home directories exist with proper ownership
-mkdir -p /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local/bin
-chown coder:coder /home/coder /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local /home/coder/.local/bin
+# 2. Ensure isolated coder home, neutral workspace & relay paths exist (v2.4)
+WS_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
+RELAY_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
+mkdir -p "${WS_DIR}" /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local/bin
+chown coder:coder /home/coder "${WS_DIR}" /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local /home/coder/.local/bin
+
+# Backward-compatible bridge between neutral RELAY_MOUNT_DIR (default /srv/relay) and legacy /git-relay
+if [ "${RELAY_DIR}" != "/git-relay" ]; then
+  if [ -d "${RELAY_DIR}" ] && [ ! -e /git-relay ]; then
+    ln -sfn "${RELAY_DIR}" /git-relay
+  elif [ -d /git-relay ] && [ ! -e "${RELAY_DIR}" ]; then
+    mkdir -p "$(dirname "${RELAY_DIR}")"
+    ln -sfn /git-relay "${RELAY_DIR}"
+  fi
+fi
 
 if [ ! -f /home/coder/.bashrc ]; then
   cp /etc/skel/.bashrc /home/coder/.bashrc 2>/dev/null || touch /home/coder/.bashrc
@@ -39,17 +51,20 @@ grep -q "ORCA_USER_DATA_PATH" /home/coder/.bashrc || cat >> /home/coder/.bashrc 
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
 export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 [ -f /etc/profile.d/orca-env.sh ] && source /etc/profile.d/orca-env.sh
 [ -f /etc/profile.d/orca-proxy.sh ] && source /etc/profile.d/orca-proxy.sh
 RC_EOF
 chown coder:coder /home/coder/.bashrc
 
-# Always disable Claude Code background auto-updater across all login/non-login shells
+# Always disable Claude Code background auto-updater and non-essential traffic across all shells
 cat > /etc/profile.d/orca-env.sh <<'ENV_EOF'
 export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 ENV_EOF
 chmod 644 /etc/profile.d/orca-env.sh
 export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 # 3. Per-container egress proxy bridge (hides upstream credentials from coder env AND argv)
 # Preferred: EGRESS_PROXY_URL_FILE (compose `secrets:` -> /run/secrets/..., root:root 0400)
@@ -166,6 +181,7 @@ export all_proxy="http://127.0.0.1:18080"
 export NO_PROXY="127.0.0.1,localhost,::1"
 export no_proxy="127.0.0.1,localhost,::1"
 export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 PROXY_EOF
   chmod 644 /etc/profile.d/orca-proxy.sh
   # shellcheck disable=SC1091
@@ -198,11 +214,21 @@ if [ ! -x /opt/orca-server/bin/orca-ide ]; then
   fi
 fi
 
+# Strip redundant fleet/product-branded environment variables before dropping to coder (v2.4)
+while IFS='=' read -r _k _rest; do
+  case "${_k}" in
+    ORCA_FLEET_*|CLAUDE_FLEET_*) unset "${_k}" ;;
+  esac
+done < <(env)
+unset INSTANCE_PREFIX CONTAINER_WORKSPACE_DIR RELAY_MOUNT_DIR
+
 export HOME=/home/coder
 export USER=coder
 export LOGNAME=coder
 export PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 # [E5] Resource bounds.
 # ORCA_TERMINAL_MEMORY_MAX is NOT used here: in orcad 1.4.310 it is applied through a
@@ -216,7 +242,7 @@ if [ -n "${ORCAD_MAX_OLD_SPACE_MB:-}" ] && [ "${ORCAD_MAX_OLD_SPACE_MB}" -ge 512
 fi
 PORT="${ORCA_PORT:-16768}"
 
-cd /home/coder/workspaces
+cd "${WS_DIR}"
 exec gosu coder /opt/orca-server/bin/orca-ide serve \
   --bind 0.0.0.0 \
   --port "${PORT}" \

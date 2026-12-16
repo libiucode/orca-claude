@@ -44,11 +44,12 @@ python3 -m py_compile \
   "${ROOT}/tests/test_fleet_probe_rtt.py" \
   "${ROOT}/tests/test_egress_guard.py" \
   "${ROOT}/tests/test_fleet_run.py" \
-  "${ROOT}/tests/test_windows_ps_lint.py"
+  "${ROOT}/tests/test_windows_ps_lint.py" \
+  "${ROOT}/tests/test_v24_neutralization_and_protocol.py"
 echo "ok   - all Python scripts compiled cleanly"
 
-echo "=== 3/7 Fleet probe V2.1 + egress-guard V2.2 unit tests ==="
-python3 -m unittest tests/test_fleet_probe_rtt.py tests/test_egress_guard.py -v
+echo "=== 3/7 Fleet probe V2.1 + egress-guard V2.2/V2.4 + neutralization/protocol unit tests ==="
+python3 -m unittest tests/test_fleet_probe_rtt.py tests/test_egress_guard.py tests/test_v24_neutralization_and_protocol.py -v
 
 echo "=== 4/7 Fleet runtime, secrets hygiene & signal cleanup tests ==="
 python3 -W error::ResourceWarning -m unittest tests/test_fleet_run.py

@@ -8,7 +8,8 @@
 
 ## 1. 严格「1 账号 = 1 容器 = 1 独立出口 IP + 匹配时区」
 
-- 每个节点 `orca-claude-N` 拥有完全独立的持久化目录 `/opt/orca-fleet/instances/claude-N/home:/home/coder`；
+- 每个节点（默认中性命名 `${INSTANCE_PREFIX}-claude-N`，向后兼容既有 `orca-claude-N`）拥有完全独立的持久化目录 `/opt/orca-fleet/instances/claude-N/home:/home/coder` 与中性工作目录 `/workspace`（`CONTAINER_WORKSPACE_DIR`）、中性中继挂载点 `/srv/relay`（`RELAY_MOUNT_DIR`，自动向后兼容 `/git-relay`）；
+- 容器运行时自动剥离 `ORCA_FLEET_*` / `CLAUDE_FLEET_*` 等冗余产品/号池特征环境变量，并在 `Dockerfile`、`entrypoint.sh` 与 `orca-single.service` 全链路固定 `DISABLE_AUTOUPDATER=1` 与 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；
 - 每个容器只登录 **1 个** Claude 账号，禁止在同一容器反复切换多个账号；
 - 每个容器通过只读密钥文件 `EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url`（宿主机 `/opt/orca-fleet/secrets/<node>.proxy`，`root:root 0600`）固定绑定 Mihomo 的 **1 个专属入站端口**（如 `10011`、`10012`……），该端口再固定映射至 **1 条干净的住宅/ISP 独立出口**；
 - 容器 `TZ` 环境变量应与出口 IP 所在地区保持一致（如美西节点设 `America/Los_Angeles`，美东设 `America/New_York`）；
@@ -57,7 +58,10 @@
   - `--lock-baseline` 将各节点验证后的 `ip / country / asn / org` 原子写入 `0600` 的 `egress_baseline.json`（`flock` + `os.replace`）；
   - 首次采样超时自动间隔 2s 原位复测 1 次，仅瞬时超时记为 `transient_timeout` 告警而不误删基准；
   - 遇确定性 IP/国家/ASN 漂移、国家识别失败（Fail-Closed）或代理鉴权拒收（HTTP 407 等），自动通过 `flock` 写入 `cooldowns.json`（`reason=egress_drift:<detail>`），立即阻断 `fleet-pick` 继续派发任务，直至人工 `--clear-drift <node>` 或重新 `--lock-baseline`；
-  - `--check-split`（仅低频人工/上号时触发）比对常规出口与 Cloudflare `/cdn-cgi/trace`（零凭据，不碰业务接口），检出分流立即标出 `split_routing_detected` 告警。
+  - `--check-split`（仅低频人工/上号时触发）比对常规出口与 Cloudflare `/cdn-cgi/trace`（零凭据，不碰业务接口），检出分流立即标出 `split_routing_detected` 告警；
+  - **v2.4 `--check-doh` 加密 DNS 预检**：经代理/节点依次探活多主备数字 IP DoH 端点（`1.1.1.1` / `8.8.8.8` / `9.9.9.9` `/dns-query`，禁 Keep-Alive 短连接），全部不可达时 Fail-Closed 返回非零退出码；
+  - **v2.4 `--preflight` 建节点/上号前一站式强制预检**：串联执行「出口 IP + 受限地区 Fail-Closed 校验 → DoH 加密 DNS 连通性检查 → 通用 Cloudflare 与目标 AI 域名 `/cdn-cgi/trace` SNI 分流一致性校验 → 出口时区对齐建议」；`setup-server.sh`、`setup-single.sh`、`add-instance.sh` 在配置代理时默认自动触发（支持 `--skip-preflight` 供离线演练）。
+- **标准隔离浏览器上号核对清单**：每次新节点/新实例上号前，请务必对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 完成预检、干净独立浏览器 Profile、固定同出口代理及成对语言环境（`intl.accept_languages` / `intl.selected_languages` 设为 `en-US,en`）对齐。
 - **RTT 延迟探针（`egress-probe.sh`）**：仅通过容器本地 `gost -> mihomo` 向 `https://api.anthropic.com/` 发送 4 次**无认证、无 Cookie、无账号标识的 `HEAD` 请求**，且严格遵守：
   - 每节点每 15 分钟最多探测一次（`ORCA_RTT_TTL_SEC=900`）；
   - **节点处于 `busy` 状态时绝不探测**，不与正在运行的 Claude 对话抢占出口连接。
@@ -78,6 +82,9 @@ ssh <your-vps> "ss -tlnp | grep -E ':(16768|16769|16770|16771|16772)'"
 # 3. 确认容器内无法直连公网（绕过代理必须超时/失败）
 ssh <your-vps> "docker exec -u coder orca-claude-1 bash -lc 'curl --noproxy \"*\" --max-time 4 -sI https://1.1.1.1 && echo LEAK_WARNING || echo KILLSWITCH_OK'"
 
-# 4. 确认新节点走的是目标干净出口 IP
+# 4. 确认新节点走的是目标干净出口 IP、DoH 畅通且无 SNI 分流
+orca-claude egress-check --preflight --node claude-1 --mask-ip
 ssh <your-vps> "/opt/orca-fleet/bin/check-egress.sh claude-1"
 ```
+
+> 上号前完整核对清单见 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)**；AI 助手自安装安全协议见 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)**。

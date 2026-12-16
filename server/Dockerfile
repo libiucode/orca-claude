@@ -62,8 +62,15 @@ RUN mkdir -p /tmp/claude-install-home /opt/claude-code \
   && rm -rf /tmp/claude-install-home \
   && su - coder -c "claude --version && node -v && (command -v orca-ide >/dev/null 2>&1 && orca-ide --version || echo 'orca-ide: deferred to runtime cache')"
 
-# Disable Claude Code background auto-updater across all shells/exec sessions
+# Disable Claude Code background auto-updater and non-essential telemetry across all shells
 ENV DISABLE_AUTOUPDATER=1
+ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+# Neutral default workspace and relay mount directories (legacy /home/coder/workspaces remains supported)
+RUN mkdir -p /workspace /srv/relay /home/coder/workspaces \
+  && chown coder:coder /workspace /srv/relay /home/coder/workspaces
+
+WORKDIR /workspace
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 # Credential-free egress RTT probe used by fleet-status --check-rtt (installed by entrypoint)

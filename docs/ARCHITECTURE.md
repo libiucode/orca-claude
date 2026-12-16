@@ -13,8 +13,10 @@
 3. **宿主机调度与执行层（`server/bin/`）**：
    - `fleet_probe.py`：统一承载 `fleet-status.sh`、`fleet-pick.sh`、`fleet-repos.sh` 的高速宿主机探测与打分逻辑；
    - `fleet-run.py` + `handoff-wip.sh`：负责原子抢锁、Git 快路径对齐、实时流式输出、限流检测与跨号 WIP 自动接力。
-4. **物理隔离容器层（`server/Dockerfile` + `server/entrypoint.sh`）**：
-   - 容器运行在受 `ORCA-KILLSWITCH` 保护的 `br-orca-claude` 隔离网桥中，出口经 `gost (127.0.0.1:18080) -> orca-mihomo (172.30.0.2:1001N) -> 独立住宅代理`。
+4. **物理隔离与标识中性化容器层（`server/Dockerfile` + `server/entrypoint.sh`）**：
+   - 容器运行在受 `ORCA-KILLSWITCH` 保护的 `br-orca-claude` 隔离网桥中，出口经 `gost (127.0.0.1:18080) -> ${INSTANCE_PREFIX}-mihomo (172.30.0.2:1001N) -> 独立住宅代理`；
+   - v2.4 支持可配置 `INSTANCE_PREFIX`、中性工作目录 `CONTAINER_WORKSPACE_DIR`（默认 `/workspace`）与中性中继路径 `RELAY_MOUNT_DIR`（默认 `/srv/relay`，自动向后兼容 `/git-relay`）；启动降权至 `coder` 前自动剥离冗余 `ORCA_FLEET_*` / `CLAUDE_FLEET_*` 变量并固化 `DISABLE_AUTOUPDATER=1` 与 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；
+   - 开服与建节点支持强制 `egress-guard.py --preflight`（受限地区 Fail-Closed + 多主备数字 IP DoH 连通性 + 通用/目标 AI 域名 `/cdn-cgi/trace` SNI 分流校验 + 时区建议），双端 CLI 提供离线 `capabilities --json` 以支撑 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 自安装协议。
 
 ---
 

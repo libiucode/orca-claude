@@ -1,35 +1,86 @@
 #!/usr/bin/env bash
 # add-instance.sh — Create and start a new isolated Claude + Orca node container.
 #
-# Usage: add-instance.sh <name> <port> [timezone] [proxy-url|-]
+# Usage: add-instance.sh [options] <name> <port> [timezone] [proxy-url|-]
+#   Options:
+#     --prefix, --instance-prefix <pfx>  Container name prefix (default: INSTANCE_PREFIX or 'orca')
+#     --workspace-dir <path>             In-container workspace path (default: /workspace)
+#     --relay-dir <path>                 In-container relay mount path (default: /srv/relay)
+#     --neutral-names                    Apply neutral naming (prefix=dev, /workspace, /srv/relay)
+#     --skip-preflight                   Skip mandatory DoH + egress split-routing preflight
+#     --dry-run                          Render compose snippet and validate inputs without Docker
 #   proxy-url '-' (recommended) reads the URL from stdin so credentials never appear in
 #   ps/argv/shell history; EGRESS_PROXY_URL in the environment is also accepted.
 # Example: printf '%s\n' 'http://mihomo:10012' | add-instance.sh claude-2 16769 America/New_York -
 set -euo pipefail
 umask 077
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FLEET_ROOT="${FLEET_ROOT:-/opt/orca-fleet}"
 IMAGE_NAME="${ORCA_NODE_IMAGE:-orca-claude-node:v2}"
+INSTANCE_PREFIX="${INSTANCE_PREFIX:-orca}"
+CONTAINER_WORKSPACE_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
+RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
+MIHOMO_HOST_IP="${MIHOMO_HOST_IP:-172.30.0.2}"
+SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
+DRY_RUN=0
 
-if [ $# -lt 2 ]; then
-  echo "Usage: $0 <name> <port> [timezone] [proxy-url|-]" >&2
+POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix|--instance-prefix) INSTANCE_PREFIX="${2:-}"; shift 2 ;;
+    --workspace-dir) CONTAINER_WORKSPACE_DIR="${2:-}"; shift 2 ;;
+    --relay-dir) RELAY_MOUNT_DIR="${2:-}"; shift 2 ;;
+    --neutral-names)
+      INSTANCE_PREFIX="dev"
+      CONTAINER_WORKSPACE_DIR="/workspace"
+      RELAY_MOUNT_DIR="/srv/relay"
+      shift
+      ;;
+    --skip-preflight) SKIP_PREFLIGHT=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help)
+      echo "Usage: $0 [options] <name> <port> [timezone] [proxy-url|-]"
+      echo "  Options: --prefix <pfx> --workspace-dir <dir> --relay-dir <dir> --neutral-names --skip-preflight --dry-run"
+      exit 0
+      ;;
+    --) shift; while [ $# -gt 0 ]; do POS+=("$1"); shift; done ;;
+    -*)
+      if [ "$1" = "-" ]; then
+        POS+=("$1"); shift
+      else
+        echo "ERROR: unknown option: $1" >&2
+        exit 1
+      fi
+      ;;
+    *) POS+=("$1"); shift ;;
+  esac
+done
+
+if [ "${#POS[@]}" -lt 2 ]; then
+  echo "Usage: $0 [options] <name> <port> [timezone] [proxy-url|-]" >&2
   echo "  proxy-url '-' (recommended) reads the URL from stdin so credentials stay off argv." >&2
   echo "Example: printf '%s\n' 'http://mihomo:10012' | $0 claude-2 16769 America/New_York -" >&2
   exit 1
 fi
 
-NAME="$1"
-PORT="$2"
-TZ_VAL="${3:-America/Los_Angeles}"
-PROXY_VAL="${4:-${EGRESS_PROXY_URL:-}}"
+NAME="${POS[0]}"
+PORT="${POS[1]}"
+TZ_VAL="${POS[2]:-America/Los_Angeles}"
+PROXY_ARG="${POS[3]:-}"
+PROXY_VAL="${PROXY_ARG:-${EGRESS_PROXY_URL:-}}"
 if [ "${PROXY_VAL}" = "-" ]; then
   IFS= read -r PROXY_VAL || true
-elif [ -n "${4:-}" ]; then
+elif [ -n "${PROXY_ARG}" ]; then
   case "${PROXY_VAL}" in
     *://*:*@*) echo "[WARN] proxy credentials passed on argv are visible in ps; prefer '-' + stdin" >&2 ;;
   esac
 fi
 
+if [[ ! "${INSTANCE_PREFIX}" =~ ^[a-z0-9][a-z0-9_-]{0,24}$ ]]; then
+  echo "ERROR: invalid INSTANCE_PREFIX '${INSTANCE_PREFIX}' (use lowercase letters, digits, hyphens/underscores)" >&2
+  exit 1
+fi
 if [[ ! "${NAME}" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
   echo "ERROR: invalid instance name '${NAME}' (use lowercase letters, digits, hyphens/underscores)" >&2
   exit 1
@@ -40,6 +91,14 @@ if [[ ! "${PORT}" =~ ^[0-9]{2,5}$ ]] || [ "${PORT}" -lt 1024 ] || [ "${PORT}" -g
 fi
 if [[ ! "${TZ_VAL}" =~ ^[A-Za-z0-9_+/-]{1,64}$ ]]; then
   echo "ERROR: invalid timezone '${TZ_VAL}'" >&2
+  exit 1
+fi
+if [[ ! "${CONTAINER_WORKSPACE_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+  echo "ERROR: invalid CONTAINER_WORKSPACE_DIR '${CONTAINER_WORKSPACE_DIR}'" >&2
+  exit 1
+fi
+if [[ ! "${RELAY_MOUNT_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+  echo "ERROR: invalid RELAY_MOUNT_DIR '${RELAY_MOUNT_DIR}'" >&2
   exit 1
 fi
 if [ -z "${PROXY_VAL}" ]; then
@@ -53,15 +112,91 @@ case "${PROXY_VAL}" in
     ;;
 esac
 
+CONTAINER_NAME="${INSTANCE_PREFIX}-${NAME}"
+HOST_NAME="${INSTANCE_PREFIX}-node-${NAME}"
+
+render_compose_block() {
+  cat <<EOF
+
+  ${NAME}:
+    image: ${IMAGE_NAME}
+    container_name: ${CONTAINER_NAME}
+    hostname: ${HOST_NAME}
+    init: true
+    restart: unless-stopped
+    depends_on:
+      - mihomo
+    networks:
+      - z_claude_isolated
+    env_file:
+      - ./instances/${NAME}/.env
+    environment:
+      - EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url
+      - CONTAINER_WORKSPACE_DIR=${CONTAINER_WORKSPACE_DIR}
+      - RELAY_MOUNT_DIR=${RELAY_MOUNT_DIR}
+      - DISABLE_AUTOUPDATER=1
+      - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    ports:
+      - "127.0.0.1:${PORT}:${PORT}"
+    volumes:
+      - ./instances/${NAME}/home:/home/coder
+      - ./instances/${NAME}/workspace:${CONTAINER_WORKSPACE_DIR}
+      - ./git-relay:${RELAY_MOUNT_DIR}
+      - ./secrets/${NAME}.proxy:/run/secrets/egress_proxy_url:ro
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    shm_size: 256m
+    mem_limit: 3g
+EOF
+}
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+  echo "=== DRY-RUN: add-instance (${CONTAINER_NAME}) ==="
+  echo "  Instance Prefix : ${INSTANCE_PREFIX}"
+  echo "  Container Name  : ${CONTAINER_NAME}"
+  echo "  Hostname        : ${HOST_NAME}"
+  echo "  Workspace Dir   : ${CONTAINER_WORKSPACE_DIR}"
+  echo "  Relay Mount Dir : ${RELAY_MOUNT_DIR}"
+  echo "  Preflight       : $([ "${SKIP_PREFLIGHT}" = "1" ] && echo "skipped (--skip-preflight)" || echo "enabled (Fail-Closed)")"
+  render_compose_block
+  echo "DRY_RUN_OK"
+  exit 0
+fi
+
+# Mandatory preflight before creating node (Fail-Closed on restricted region / DoH failure / SNI split routing)
+if [ "${SKIP_PREFLIGHT}" != "1" ]; then
+  GUARD_PY="${SCRIPT_DIR}/egress-guard.py"
+  [ -f "${GUARD_PY}" ] || GUARD_PY="${FLEET_ROOT}/bin/egress-guard.py"
+  if [ -f "${GUARD_PY}" ]; then
+    PREFLIGHT_PROXY="${PROXY_VAL}"
+    # Translate in-bridge Docker alias `mihomo` to its fixed bridge IP for host-side preflight
+    case "${PREFLIGHT_PROXY}" in
+      *"://mihomo:"*) PREFLIGHT_PROXY="${PREFLIGHT_PROXY/"://mihomo:"/"://${MIHOMO_HOST_IP}:"}" ;;
+      *"@mihomo:"*)   PREFLIGHT_PROXY="${PREFLIGHT_PROXY/"@mihomo:"/"@${MIHOMO_HOST_IP}:"}" ;;
+    esac
+    echo "=== Running mandatory egress preflight (DoH + geo + SNI split-routing) ===" >&2
+    if ! printf '%s\n' "${PREFLIGHT_PROXY}" | python3 "${GUARD_PY}" --preflight --expected-tz "${TZ_VAL}" --proxy-url - --mask-ip; then
+      echo "ERROR: egress preflight FAILED (Fail-Closed). Refusing to create node '${CONTAINER_NAME}'." >&2
+      echo "       Fix the proxy/DoH/split-routing issue first, or pass --skip-preflight for offline drills." >&2
+      exit 2
+    fi
+    unset PREFLIGHT_PROXY
+  fi
+fi
+
 DIR="${FLEET_ROOT}/instances/${NAME}"
 if [ -d "${DIR}" ]; then
   echo "Instance already exists: ${DIR}" >&2
   exit 1
 fi
 
-mkdir -p "${DIR}/home" "${FLEET_ROOT}/secrets"
+mkdir -p "${DIR}/home" "${DIR}/workspace" "${FLEET_ROOT}/secrets"
 chmod 700 "${FLEET_ROOT}/secrets"
-chown -h 1001:1001 "${DIR}/home"
+chown -h 1001:1001 "${DIR}/home" "${DIR}/workspace"
 # Write upstream proxy URL strictly into a root-only 0600 secret file (never in .env / Config.Env).
 SECRET_FILE="${FLEET_ROOT}/secrets/${NAME}.proxy"
 ( set -o noclobber; printf '%s\n' "${PROXY_VAL}" > "${SECRET_FILE}" )
@@ -75,40 +210,10 @@ ENV_EOF
 unset PROXY_VAL EGRESS_PROXY_URL
 chmod 600 "${DIR}/.env"
 
-cat >> "${FLEET_ROOT}/docker-compose.yml" <<EOF
-
-  ${NAME}:
-    image: ${IMAGE_NAME}
-    container_name: orca-${NAME}
-    hostname: fleet-${NAME}
-    init: true
-    restart: unless-stopped
-    depends_on:
-      - mihomo
-    networks:
-      - z_claude_isolated
-    env_file:
-      - ./instances/${NAME}/.env
-    environment:
-      - EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url
-    ports:
-      - "127.0.0.1:${PORT}:${PORT}"
-    volumes:
-      - ./instances/${NAME}/home:/home/coder
-      - ./git-relay:/git-relay
-      - ./secrets/${NAME}.proxy:/run/secrets/egress_proxy_url:ro
-    dns:
-      - 1.1.1.1
-      - 8.8.8.8
-    sysctls:
-      net.ipv6.conf.all.disable_ipv6: 1
-      net.ipv6.conf.default.disable_ipv6: 1
-    shm_size: 256m
-    mem_limit: 3g
-EOF
+render_compose_block >> "${FLEET_ROOT}/docker-compose.yml"
 
 cd "${FLEET_ROOT}"
 docker compose up -d "${NAME}"
 sleep 5
 # Filter the pairing code (a bearer credential) out of the echoed log tail.
-docker logs --tail 25 "orca-${NAME}" 2>&1 | sed -E 's#(orca://pair\?code=)[A-Za-z0-9._-]+#\1<redacted: use orca-claude pair>#g'
+docker logs --tail 25 "${CONTAINER_NAME}" 2>&1 | sed -E 's#(orca://pair\?code=)[A-Za-z0-9._-]+#\1<redacted: use orca-claude pair>#g'

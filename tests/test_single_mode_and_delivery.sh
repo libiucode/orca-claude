@@ -134,6 +134,15 @@ case "${CMD}" in
       echo '{"killswitch":true,"mihomo":"running","instances":[{"instance":"claude-1","ready":true,"status":"READY"},{"instance":"claude-2","ready":true,"status":"READY"}]}'
     fi
     ;;
+  *"egress-guard.sh --status-summary"*)
+    if [ "${MOCK_PREFLIGHT_STATE:-skip}" = "pass" ]; then
+      echo '{"ok":true,"hasPreflight":true,"baselineNodeCount":2,"preflight":{"ok":true,"country":"US","dohReachable":true,"splitRoutingDetected":false,"recommendedTz":"America/Los_Angeles","checked_at":"2026-12-16T00:00:00Z"}}'
+    elif [ "${MOCK_PREFLIGHT_STATE:-skip}" = "warn" ]; then
+      echo '{"ok":true,"hasPreflight":false,"baselineNodeCount":0,"preflight":null}'
+    else
+      echo "OK"
+    fi
+    ;;
   *)
     echo "OK"
     ;;
@@ -189,10 +198,14 @@ EOF
 CLI="${ROOT}/client/orca-claude.sh"
 SSH_LOG="$T/mock-ssh.log"
 
-# 3a. doctor single PASS
-DOC_S_PASS="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/single.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" MOCK_SSH_LOG="${SSH_LOG}" ORCA_DOCTOR_LISTENING_PORTS="127.0.0.1:16768" bash "${CLI}" doctor --json)"
+# 3a. doctor single PASS (including egress_preflight summary PASS & SKIP resilience)
+DOC_S_PASS="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/single.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" MOCK_SSH_LOG="${SSH_LOG}" MOCK_PREFLIGHT_STATE="pass" ORCA_DOCTOR_LISTENING_PORTS="127.0.0.1:16768" bash "${CLI}" doctor --json)"
 RC=$?
-check "doctor (single PASS) rc0 & ok=true" "[ ${RC} -eq 0 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] and d[\"mode\"]==\"single\" and d[\"fail\"]==0 and len(d[\"checks\"])==6' \"\$DOC_S_PASS\""
+check "doctor (single PASS) rc0 & ok=true with egress_preflight PASS" "[ ${RC} -eq 0 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] and d[\"mode\"]==\"single\" and d[\"fail\"]==0 and len(d[\"checks\"])==7 and any(c[\"id\"]==\"egress_preflight\" and c[\"status\"]==\"PASS\" for c in d[\"checks\"])' \"\$DOC_S_PASS\""
+
+DOC_S_SKIP="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/single.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" MOCK_PREFLIGHT_STATE="skip" ORCA_DOCTOR_LISTENING_PORTS="127.0.0.1:16768" bash "${CLI}" doctor --json)"
+RC=$?
+check "doctor (single preflight unavailable -> SKIP, no crash)" "[ ${RC} -eq 0 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] and d[\"fail\"]==0 and any(c[\"id\"]==\"egress_preflight\" and c[\"status\"]==\"SKIP\" for c in d[\"checks\"])' \"\$DOC_S_SKIP\""
 
 # 3b. doctor single WARN (not logged in yet -> rc0, warn >= 1, self-login hint)
 DOC_S_WARN="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/single.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" MOCK_SINGLE_UNAUTH=1 ORCA_DOCTOR_LISTENING_PORTS="127.0.0.1:16768" bash "${CLI}" doctor --json)"

@@ -10,7 +10,7 @@
 | 是否需要安装 WSL2 | 需要（Win11 `wsl --install`） | **不需要**，Windows 10/11 系统自带 OpenSSH 即可 |
 | 单账号 / 多账号模式 | 完整支持 `single` 与 `docker-fleet` | 完整支持 `single` 与 `docker-fleet` |
 | 一键接入包支持 | `bash install-bundle.sh` | `powershell -ExecutionPolicy Bypass -File .\install-bundle.ps1` |
-| 一键验收命令 | `orca-claude doctor [--json]` | `orca-claude doctor [--json]` |
+| 能力探测与一键验收 | `orca-claude capabilities --json` / `doctor --json` / `egress-check --preflight` | `orca-claude capabilities --json` / `doctor --json` / `egress-check --preflight` |
 | CLI 响应速度 | **极快（~1 秒）**：支持 SSH `ControlMaster` 热复用 | 较快（~3–4 秒）：Windows 原生 OpenSSH 暂不支持 Unix `ControlMaster` |
 | Orca 桌面端隧道 | 按端口独立隧道，自动转发到 Windows `127.0.0.1` | 按端口独立后台隧道（Scheduled Task 开机自启） |
 
@@ -99,13 +99,17 @@ powershell -ExecutionPolicy Bypass -File .\client\windows\install-windows.ps1
 ### 第 3 步：新开一个 PowerShell 窗口验收
 
 ```powershell
+orca-claude capabilities --json
 orca-claude doctor
 orca-claude doctor --json
+orca-claude egress-check --preflight --mask-ip
 orca-claude tunnels status
 orca-claude status
 orca-claude pair            # single 模式自动配对单节点；多节点传 claude-1
 orca-claude run --stream "Reply only OK"
 ```
+
+> 也可直接把 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 交给你的 AI 助手自动完成 Windows 安装与验收；上号前请对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 核对出口与隔离浏览器设置。
 
 手动启停后台隧道：
 

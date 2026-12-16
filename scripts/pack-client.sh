@@ -25,6 +25,10 @@ NODE_COUNT=""
 EXTRA_PORTS=""
 REMOTE_DIR="/opt/orca-fleet"
 SINGLE_ENV_NAME="us-claude-1"
+INSTANCE_PREFIX="${INSTANCE_PREFIX:-}"
+CONTAINER_WORKSPACE_DIR="${CONTAINER_WORKSPACE_DIR:-}"
+RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR:-}"
+NEUTRAL_NAMES=0
 KNOWN_HOSTS_SRC=""
 HOST_KEY_LINE=""
 SCAN_HOST=0
@@ -48,6 +52,10 @@ Options:
   --nodes <count>              Node count (default: 1 in single mode, 5 in docker-fleet)
   --extra-ports "<p1 p2>"      Extra loopback ports (e.g. "18790" for UsageHub)
   --env-name <name>            Logical Orca env name for single mode (default: us-claude-1)
+  --instance-prefix <prefix>   Container name prefix (e.g. dev; default: orca for legacy compatibility)
+  --workspace-dir <path>       Container workspace path (default: /workspace when neutralized)
+  --relay-dir <path>           Container relay mount path (default: /srv/relay)
+  --neutral-names              Apply neutral container prefix/paths (dev, /workspace, /srv/relay)
   --remote-dir <path>          Remote fleet dir on VPS (default: /opt/orca-fleet)
   --known-hosts <file>         Copy pinned known_hosts from local file
   --host-key "<line>"          Provide an explicit known_hosts host key line
@@ -89,6 +97,9 @@ CLI_MODE=""
 CLI_BASE_PORT=""
 CLI_NODE_COUNT=""
 CLI_EXTRA_PORTS=""
+CLI_INSTANCE_PREFIX=""
+CLI_WORKSPACE_DIR=""
+CLI_RELAY_MOUNT_DIR=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -100,6 +111,10 @@ while [ $# -gt 0 ]; do
     --nodes) CLI_NODE_COUNT="${2:-}"; shift 2 ;;
     --extra-ports) CLI_EXTRA_PORTS="${2:-}"; shift 2 ;;
     --env-name) SINGLE_ENV_NAME="${2:-}"; shift 2 ;;
+    --instance-prefix) CLI_INSTANCE_PREFIX="${2:-}"; shift 2 ;;
+    --workspace-dir) CLI_WORKSPACE_DIR="${2:-}"; shift 2 ;;
+    --relay-dir) CLI_RELAY_MOUNT_DIR="${2:-}"; shift 2 ;;
+    --neutral-names) NEUTRAL_NAMES=1; shift ;;
     --remote-dir) REMOTE_DIR="${2:-}"; shift 2 ;;
     --known-hosts) KNOWN_HOSTS_SRC="${2:-}"; shift 2 ;;
     --host-key) HOST_KEY_LINE="${2:-}"; shift 2 ;;
@@ -120,6 +135,18 @@ case "${MODE}" in
   single|docker-fleet) ;;
   *) echo "ERROR: --mode must be 'single' or 'docker-fleet' (got '${MODE}')" >&2; exit 1 ;;
 esac
+
+if [ "${NEUTRAL_NAMES}" -eq 1 ]; then
+  [ -z "${CLI_INSTANCE_PREFIX}" ] && [ -z "${INSTANCE_PREFIX}" ] && INSTANCE_PREFIX="dev"
+  [ -z "${CLI_WORKSPACE_DIR}" ] && [ -z "${CONTAINER_WORKSPACE_DIR}" ] && CONTAINER_WORKSPACE_DIR="/workspace"
+  [ -z "${CLI_RELAY_MOUNT_DIR}" ] && [ -z "${RELAY_MOUNT_DIR}" ] && RELAY_MOUNT_DIR="/srv/relay"
+fi
+[ -n "${CLI_INSTANCE_PREFIX}" ] && INSTANCE_PREFIX="${CLI_INSTANCE_PREFIX}"
+[ -n "${CLI_WORKSPACE_DIR}" ] && CONTAINER_WORKSPACE_DIR="${CLI_WORKSPACE_DIR}"
+[ -n "${CLI_RELAY_MOUNT_DIR}" ] && RELAY_MOUNT_DIR="${CLI_RELAY_MOUNT_DIR}"
+EFFECTIVE_PREFIX="${INSTANCE_PREFIX:-orca}"
+EFFECTIVE_WS_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
+EFFECTIVE_RELAY_MOUNT="${RELAY_MOUNT_DIR:-/srv/relay}"
 
 if [ -z "${MACHINE_NAME}" ]; then
   MACHINE_NAME="client-$(date +%Y%m%d-%H%M%S)"
@@ -257,6 +284,9 @@ ORCA_FLEET_EXTRA_PORTS="${EXTRA_PORTS}"
 ORCA_FLEET_REMOTE_DIR="${REMOTE_DIR}"
 ORCA_SINGLE_ENV_NAME="${SINGLE_ENV_NAME}"
 ORCA_USAGE_HUB_PORT="${USAGE_HUB_PORT}"
+INSTANCE_PREFIX="${EFFECTIVE_PREFIX}"
+CONTAINER_WORKSPACE_DIR="${EFFECTIVE_WS_DIR}"
+RELAY_MOUNT_DIR="${EFFECTIVE_RELAY_MOUNT}"
 ORCA_SSH_MUX=1
 ORCA_SSH_PERSIST=600
 ORCA_CLI_COMMAND="orca"
@@ -277,6 +307,9 @@ cat > "${BUNDLE_DIR}/config.ps1" <<EOF
 \$script:OrcaFleetRemoteDir = "${REMOTE_DIR}"
 \$script:OrcaFleetPorts = @(${PORTS_PS})
 \$script:OrcaSingleEnvName = "${SINGLE_ENV_NAME}"
+\$script:OrcaInstancePrefix = "${EFFECTIVE_PREFIX}"
+\$script:OrcaWorkspaceDir = "${EFFECTIVE_WS_DIR}"
+\$script:OrcaRelayMountDir = "${EFFECTIVE_RELAY_MOUNT}"
 \$script:OrcaUsageHubPort = "${USAGE_HUB_PORT}"
 \$script:OrcaCliCommand = "orca"
 EOF
@@ -322,10 +355,11 @@ cat > "${BUNDLE_DIR}/INSTALL.txt" <<EOF
     powershell -ExecutionPolicy Bypass -File .\\${BUNDLE_NAME}\\install-bundle.ps1
 
 [Step 2 — End-User Self-Login (never automated)]
+  Before signing in, run 'orca-claude egress-check --preflight' and follow docs/SIGNIN_CHECKLIST.md.
   After 'orca-claude doctor' shows green checks, the end-user logs in ONCE to their own Claude account
   on their VPS instance (or configures their own ANTHROPIC_API_KEY):
     single mode       : su - coder -c 'claude auth login'
-    docker-fleet mode : docker exec -it -u coder orca-claude-1 bash -lc 'claude auth login'
+    docker-fleet mode : docker exec -it -u coder ${EFFECTIVE_PREFIX}-claude-1 bash -lc 'claude auth login'
 EOF
 
 # 9. Pack .tar.gz (and optional .zip)
@@ -378,4 +412,6 @@ cat "${SNIPPET_OUT}"
 echo ""
 echo "--- One-line install on target machine ---"
 echo "  macOS/Linux/WSL : tar -xzf ${BUNDLE_NAME}.tar.gz && bash ${BUNDLE_NAME}/install-bundle.sh"
-[ -n "${ZIP_PATH}" ] && echo "  Windows (PS)    : powershell -ExecutionPolicy Bypass -File .\\${BUNDLE_NAME}\\install-bundle.ps1"
+if [ -n "${ZIP_PATH}" ]; then
+  echo "  Windows (PS)    : powershell -ExecutionPolicy Bypass -File .\\${BUNDLE_NAME}\\install-bundle.ps1"
+fi

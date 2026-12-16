@@ -24,6 +24,7 @@ $ConfigFile  = if ($env:ORCA_CLAUDE_CONFIG) { $env:ORCA_CLAUDE_CONFIG } else { J
 $JournalDir  = Join-Path $env:USERPROFILE ".orca-claude"
 $JournalFile = Join-Path $JournalDir "journal.tsv"
 
+$script:OrcaClaudeVersion   = "2.4.0"
 $script:OrcaFleetMode       = if ($env:ORCA_FLEET_MODE) { $env:ORCA_FLEET_MODE } else { "docker-fleet" }
 $script:OrcaFleetHost       = $env:ORCA_FLEET_HOST
 $script:OrcaFleetSshKey     = Join-Path $ConfigDir "id_ed25519"
@@ -31,6 +32,9 @@ $script:OrcaFleetKnownHosts = Join-Path $ConfigDir "known_hosts"
 $script:OrcaFleetRemoteDir  = "/opt/orca-fleet"
 $script:OrcaFleetPorts      = @(16768, 16769, 16770, 16771, 16772)
 $script:OrcaSingleEnvName   = if ($env:ORCA_SINGLE_ENV_NAME) { $env:ORCA_SINGLE_ENV_NAME } else { "us-claude-1" }
+$script:OrcaInstancePrefix  = if ($env:ORCA_INSTANCE_PREFIX) { $env:ORCA_INSTANCE_PREFIX } elseif ($env:INSTANCE_PREFIX) { $env:INSTANCE_PREFIX } else { "orca" }
+$script:OrcaWorkspaceDir    = if ($env:ORCA_CONTAINER_WORKSPACE_DIR) { $env:ORCA_CONTAINER_WORKSPACE_DIR } elseif ($env:CONTAINER_WORKSPACE_DIR) { $env:CONTAINER_WORKSPACE_DIR } else { "/home/coder/workspaces" }
+$script:OrcaRelayMountDir   = if ($env:ORCA_RELAY_MOUNT_DIR) { $env:ORCA_RELAY_MOUNT_DIR } elseif ($env:RELAY_MOUNT_DIR) { $env:RELAY_MOUNT_DIR } else { "/srv/relay" }
 $script:OrcaUsageHubPort    = if ($env:ORCA_USAGE_HUB_PORT) { $env:ORCA_USAGE_HUB_PORT } else { "" }
 $script:OrcaCliCommand      = "orca"
 
@@ -55,11 +59,14 @@ Daily commands (Native Windows PowerShell, Zero WSL):
              --prompt <text> --prompt-file <path> --json --quiet
   dispatch [options] "<spec>"                Pick best idle node & launch Orca supervised worker
     Options: --repo <name> --sync [dir] --wip --force --spec <text> --keep-open --json --dry-run
+  capabilities [--json]                      Print CLI protocol version, modes, operations & preflight capabilities (local, zero SSH)
   status [--check-egress] [--check-rtt] [--json]
                                              Show local split tunnels + remote single/fleet status
   doctor [--json]                            Run end-to-end health & delivery acceptance checklist
-                                             ([PASS]/[WARN]/[FAIL] for config/ACL, SSH, tunnels,
-                                             remote runtime, Orca pairing, and optional UsageHub)
+                                             ([PASS]/[WARN]/[FAIL]/[SKIP] for config/ACL, SSH, tunnels,
+                                             remote runtime, Orca pairing, UsageHub, and egress preflight)
+  egress-check [--preflight] [--check-doh] [--lock-baseline] [--check-split] [--node <claude-N>] [--json] [--mask-ip]
+                                             Run pre-node/pre-signin preflight (geo+DoH+SNI split-routing+TZ) or baseline guard
   board [--json]                             One screen: tunnels + status + recent runs + journal
   pick [--repo <name>] [--mode interactive|batch] [--prefer <x>] [--exclude <x>] [--json]
   repos [--json]                             List repos synced in /git-relay
@@ -400,6 +407,42 @@ function Cmd-Work([string[]]$SubArgs) {
     }
 }
 
+function Cmd-Capabilities([string[]]$SubArgs) {
+    $jsonMode = ($SubArgs -contains "--json")
+    $curMode = if ($script:OrcaFleetMode -in @("single", "docker-fleet")) { $script:OrcaFleetMode } else { "docker-fleet" }
+    $payload = [ordered]@{
+        protocolVersion      = "1.0"
+        version              = $script:OrcaClaudeVersion
+        platform             = "windows"
+        configuredMode       = $curMode
+        modes                = @("single", "docker-fleet")
+        operations           = @(
+            "capabilities", "doctor", "status", "board", "work", "go", "run",
+            "dispatch", "pair", "egress-check", "fanout", "pick", "push", "pull",
+            "repos", "runs", "cooldown", "handoff", "tunnels"
+        )
+        preflightChecks      = @("egress", "doh", "split-routing", "doctor")
+        usageHubSupported    = $true
+        installBundleScripts = [ordered]@{
+            unix     = "install-bundle.sh"
+            windows  = "install-bundle.ps1"
+            packager = "scripts/pack-client.sh"
+        }
+    }
+    if ($jsonMode) {
+        Write-Output ($payload | ConvertTo-Json -Depth 5)
+    } else {
+        Write-Host "=== orca-claude capabilities ===" -ForegroundColor Cyan
+        Write-Host "  Protocol Version : 1.0"
+        Write-Host "  CLI Version      : $($script:OrcaClaudeVersion)"
+        Write-Host "  Platform         : windows (configured mode: $curMode)"
+        Write-Host "  Modes            : single, docker-fleet"
+        Write-Host "  Preflight Checks : egress, doh, split-routing, doctor"
+        Write-Host "  UsageHub         : supported"
+        Write-Host "  Bundle Scripts   : install-bundle.sh, install-bundle.ps1, scripts/pack-client.sh"
+    }
+}
+
 function Cmd-Doctor([string[]]$SubArgs) {
     $jsonMode = ($SubArgs -contains "--json")
     $checks = @()
@@ -408,6 +451,7 @@ function Cmd-Doctor([string[]]$SubArgs) {
     function Add-DocCheck([string]$Id, [string]$Status, [string]$Title, [string]$Detail, [string]$Hint = "") {
         if ($Status -eq "PASS") { $script:docPass++ }
         elseif ($Status -eq "WARN") { $script:docWarn++ }
+        elseif ($Status -eq "SKIP") { $script:docSkip++ }
         else { $script:docFail++ }
         $script:docList += [PSCustomObject]@{
             id     = $Id
@@ -417,7 +461,7 @@ function Cmd-Doctor([string[]]$SubArgs) {
             hint   = $Hint
         }
     }
-    $script:docPass = 0; $script:docWarn = 0; $script:docFail = 0; $script:docList = @()
+    $script:docPass = 0; $script:docWarn = 0; $script:docFail = 0; $script:docSkip = 0; $script:docList = @()
 
     # 1. Config & SSH key NTFS ACL check
     $cfgIssues = @()
@@ -563,6 +607,32 @@ function Cmd-Doctor([string[]]$SubArgs) {
         Add-DocCheck "usage_hub" "PASS" "UsageHub (optional)" "not enabled (skipped)" ""
     }
 
+    # 7. Egress & Preflight summary (DoH + SNI split-routing + region alignment)
+    if ($sshOk) {
+        $pfObj = $null
+        try {
+            $pfRes = Invoke-Remote "$($script:OrcaFleetRemoteDir)/bin/egress-guard.sh --status-summary --json" -Capture
+            if ($pfRes.Output -and $pfRes.Output.IndexOf("{") -ge 0) {
+                $pfObj = $pfRes.Output.Substring($pfRes.Output.IndexOf("{")) | ConvertFrom-Json
+            }
+        } catch { }
+        if (-not $pfObj -or ($null -eq $pfObj.hasPreflight)) {
+            Add-DocCheck "egress_preflight" "SKIP" "Egress & Preflight status" "remote egress preflight summary unavailable or not enabled" "Run: orca-claude egress-check --preflight (before sign-in, see docs/SIGNIN_CHECKLIST.md)"
+        } elseif (-not $pfObj.hasPreflight) {
+            Add-DocCheck "egress_preflight" "WARN" "Egress & Preflight status" "preflight not recorded yet (baselines=$($pfObj.baselineNodeCount))" "Run: orca-claude egress-check --preflight (before sign-in, see docs/SIGNIN_CHECKLIST.md)"
+        } else {
+            $pf = $pfObj.preflight
+            $pfDet = "country=$($pf.country), doh=$($pf.dohReachable), split=$($pf.splitRoutingDetected), tz=$($pf.recommendedTz), at=$($pf.checked_at)"
+            if ($pf.ok) {
+                Add-DocCheck "egress_preflight" "PASS" "Egress & Preflight status" "preflight PASS ($pfDet)" ""
+            } else {
+                Add-DocCheck "egress_preflight" "WARN" "Egress & Preflight status" "last preflight FAILED ($pfDet)" "Re-check proxy/DoH/split-routing: orca-claude egress-check --preflight"
+            }
+        }
+    } else {
+        Add-DocCheck "egress_preflight" "SKIP" "Egress & Preflight status" "skipped because SSH is unreachable" "Once connected, run: orca-claude egress-check --preflight"
+    }
+
     if ($jsonMode) {
         $payload = [PSCustomObject]@{
             ok     = ($script:docFail -eq 0)
@@ -570,19 +640,20 @@ function Cmd-Doctor([string[]]$SubArgs) {
             pass   = $script:docPass
             warn   = $script:docWarn
             fail   = $script:docFail
+            skip   = $script:docSkip
             checks = $script:docList
         }
         Write-Output ($payload | ConvertTo-Json -Depth 6)
     } else {
         Write-Host "=== orca-claude doctor (mode=$($script:OrcaFleetMode)) ===" -ForegroundColor Cyan
         foreach ($c in $script:docList) {
-            $col = if ($c.status -eq "PASS") { "Green" } elseif ($c.status -eq "WARN") { "Yellow" } else { "Red" }
+            $col = if ($c.status -eq "PASS") { "Green" } elseif ($c.status -eq "WARN") { "Yellow" } elseif ($c.status -eq "SKIP") { "DarkGray" } else { "Red" }
             Write-Host ("[{0}] {1} — {2}" -f $c.status, $c.title, $c.detail) -ForegroundColor $col
             if ($c.hint) { Write-Host ("       hint: {0}" -f $c.hint) -ForegroundColor DarkGray }
         }
         Write-Host "---"
         $verdict = if ($script:docFail -eq 0) { "READY" } else { "ACTION REQUIRED" }
-        Write-Host ("Summary: {0} PASS, {1} WARN, {2} FAIL  ->  {3}" -f $script:docPass, $script:docWarn, $script:docFail, $verdict)
+        Write-Host ("Summary: {0} PASS, {1} WARN, {2} SKIP, {3} FAIL  ->  {4}" -f $script:docPass, $script:docWarn, $script:docSkip, $script:docFail, $verdict)
     }
     if ($script:docFail -gt 0) { exit 1 }
 }
@@ -595,7 +666,22 @@ $Rest = if ($CliArgs.Count -gt 1) { $CliArgs[1..($CliArgs.Count - 1)] } else { @
 switch ($Cmd) {
     { $_ -in @("-h","--help","help") } { Show-Usage; exit 0 }
 
+    "capabilities" { Cmd-Capabilities $Rest }
+
     "doctor" { Cmd-Doctor $Rest }
+
+    "egress-check" {
+        if ($script:OrcaFleetMode -eq "single") {
+            $allowSingle = ($Rest -contains "--preflight") -or ($Rest -contains "--check-doh") -or ($Rest -contains "--status-summary")
+            if (-not $allowSingle) {
+                Write-Error "In single mode, pass --preflight or --check-doh (baseline drift guard requires docker-fleet mode)."
+                exit 1
+            }
+        }
+        $c = "$($script:OrcaFleetRemoteDir)/bin/egress-guard.sh"
+        foreach ($a in $Rest) { $c += " " + (Quote-Sh $a) }
+        exit (Invoke-Remote $c).ExitCode
+    }
 
     "tunnels" {
         $sub = if ($Rest.Count -gt 0) { $Rest[0] } else { "status" }
@@ -663,14 +749,15 @@ switch ($Cmd) {
             & $script:OrcaCliCommand repo add --path /home/coder/workspaces --kind folder --environment $envName --json
         } else {
             if ($Rest.Count -lt 1) { Write-Error "Usage: orca-claude pair <claude-N>"; exit 1 }
-            $inst = $Rest[0] -replace "^(orca-|us-)", ""
+            $pfx = $script:OrcaInstancePrefix
+            $inst = $Rest[0] -replace ("^(" + [regex]::Escape($pfx) + "-|orca-|us-)"), ""
             $envName = "us-$inst"
-            $pairCmd = "u=`$(docker logs 'orca-$inst' 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n `"`$u`" ] || u=`$($($script:OrcaFleetRemoteDir)/bin/pair-code.sh '$inst' 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' `"`$u`""
+            $pairCmd = "c='$pfx-$inst'; docker inspect `"`$c`" >/dev/null 2>&1 || c='orca-$inst'; u=`$(docker logs `"`$c`" 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n `"`$u`" ] || u=`$($($script:OrcaFleetRemoteDir)/bin/pair-code.sh '$inst' 2>&1 | grep -oE 'orca://pair\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' `"`$u`""
             $res = Invoke-Remote $pairCmd -Capture
             $url = $res.Output.Trim()
             if (-not $url) { Write-Error "Could not obtain pairing URL for $inst"; exit 1 }
             & $script:OrcaCliCommand environment add --name $envName --pairing-code $url --json
-            & $script:OrcaCliCommand repo add --path /home/coder/workspaces --kind folder --environment $envName --json
+            & $script:OrcaCliCommand repo add --path $script:OrcaWorkspaceDir --kind folder --environment $envName --json
         }
     }
 

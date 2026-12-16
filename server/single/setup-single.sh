@@ -27,9 +27,14 @@ SINGLE_PORT="${SINGLE_PORT:-16768}"
 SINGLE_ENV_NAME="${SINGLE_ENV_NAME:-us-claude-1}"
 SINGLE_TZ="${SINGLE_TZ:-America/Los_Angeles}"
 SINGLE_WORKSPACE_DIR="${SINGLE_WORKSPACE_DIR:-}"
+INSTANCE_PREFIX="${INSTANCE_PREFIX:-dev}"
+CONTAINER_WORKSPACE_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
+RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
 SINGLE_ORCA_TARBALL="${SINGLE_ORCA_TARBALL:-}"
 SINGLE_ORCA_DOWNLOAD_URL="${SINGLE_ORCA_DOWNLOAD_URL:-}"
 SINGLE_PROXY_URL="${SINGLE_PROXY_URL:-}"
+SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
+NEUTRAL_NAMES=0
 ENABLE_USAGE_HUB="${ENABLE_USAGE_HUB:-0}"
 USAGE_HUB_PORT="${USAGE_HUB_PORT:-18790}"
 USAGE_HUB_DIR="${USAGE_HUB_DIR:-/opt/orca-usage-hub}"
@@ -54,6 +59,11 @@ Options:
   --orca-tarball <path>    Path to orca-server-linux-x64.tar.gz
   --orca-url <url>         Optional download URL for headless Orca Linux x64 tarball
   --proxy-url <url|->      Optional outbound proxy ('-' reads from stdin; written to 0600 file)
+  --instance-prefix <pfx>  Logical instance prefix (default: dev)
+  --workspace-dir <dir>    Workspace directory path (default: /home/<user>/workspaces or /workspace with --neutral-names)
+  --relay-dir <dir>        Relay mount/symlink path (default: /srv/relay)
+  --neutral-names          Use neutral naming defaults (prefix=dev, workspace=/workspace, env=dev-1)
+  --skip-preflight         Skip mandatory DoH + egress split-routing preflight when proxy is set
   --enable-usage-hub       Install pure-Node.js orca-usage-hub-native.service (127.0.0.1:18790)
   --disable-usage-hub      Skip UsageHub installation
   --enable-bbr / --no-bbr  Toggle BBR/fq TCP tuning
@@ -96,6 +106,11 @@ while [ $# -gt 0 ]; do
     --orca-tarball) SINGLE_ORCA_TARBALL="${2:-}"; shift 2 ;;
     --orca-url) SINGLE_ORCA_DOWNLOAD_URL="${2:-}"; shift 2 ;;
     --proxy-url) SINGLE_PROXY_URL="${2:-}"; shift 2 ;;
+    --instance-prefix|--prefix) INSTANCE_PREFIX="${2:-}"; shift 2 ;;
+    --workspace-dir) SINGLE_WORKSPACE_DIR="${2:-}"; CONTAINER_WORKSPACE_DIR="${2:-}"; shift 2 ;;
+    --relay-dir) RELAY_MOUNT_DIR="${2:-}"; shift 2 ;;
+    --neutral-names) NEUTRAL_NAMES=1; shift ;;
+    --skip-preflight) SKIP_PREFLIGHT=1; shift ;;
     --enable-usage-hub) ENABLE_USAGE_HUB=1; shift ;;
     --disable-usage-hub) ENABLE_USAGE_HUB=0; shift ;;
     --usage-hub-port) USAGE_HUB_PORT="${2:-18790}"; shift 2 ;;
@@ -134,6 +149,11 @@ if ! [[ "${USAGE_HUB_PORT}" =~ ^[0-9]+$ ]] || [ "${USAGE_HUB_PORT}" -lt 1024 ] |
   echo "ERROR: USAGE_HUB_PORT must be 1024..65535 (got '${USAGE_HUB_PORT}')" >&2
   exit 1
 fi
+if [ "${NEUTRAL_NAMES}" -eq 1 ]; then
+  INSTANCE_PREFIX="${INSTANCE_PREFIX:-dev}"
+  [ "${SINGLE_ENV_NAME}" = "us-claude-1" ] && SINGLE_ENV_NAME="${INSTANCE_PREFIX}-1"
+  [ -z "${SINGLE_WORKSPACE_DIR}" ] && SINGLE_WORKSPACE_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
+fi
 if [ -z "${SINGLE_WORKSPACE_DIR}" ]; then
   SINGLE_WORKSPACE_DIR="/home/${SINGLE_USER}/workspaces"
 fi
@@ -164,6 +184,7 @@ Environment=PATH=/usr/local/bin:/home/${SINGLE_USER}/.local/bin:/usr/sbin:/usr/b
 Environment=ORCA_USER_DATA_PATH=/home/${SINGLE_USER}/.orca-data
 Environment=ORCA_DAEMON_MAX_HOST_TERMINALS=32
 Environment=DISABLE_AUTOUPDATER=1
+Environment=CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 # Optional root-only 0600 proxy/env file read by systemd before dropping privileges (never in argv)
 EnvironmentFile=-/etc/orca-single/proxy.env
 ExecStart=/opt/orca-server/bin/orca-ide serve --bind 127.0.0.1 --port ${SINGLE_PORT} --pairing-address 127.0.0.1
@@ -217,6 +238,9 @@ ORCA_SINGLE_SERVICE="orca-single.service"
 ORCA_USAGE_HUB_SERVICE="orca-usage-hub-native.service"
 ORCA_USAGE_HUB_PORT=${USAGE_HUB_PORT}
 SINGLE_WORKSPACE_DIR="${SINGLE_WORKSPACE_DIR}"
+INSTANCE_PREFIX="${INSTANCE_PREFIX}"
+CONTAINER_WORKSPACE_DIR="${CONTAINER_WORKSPACE_DIR}"
+RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR}"
 FLEET_ROOT="${FLEET_ROOT}"
 EOF
 }
@@ -229,9 +253,11 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   say "Env name         : ${SINGLE_ENV_NAME}"
   say "Timezone         : ${SINGLE_TZ}"
   say "Workspace dir    : ${SINGLE_WORKSPACE_DIR}"
+  say "Instance prefix  : ${INSTANCE_PREFIX} | Relay dir: ${RELAY_MOUNT_DIR}"
   say "Fleet root       : ${FLEET_ROOT}"
   say "Orca tarball     : ${SINGLE_ORCA_TARBALL}"
   say "Proxy configured : $([ -n "${SINGLE_PROXY_URL}" ] && echo "yes (written to root-only 0600 /etc/orca-single/proxy.env, off argv)" || echo "no (direct egress)")"
+  say "Egress preflight : $([ -n "${SINGLE_PROXY_URL}" ] && ([ "${SKIP_PREFLIGHT}" = "1" ] && echo "skipped (--skip-preflight)" || echo "mandatory before start (Fail-Closed)") || echo "n/a (no proxy)")"
   say "UsageHub native  : $([ "${ENABLE_USAGE_HUB}" = "1" ] && echo "enabled (127.0.0.1:${USAGE_HUB_PORT}, pure Node.js)" || echo "disabled")"
   say "Tuning           : BBR=${ENABLE_BBR}, sshd=${ENABLE_SSHD_TUNING}"
   if [ -n "${OUT_DIR}" ]; then
@@ -315,9 +341,10 @@ chown -R "${SINGLE_UID}:${SINGLE_GID}" \
   "${SINGLE_WORKSPACE_DIR}" \
   "${FLEET_ROOT}/git-relay"
 
-# Disable Claude background auto-updater across all shells
+# Disable Claude background auto-updater and non-essential telemetry across all shells
 cat > /etc/profile.d/orca-env.sh <<EOF
 export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export TZ="${SINGLE_TZ}"
 export ORCA_USER_DATA_PATH="/home/${SINGLE_USER}/.orca-data"
 EOF
@@ -330,6 +357,7 @@ grep -q "DISABLE_AUTOUPDATER=1" "/home/${SINGLE_USER}/.bashrc" || cat >> "/home/
 export PATH="/usr/local/bin:\$HOME/.local/bin:\$PATH"
 export ORCA_USER_DATA_PATH="/home/${SINGLE_USER}/.orca-data"
 export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 EOF
 chown "${SINGLE_UID}:${SINGLE_GID}" "/home/${SINGLE_USER}/.bashrc"
 
@@ -371,6 +399,12 @@ step "4/7 Installing single-mode runtime helpers & root-only proxy config"
 install -m 755 "${SCRIPT_DIR}/single-status.sh" "${FLEET_ROOT}/bin/single-status.sh"
 install -m 755 "${SCRIPT_DIR}/single-run.sh" "${FLEET_ROOT}/bin/single-run.sh"
 install -m 755 "${SCRIPT_DIR}/single-pair-code.sh" "${FLEET_ROOT}/bin/single-pair-code.sh"
+if [ -f "${SERVER_DIR}/bin/egress-guard.py" ]; then
+  install -m 755 "${SERVER_DIR}/bin/egress-guard.py" "${FLEET_ROOT}/bin/egress-guard.py"
+fi
+if [ -f "${SERVER_DIR}/bin/egress-guard.sh" ]; then
+  install -m 755 "${SERVER_DIR}/bin/egress-guard.sh" "${FLEET_ROOT}/bin/egress-guard.sh"
+fi
 for f in "${SERVER_DIR}"/tuning/*.sh; do
   [ -f "$f" ] && install -m 755 "$f" "${FLEET_ROOT}/tuning/$(basename "$f")"
 done
@@ -378,6 +412,16 @@ done
 install -d -m 755 /etc/orca-single
 render_single_conf > /etc/orca-single/single.conf
 chmod 644 /etc/orca-single/single.conf
+
+# Mandatory egress preflight when proxy is configured (Fail-Closed unless --skip-preflight)
+if [ -n "${SINGLE_PROXY_URL}" ] && [ "${SKIP_PREFLIGHT}" != "1" ] && [ -f "${FLEET_ROOT}/bin/egress-guard.py" ]; then
+  say "Running mandatory egress preflight (geo + DoH + SNI split-routing)..."
+  if ! printf '%s\n' "${SINGLE_PROXY_URL}" | python3 "${FLEET_ROOT}/bin/egress-guard.py" --preflight --expected-tz "${SINGLE_TZ}" --proxy-url - --mask-ip; then
+    echo "ERROR: egress preflight FAILED (Fail-Closed). Refusing to start orca-single.service." >&2
+    echo "       Check proxy connectivity, DoH reachability, or pass --skip-preflight for offline drills." >&2
+    exit 2
+  fi
+fi
 
 # Root-only 0600 optional proxy config (never passed on argv)
 if [ -n "${SINGLE_PROXY_URL}" ]; then

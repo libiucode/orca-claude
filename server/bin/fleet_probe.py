@@ -25,6 +25,7 @@ import threading
 import time
 
 FLEET_ROOT = pathlib.Path(os.environ.get("FLEET_ROOT") or "/opt/orca-fleet")
+INSTANCE_PREFIX = (os.environ.get("INSTANCE_PREFIX") or "orca").strip() or "orca"
 PROC = os.environ.get("FLEET_PROC") or "/proc"
 CGROUP = os.environ.get("FLEET_CGROUP") or "/sys/fs/cgroup"
 STATE_DIR = FLEET_ROOT / "state"
@@ -684,7 +685,11 @@ def save_auth_cache(entries):
 class Container:
     def __init__(self, line):
         self.name, self.state, self.status, self.ports = (line.split("|") + [""] * 4)[:4]
-        self.inst = self.name[len("orca-"):] if self.name.startswith("orca-") else self.name
+        self.inst = self.name
+        for pfx in (INSTANCE_PREFIX + "-", "orca-"):
+            if self.name.startswith(pfx):
+                self.inst = self.name[len(pfx):]
+                break
         self.running = self.state == "running"
         self.cid, self.pid, self.env_names = "", 0, []
         self.rootfd = None
@@ -709,16 +714,26 @@ class Container:
 
 def list_containers():
     """docker ps (claude nodes + mihomo) then one batched docker inspect."""
-    rc, out, _ = run(["docker", "ps", "-a", "--filter", "name=^orca-claude-", "--filter", "name=^orca-mihomo$",
-                      "--format", "{{.Names}}|{{.State}}|{{.Status}}|{{.Ports}}"])
+    node_prefixes = [INSTANCE_PREFIX + "-claude-"]
+    mihomo_names = {INSTANCE_PREFIX + "-mihomo"}
+    if "orca-claude-" not in node_prefixes:
+        node_prefixes.append("orca-claude-")
+    mihomo_names.add("orca-mihomo")
+    cmd = ["docker", "ps", "-a"]
+    for pfx in node_prefixes:
+        cmd.extend(["--filter", "name=^" + pfx])
+    for mn in sorted(mihomo_names):
+        cmd.extend(["--filter", "name=^" + mn + "$"])
+    cmd.extend(["--format", "{{.Names}}|{{.State}}|{{.Status}}|{{.Ports}}"])
+    rc, out, _ = run(cmd)
     mihomo, conts = "missing", []
     for line in sorted(out.splitlines()) if rc == 0 else []:
         if not line.strip():
             continue
         c = Container(line)
-        if c.name == "orca-mihomo":
+        if c.name in mihomo_names:
             mihomo = c.state
-        elif c.name.startswith("orca-claude-"):
+        elif any(c.name.startswith(pfx) for pfx in node_prefixes):
             conts.append(c)
     live = {c.name: c for c in conts if c.state in ("running", "paused")}
     if live:

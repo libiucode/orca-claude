@@ -103,9 +103,23 @@ def main():
     start = (WIN_DIR / "Start-Tunnels.ps1").read_text(encoding="utf-8")
     assert "ServerAliveInterval=15" in start and "IPQoS=af21 af21" in start and "127.0.0.1:" in start
     cli = (WIN_DIR / "orca-claude.ps1").read_text(encoding="utf-8")
-    for sub in ('"status"', '"doctor"', '"pick"', '"board"', '"repos"', '"runs"', '"run"', '"push"', '"pull"', '"dispatch"', '"pair"', '"tunnels"'):
+    for sub in ('"capabilities"', '"status"', '"doctor"', '"egress-check"', '"pick"', '"board"', '"repos"', '"runs"', '"run"', '"push"', '"pull"', '"dispatch"', '"pair"', '"tunnels"'):
         assert sub in cli, f"Missing subcommand {sub} in orca-claude.ps1"
     assert "OrcaFleetMode" in cli and "single-status.sh" in cli and "single-run.sh" in cli
+    for v24_sym in (
+        "protocolVersion",
+        "2.4.0",
+        "preflightChecks",
+        "usageHubSupported",
+        "installBundleScripts",
+        "egress_preflight",
+        "--preflight",
+        "--check-doh",
+        "OrcaInstancePrefix",
+        "OrcaWorkspaceDir",
+        "OrcaRelayMountDir",
+    ):
+        assert v24_sym in cli, f"Missing v2.4 symbol '{v24_sym}' in orca-claude.ps1"
     cmd = (WIN_DIR / "orca-claude.cmd").read_text(encoding="utf-8")
     assert "orca-claude.ps1" in cmd
     print("ok   - Windows CLI, bundle installer & tunnel semantic checks passed")

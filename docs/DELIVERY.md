@@ -4,7 +4,7 @@
 1. **默认轻量**：单账号客户走 `--mode single`（免 Docker，2C2G VPS 3 分钟跑起）；多账号客户走 `--mode docker-fleet` + GHCR 预构建镜像。
 2. **一机一密、最小权限**：每台电脑拥有独立 `ed25519` 私钥与受限 `authorized_keys`（`permitopen="127.0.0.1:16768"`），单台电脑离职/换机只需删掉一行公钥即可瞬间吊销。
 3. **目标电脑只需粘 1 条命令**：杜绝在远程桌面里一行行手敲命令或手动排错 `icacls` / `LaunchAgent`。
-4. **合规红线——绝不代登个人账号**：自动化只负责把服务器、SSH 隧道、Orca 配对和 `orca-claude doctor` 全部打通；最后一步明确交由使用者本人在自己的实例上完成一次 Claude 授权或填写个人 API Key。
+4. **合规红线——绝不代登个人账号**：自动化只负责把服务器、SSH 隧道、Orca 配对、出口预检和 `orca-claude doctor` 全部打通；最后一步明确交由使用者本人对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 在自己的实例上完成一次 Claude 授权或填写个人 API Key（如需让客户本地 AI 助手自动完成安装，直接参考 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)**）。
 
 ---
 
@@ -141,9 +141,9 @@ powershell -ExecutionPolicy Bypass -File .\orca-client-team-win-02\install-bundl
 
 ---
 
-## 第 5 步：对照 `orca-claude doctor` 完成验收
+## 第 5 步：对照 `orca-claude doctor` 与 `--preflight` 完成验收
 
-正常交付完成后，`orca-claude doctor` 会输出清晰的 6 项体检报告（也可加 `--json` 接入自动化交付看板）：
+正常交付完成后，`orca-claude doctor` 会输出清晰的 7 项体检报告（含 v2.4 出口预检摘要，也可加 `--json` 接入自动化交付看板，另支持毫秒级离线能力探测 `orca-claude capabilities --json`）：
 
 ```text
 === orca-claude doctor (mode=single) ===
@@ -154,15 +154,16 @@ powershell -ExecutionPolicy Bypass -File .\orca-client-team-win-02\install-bundl
        hint: End-user action required: run `su - coder -c 'claude auth login'` (or configure personal ANTHROPIC_API_KEY)
 [PASS] Local Orca pairing — orca CLI installed and 'us-claude-1' environment paired
 [PASS] UsageHub (optional) — http://127.0.0.1:18790/health OK (cusage: ok)
+[PASS] Egress & Preflight status — preflight PASS (country=US, doh=True, split=False, tz=America/Los_Angeles, at=...)
 ---
-Summary: 5 PASS, 1 WARN, 0 FAIL  ->  READY
+Summary: 6 PASS, 1 WARN, 0 SKIP, 0 FAIL  ->  READY
 ```
 
 ---
 
 ## 第 6 步：交由使用者本人完成最后一步账号授权
 
-交付收尾时，请让**使用者本人**在自己的实例上完成账号授权（**切勿替他人代登或共享订阅凭据**）：
+交付收尾时，请让**使用者本人**先核对 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)**（先跑 `orca-claude egress-check --preflight`、独立干净浏览器 Profile、同出口代理、成对 `en-US,en` 语言设置），再在自己的实例上完成账号授权（**切勿替他人代登或共享订阅凭据**）：
 
 - **单账号模式（`single`）**：
   - 使用个人订阅 OAuth：在 VPS 上执行 `su - coder -c 'claude auth login'`，按提示在本人浏览器点一次授权；

@@ -41,8 +41,11 @@ FLEET_ROOT = pathlib.Path(os.environ.get("FLEET_ROOT") or "/opt/orca-fleet")
 STATE_DIR = pathlib.Path(os.environ.get("FLEET_STATE_DIR") or str(FLEET_ROOT / "state"))
 BASELINE_FILE = STATE_DIR / "egress_baseline.json"
 BASELINE_LOCK = STATE_DIR / "egress_baseline.lock"
+PREFLIGHT_STATE_FILE = STATE_DIR / "last_preflight.json"
+PREFLIGHT_STATE_LOCK = STATE_DIR / "last_preflight.lock"
 COOLDOWNS_FILE = pathlib.Path(os.environ.get("FLEET_COOLDOWNS_FILE") or str(STATE_DIR / "cooldowns.json"))
 COOLDOWNS_LOCK = COOLDOWNS_FILE.parent / "cooldowns.lock"
+INSTANCE_PREFIX = (os.environ.get("INSTANCE_PREFIX") or "orca").strip() or "orca"
 
 PROXY_URL = "http://127.0.0.1:18080"
 PRIMARY_GEO_URL = os.environ.get(
@@ -51,6 +54,38 @@ PRIMARY_GEO_URL = os.environ.get(
 )
 FALLBACK_GEO_URL = os.environ.get("EGRESS_GUARD_FALLBACK_GEO_URL", "https://ipinfo.io/json")
 CF_TRACE_URL = os.environ.get("EGRESS_GUARD_CF_TRACE_URL", "https://cloudflare.com/cdn-cgi/trace")
+AI_TRACE_URL = os.environ.get("EGRESS_GUARD_AI_TRACE_URL", "https://claude.ai/cdn-cgi/trace")
+
+# RFC 8484 wireformat DNS query for "example.com IN A" (zero credentials, numeric IP DoH)
+_DOH_DNS_QUERY = "AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"
+DEFAULT_DOH_ENDPOINTS = [
+    "https://1.1.1.1/dns-query?dns=" + _DOH_DNS_QUERY,
+    "https://8.8.8.8/dns-query?dns=" + _DOH_DNS_QUERY,
+    "https://9.9.9.9/dns-query?dns=" + _DOH_DNS_QUERY,
+]
+DEFAULT_RESTRICTED_COUNTRIES = frozenset({
+    "CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU", "VE", "AF",
+})
+COUNTRY_DEFAULT_TZ = {
+    "US": "America/Los_Angeles",
+    "CA": "America/Toronto",
+    "GB": "Europe/London",
+    "UK": "Europe/London",
+    "DE": "Europe/Berlin",
+    "FR": "Europe/Paris",
+    "NL": "Europe/Amsterdam",
+    "IE": "Europe/Dublin",
+    "CH": "Europe/Zurich",
+    "SE": "Europe/Stockholm",
+    "JP": "Asia/Tokyo",
+    "SG": "Asia/Singapore",
+    "KR": "Asia/Seoul",
+    "TW": "Asia/Taipei",
+    "IN": "Asia/Kolkata",
+    "AU": "Australia/Sydney",
+    "NZ": "Pacific/Auckland",
+    "BR": "America/Sao_Paulo",
+}
 
 CURL_MAX_TIME = int(os.environ.get("EGRESS_GUARD_CURL_TIMEOUT", "10"))
 EXEC_TIMEOUT = CURL_MAX_TIME + 6
@@ -76,10 +111,41 @@ def iso_utc(ts=None):
 
 def norm_instance(name):
     s = str(name or "").strip()
-    for pfx in ("orca-", "us-"):
+    prefixes = ["orca-", "us-"]
+    if INSTANCE_PREFIX and (INSTANCE_PREFIX + "-") not in prefixes:
+        prefixes.insert(0, INSTANCE_PREFIX + "-")
+    for pfx in prefixes:
         if s.startswith(pfx):
             s = s[len(pfx):]
     return s
+
+
+def container_name_for(inst):
+    return "{}-{}".format(INSTANCE_PREFIX, norm_instance(inst))
+
+
+def get_doh_endpoints(override_csv=""):
+    raw = (override_csv or os.environ.get("EGRESS_GUARD_DOH_URLS") or "").strip()
+    if raw:
+        urls = [u.strip() for u in raw.split(",") if u.strip()]
+        if urls:
+            return urls
+    return list(DEFAULT_DOH_ENDPOINTS)
+
+
+def get_restricted_countries():
+    raw = (os.environ.get("EGRESS_GUARD_RESTRICTED_COUNTRIES") or "").strip()
+    if raw:
+        return frozenset(c.strip().upper() for c in raw.split(",") if c.strip())
+    return DEFAULT_RESTRICTED_COUNTRIES
+
+
+def recommend_timezone(country_code, geo_tz=""):
+    tz = str(geo_tz or "").strip()
+    if tz and "/" in tz and re.match(r"^[A-Za-z0-9_+/-]{3,64}$", tz):
+        return tz
+    cc = str(country_code or "").strip().upper()
+    return COUNTRY_DEFAULT_TZ.get(cc, "UTC")
 
 
 def mask_ip(ip_str):
@@ -217,9 +283,14 @@ def clear_drift_cooldown(inst, only_if_drift=True):
 
 
 def list_running_nodes():
+    prefixes = []
+    if INSTANCE_PREFIX:
+        prefixes.append(INSTANCE_PREFIX + "-claude-")
+    if "orca-claude-" not in prefixes:
+        prefixes.append("orca-claude-")
     try:
         p = subprocess.run(
-            ["docker", "ps", "--filter", "name=^orca-claude-", "--format", "{{.Names}}"],
+            ["docker", "ps", "--format", "{{.Names}}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=10,
         )
@@ -228,21 +299,36 @@ def list_running_nodes():
     if p.returncode != 0:
         return []
     nodes = []
+    seen = set()
     for line in p.stdout.splitlines():
         name = line.strip()
-        if name.startswith("orca-claude-"):
-            nodes.append(norm_instance(name))
+        if any(name.startswith(pfx) for pfx in prefixes):
+            inst = norm_instance(name)
+            if inst not in seen:
+                seen.add(inst)
+                nodes.append(inst)
     nodes.sort()
     return nodes
 
 
-def exec_curl_in_container(inst, url, max_time=CURL_MAX_TIME):
-    """Run an isolated non-keep-alive curl inside orca-<inst> through 127.0.0.1:18080."""
-    container = "orca-" + norm_instance(inst)
+def _parse_curl_output(rc, stdout_text, stderr_text):
+    body = stdout_text or ""
+    http_code = 0
+    m = re.search(r"\n?__HTTP_CODE__=(\d{3})\s*$", body)
+    if m:
+        http_code = int(m.group(1))
+        body = body[:m.start()]
+    return rc, body.strip(), (stderr_text or "").strip(), http_code
+
+
+def exec_curl_in_container(inst, url, max_time=CURL_MAX_TIME, headers=None):
+    """Run an isolated non-keep-alive curl inside <prefix>-<inst> through 127.0.0.1:18080."""
+    container = container_name_for(inst)
     cmd = [
         "docker", "exec",
         "-e", "EGRESS_PROXY_URL=",
         "-e", "DISABLE_AUTOUPDATER=1",
+        "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
         "-u", "coder",
         container,
         "curl", "-4", "-sS",
@@ -250,9 +336,14 @@ def exec_curl_in_container(inst, url, max_time=CURL_MAX_TIME):
         "--max-time", str(max_time),
         "--proxy", PROXY_URL,
         "--noproxy", "",
+    ]
+    if headers:
+        for h in headers:
+            cmd.extend(["-H", str(h)])
+    cmd.extend([
         "-w", "\n__HTTP_CODE__=%{http_code}\n",
         url,
-    ]
+    ])
     try:
         p = subprocess.run(
             cmd,
@@ -260,6 +351,7 @@ def exec_curl_in_container(inst, url, max_time=CURL_MAX_TIME):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             timeout=max_time + 6,
         )
     except subprocess.TimeoutExpired:
@@ -267,13 +359,70 @@ def exec_curl_in_container(inst, url, max_time=CURL_MAX_TIME):
     except Exception as e:
         return 1, "", str(e), 0
 
-    body = p.stdout or ""
-    http_code = 0
-    m = re.search(r"\n?__HTTP_CODE__=(\d{3})\s*$", body)
-    if m:
-        http_code = int(m.group(1))
-        body = body[:m.start()]
-    return p.returncode, body.strip(), (p.stderr or "").strip(), http_code
+    return _parse_curl_output(p.returncode, p.stdout, p.stderr)
+
+
+def exec_curl_direct(url, proxy_url="", max_time=CURL_MAX_TIME, headers=None):
+    """Run an isolated non-keep-alive curl on the host (proxy URL passed via stdin -K -, never argv)."""
+    cmd = [
+        "curl", "-4", "-sS",
+        "--no-keepalive",
+        "--max-time", str(max_time),
+        "-K", "-",
+    ]
+    if headers:
+        for h in headers:
+            cmd.extend(["-H", str(h)])
+    cmd.extend([
+        "-w", "\n__HTTP_CODE__=%{http_code}\n",
+        url,
+    ])
+    cfg_lines = []
+    if proxy_url:
+        # JSON string quoting escapes backslashes/quotes safely for curl config syntax
+        cfg_lines.append("proxy = " + json.dumps(proxy_url))
+        cfg_lines.append('noproxy = ""')
+    else:
+        cfg_lines.append('noproxy = "*"')
+    cfg_data = "\n".join(cfg_lines) + "\n"
+    try:
+        p = subprocess.run(
+            cmd,
+            input=cfg_data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=max_time + 6,
+        )
+    except subprocess.TimeoutExpired:
+        return 28, "", "exec timeout", 0
+    except Exception as e:
+        return 1, "", str(e), 0
+
+    return _parse_curl_output(p.returncode, p.stdout, p.stderr)
+
+
+def make_curl_fn(node="", proxy_url=""):
+    """Build a uniform curl_fn(inst, url, max_time, headers=None) for container or direct/proxy execution."""
+    if node:
+        def _container_fn(inst, url, max_time=CURL_MAX_TIME, headers=None):
+            return exec_curl_in_container(inst or node, url, max_time=max_time, headers=headers)
+        return _container_fn
+
+    def _direct_fn(_inst, url, max_time=CURL_MAX_TIME, headers=None):
+        return exec_curl_direct(url, proxy_url=proxy_url, max_time=max_time, headers=headers)
+    return _direct_fn
+
+
+def _call_curl(curl_fn, inst, url, max_time, headers=None):
+    """Invoke curl_fn while staying backward compatible with 3-arg test doubles."""
+    if headers:
+        try:
+            return curl_fn(inst, url, max_time, headers=headers)
+        except TypeError:
+            return curl_fn(inst, url, max_time)
+    return curl_fn(inst, url, max_time)
 
 
 def classify_curl_failure(rc, stderr, http_code):
@@ -312,6 +461,7 @@ def parse_geo_payload(raw_text, source="ip-api"):
             "ip": ip,
             "country": cc,
             "country_name": country_name,
+            "timezone": str(d.get("timezone") or "").strip(),
             "asn": asn,
             "org": org,
             "proxy": d.get("proxy"),
@@ -330,6 +480,7 @@ def parse_geo_payload(raw_text, source="ip-api"):
             "ip": ip,
             "country": cc,
             "country_name": cc,
+            "timezone": str(d.get("timezone") or "").strip(),
             "asn": asn,
             "org": org,
             "proxy": None,
@@ -391,20 +542,30 @@ def probe_node_geo(inst, curl_fn=exec_curl_in_container, sleep_fn=time.sleep):
     return res
 
 
-def probe_cloudflare_split(inst, expected_ip, expected_country="", curl_fn=exec_curl_in_container):
-    """Low-frequency check against Cloudflare /cdn-cgi/trace (zero credentials)."""
-    rc, body, err, code = curl_fn(inst, CF_TRACE_URL, CURL_MAX_TIME)
-    if rc != 0 or code != 200:
-        kind = classify_curl_failure(rc, err, code)
-        return {"checked": True, "ok": False, "split_routing_detected": False, "error": kind, "http_code": code}
+def parse_cf_trace(body):
     kv = {}
-    for line in body.splitlines():
+    for line in (body or "").splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             kv[k.strip()] = v.strip()
-    cf_ip = kv.get("ip", "")
-    cf_loc = kv.get("loc", "").upper()
-    cf_colo = kv.get("colo", "")
+    return {
+        "ip": kv.get("ip", ""),
+        "loc": kv.get("loc", "").upper(),
+        "colo": kv.get("colo", ""),
+    }
+
+
+def probe_cloudflare_split(inst, expected_ip, expected_country="", curl_fn=exec_curl_in_container, trace_url=None):
+    """Low-frequency check against Cloudflare /cdn-cgi/trace (zero credentials)."""
+    url = trace_url or CF_TRACE_URL
+    rc, body, err, code = _call_curl(curl_fn, inst, url, CURL_MAX_TIME)
+    if rc != 0 or code != 200:
+        kind = classify_curl_failure(rc, err, code)
+        return {"checked": True, "ok": False, "split_routing_detected": False, "error": kind, "http_code": code}
+    parsed = parse_cf_trace(body)
+    cf_ip = parsed["ip"]
+    cf_loc = parsed["loc"]
+    cf_colo = parsed["colo"]
     if not cf_ip:
         return {"checked": True, "ok": False, "split_routing_detected": False, "error": "trace_parse_failed"}
     split = bool(expected_ip and cf_ip != expected_ip)
@@ -418,6 +579,281 @@ def probe_cloudflare_split(inst, expected_ip, expected_country="", curl_fn=exec_
         "split_routing_detected": split,
         "loc_mismatch": loc_mismatch,
     }
+
+
+def check_doh(inst="", endpoints=None, curl_fn=None, proxy_url="", max_time=CURL_MAX_TIME):
+    """Verify reachability of primary/fallback numeric-IP DoH endpoints (non-keep-alive, Fail-Closed)."""
+    urls = list(endpoints) if endpoints else get_doh_endpoints()
+    if curl_fn is None:
+        curl_fn = make_curl_fn(node=inst, proxy_url=proxy_url)
+    results = []
+    headers = ["Accept: application/dns-message, application/dns-json"]
+    for url in urls:
+        t0 = time.monotonic()
+        rc, body, err, code = _call_curl(curl_fn, inst, url, max_time, headers=headers)
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        ok = (rc == 0 and code == 200 and len(body) > 0)
+        error_kind = ""
+        if not ok:
+            if rc != 0 or code == 407:
+                error_kind = classify_curl_failure(rc, err, code)
+            elif code != 200:
+                error_kind = "http_{}".format(code)
+            else:
+                error_kind = "empty_doh_response"
+        results.append({
+            "url": url,
+            "ok": ok,
+            "http_code": code,
+            "latency_ms": latency_ms,
+            "error": error_kind,
+        })
+    reachable_count = sum(1 for r in results if r["ok"])
+    doh_ok = reachable_count > 0
+    return {
+        "ok": doh_ok,
+        "dohReachable": doh_ok,
+        "reachableCount": reachable_count,
+        "totalCount": len(results),
+        "endpoints": results,
+    }
+
+
+def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
+                  cf_trace_url=None, ai_trace_url=None, curl_fn=None, sleep_fn=time.sleep):
+    """Comprehensive pre-node/pre-signin preflight:
+      1. Egress IP & restricted-region Fail-Closed check
+      2. Encrypted DNS (DoH) reachability check
+      3. General Cloudflare vs Target AI domain /cdn-cgi/trace split-routing consistency check
+      4. Exit timezone alignment recommendation
+    """
+    if curl_fn is None:
+        curl_fn = make_curl_fn(node=inst, proxy_url=proxy_url)
+    target = ("node:" + norm_instance(inst)) if inst else ("proxy" if proxy_url else "direct")
+    restricted = get_restricted_countries()
+    checks = []
+
+    # 1. Egress IP & restricted region check (Fail-Closed)
+    geo_res = probe_node_geo(inst, curl_fn=curl_fn, sleep_fn=sleep_fn)
+    exit_ip = ""
+    country = ""
+    asn = ""
+    org = ""
+    geo_tz = ""
+    if not geo_res.get("ok"):
+        err_kind = geo_res.get("error_kind") or "country_lookup_failed"
+        checks.append({
+            "id": "egress_geo",
+            "status": "FAIL",
+            "detail": "egress geo lookup failed ({})".format(err_kind),
+            "meta": {"error": err_kind, "http_code": geo_res.get("http_code", 0)},
+        })
+    else:
+        smp = geo_res["sample"]
+        exit_ip = smp.get("ip") or ""
+        country = (smp.get("country") or "").upper()
+        asn = smp.get("asn") or ""
+        org = smp.get("org") or ""
+        geo_tz = smp.get("timezone") or ""
+        if country in restricted:
+            checks.append({
+                "id": "egress_geo",
+                "status": "FAIL",
+                "detail": "restricted region detected: {}".format(country),
+                "meta": {"ip": exit_ip, "country": country, "asn": asn, "org": org, "restricted": True},
+            })
+        else:
+            checks.append({
+                "id": "egress_geo",
+                "status": "PASS",
+                "detail": "exit country={} asn={} org={}".format(country, asn or "-", org or "-"),
+                "meta": {"ip": exit_ip, "country": country, "asn": asn, "org": org, "restricted": False},
+            })
+
+    # 2. DoH encrypted DNS connectivity check (Fail-Closed)
+    doh_res = check_doh(inst=inst, endpoints=doh_urls, curl_fn=curl_fn, proxy_url=proxy_url)
+    doh_reachable = bool(doh_res.get("dohReachable"))
+    if doh_reachable:
+        checks.append({
+            "id": "doh",
+            "status": "PASS",
+            "detail": "{}/{} DoH endpoints reachable".format(doh_res["reachableCount"], doh_res["totalCount"]),
+            "meta": doh_res,
+        })
+    else:
+        checks.append({
+            "id": "doh",
+            "status": "FAIL",
+            "detail": "all {} DoH endpoints unreachable (Fail-Closed)".format(doh_res["totalCount"]),
+            "meta": doh_res,
+        })
+
+    # 3. Target AI domain vs general Cloudflare /cdn-cgi/trace split-routing consistency check
+    cf_url = cf_trace_url or CF_TRACE_URL
+    ai_url = ai_trace_url or AI_TRACE_URL
+    cf_trace = probe_cloudflare_split(inst, exit_ip, country, curl_fn=curl_fn, trace_url=cf_url)
+    ai_trace = probe_cloudflare_split(inst, exit_ip, country, curl_fn=curl_fn, trace_url=ai_url)
+
+    split_detected = False
+    split_reasons = []
+    if not cf_trace.get("ok"):
+        split_reasons.append("cf_trace_failed({})".format(cf_trace.get("error", "err")))
+    if not ai_trace.get("ok"):
+        split_reasons.append("ai_trace_failed({})".format(ai_trace.get("error", "err")))
+
+    cf_ip = cf_trace.get("cf_ip", "")
+    ai_ip = ai_trace.get("cf_ip", "")
+    cf_loc = cf_trace.get("cf_loc", "")
+    ai_loc = ai_trace.get("cf_loc", "")
+
+    if cf_trace.get("ok") and ai_trace.get("ok"):
+        if cf_ip != ai_ip:
+            split_detected = True
+            split_reasons.append("sni_split_routing(cf!=ai)")
+        if exit_ip and (cf_ip != exit_ip or ai_ip != exit_ip):
+            split_detected = True
+            split_reasons.append("geo_vs_edge_ip_mismatch")
+        if ai_loc and ai_loc in restricted:
+            split_reasons.append("ai_edge_restricted_region({})".format(ai_loc))
+        elif cf_loc and ai_loc and cf_loc != ai_loc:
+            split_detected = True
+            split_reasons.append("edge_loc_mismatch({}!={})".format(cf_loc, ai_loc))
+
+    split_meta = {
+        "cf_ip": cf_ip,
+        "cf_loc": cf_loc,
+        "cf_colo": cf_trace.get("cf_colo", ""),
+        "ai_ip": ai_ip,
+        "ai_loc": ai_loc,
+        "ai_colo": ai_trace.get("cf_colo", ""),
+        "splitRoutingDetected": split_detected,
+        "reasons": split_reasons,
+    }
+    if split_reasons:
+        checks.append({
+            "id": "split_routing",
+            "status": "FAIL",
+            "detail": "; ".join(split_reasons),
+            "meta": split_meta,
+        })
+    else:
+        checks.append({
+            "id": "split_routing",
+            "status": "PASS",
+            "detail": "consistent exit across geo, general Cloudflare ({}/{}), and target AI edge ({}/{})".format(
+                cf_loc or "-", cf_trace.get("cf_colo") or "-", ai_loc or "-", ai_trace.get("cf_colo") or "-"
+            ),
+            "meta": split_meta,
+        })
+
+    # 4. Timezone alignment advisory
+    recommended_tz = recommend_timezone(country, geo_tz)
+    exp_tz = str(expected_tz or "").strip()
+    if exp_tz and recommended_tz and exp_tz != recommended_tz:
+        tz_status = "WARN"
+        tz_detail = "configured TZ={} differs from exit recommendedTz={} (align timezone before sign-in)".format(
+            exp_tz, recommended_tz
+        )
+    else:
+        tz_status = "PASS"
+        tz_detail = "recommendedTz={} (aligned{})".format(
+            recommended_tz,
+            " with " + exp_tz if exp_tz else "",
+        )
+    checks.append({
+        "id": "timezone_alignment",
+        "status": tz_status,
+        "detail": tz_detail,
+        "meta": {"recommendedTz": recommended_tz, "expectedTz": exp_tz, "geoTz": geo_tz},
+    })
+
+    overall_ok = all(c["status"] != "FAIL" for c in checks)
+    return {
+        "ok": overall_ok,
+        "mode": "preflight",
+        "timestamp": int(time.time()),
+        "checked_at": iso_utc(),
+        "target": target,
+        "exitIp": exit_ip,
+        "country": country,
+        "asn": asn,
+        "org": org,
+        "recommendedTz": recommended_tz,
+        "splitRoutingDetected": split_detected,
+        "dohReachable": doh_reachable,
+        "checks": checks,
+    }
+
+
+def save_preflight_summary(payload):
+    """Best-effort atomic persistence of latest preflight summary for `doctor`."""
+    try:
+        summary = {
+            "ok": bool(payload.get("ok")),
+            "checked_at": payload.get("checked_at") or iso_utc(),
+            "target": payload.get("target") or "",
+            "country": payload.get("country") or "",
+            "recommendedTz": payload.get("recommendedTz") or "",
+            "splitRoutingDetected": bool(payload.get("splitRoutingDetected")),
+            "dohReachable": bool(payload.get("dohReachable")),
+        }
+
+        def _replace(data):
+            data.clear()
+            data.update(summary)
+            return dict(data), True
+
+        _locked_json_rw(PREFLIGHT_STATE_FILE, PREFLIGHT_STATE_LOCK, _replace, mode=0o600, group_1001=False)
+    except Exception:
+        pass
+
+
+def load_preflight_summary():
+    try:
+        if not PREFLIGHT_STATE_FILE.exists():
+            return None
+        d = json.loads(PREFLIGHT_STATE_FILE.read_text(encoding="utf-8") or "{}")
+        return d if isinstance(d, dict) and "ok" in d else None
+    except Exception:
+        return None
+
+
+def redact_preflight_for_display(payload, mask=False):
+    if not mask:
+        return payload
+    out = json.loads(json.dumps(payload))
+    if out.get("exitIp"):
+        out["exitIp"] = mask_ip(out["exitIp"])
+    for chk in out.get("checks") or []:
+        meta = chk.get("meta")
+        if isinstance(meta, dict):
+            for key in ("ip", "cf_ip", "ai_ip"):
+                if meta.get(key):
+                    meta[key] = mask_ip(meta[key])
+    return out
+
+
+def format_preflight_text(payload, mask=False):
+    d = redact_preflight_for_display(payload, mask=mask)
+    lines = [
+        "=== Egress Preflight (target={} | ok={} | country={} | recommendedTz={}) ===".format(
+            d.get("target") or "-",
+            "PASS" if d.get("ok") else "FAIL",
+            d.get("country") or "-",
+            d.get("recommendedTz") or "-",
+        )
+    ]
+    for c in d.get("checks") or []:
+        lines.append("[{}] {} — {}".format(c["status"], c["id"], c["detail"]))
+    lines.append(
+        "Summary: exitIp={} | dohReachable={} | splitRoutingDetected={} | recommendedTz={}".format(
+            d.get("exitIp") or "-",
+            d.get("dohReachable"),
+            d.get("splitRoutingDetected"),
+            d.get("recommendedTz") or "-",
+        )
+    )
+    return "\n".join(lines)
 
 
 def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
@@ -569,14 +1005,87 @@ def format_table(results, mask=False):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Egress baseline lock, drift circuit-breaker & split-routing detector")
+    ap = argparse.ArgumentParser(description="Egress baseline lock, DoH/preflight check, drift circuit-breaker & split-routing detector")
     ap.add_argument("--lock-baseline", action="store_true", help="Lock verified egress baseline for target node(s)")
     ap.add_argument("--check-split", action="store_true", help="Also verify Cloudflare /cdn-cgi/trace for split routing")
+    ap.add_argument("--check-doh", action="store_true", help="Verify primary/fallback numeric-IP DoH reachability (Fail-Closed)")
+    ap.add_argument("--preflight", action="store_true", help="Run full pre-node/pre-signin preflight (geo, DoH, SNI split-routing, TZ)")
+    ap.add_argument("--status-summary", action="store_true", help="Print last cached preflight & baseline summary (offline, zero probes)")
+    ap.add_argument("--proxy-url", default="", help="Proxy URL for host-side --check-doh/--preflight ('-' reads from stdin)")
+    ap.add_argument("--expected-tz", default="", help="Expected IANA timezone to compare during --preflight")
+    ap.add_argument("--doh-urls", default="", help="Comma-separated DoH endpoint URLs (overrides defaults/EGRESS_GUARD_DOH_URLS)")
+    ap.add_argument("--cf-trace-url", default="", help="Override general Cloudflare /cdn-cgi/trace URL")
+    ap.add_argument("--ai-trace-url", default="", help="Override target AI domain /cdn-cgi/trace URL")
     ap.add_argument("--node", default="", help="Target a single node (e.g. claude-5)")
     ap.add_argument("--clear-drift", default="", metavar="NODE", help="Clear egress_drift circuit-breaker pause on NODE")
     ap.add_argument("--json", action="store_true", help="Output structured JSON")
     ap.add_argument("--mask-ip", action="store_true", help="Mask IP addresses in stdout display")
     args = ap.parse_args(argv)
+
+    proxy_url = args.proxy_url
+    if proxy_url == "-":
+        proxy_url = (sys.stdin.readline() or "").strip()
+    elif not proxy_url:
+        proxy_url = (os.environ.get("EGRESS_GUARD_PROXY_URL") or "").strip()
+
+    if args.status_summary:
+        last_pf = load_preflight_summary()
+        baseline = load_baseline()
+        summary = {
+            "ok": True,
+            "hasPreflight": last_pf is not None,
+            "preflight": last_pf,
+            "baselineNodeCount": len(baseline),
+        }
+        if args.json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+        else:
+            if last_pf:
+                print("PREFLIGHT: ok={} country={} doh={} split={} tz={} at={}".format(
+                    last_pf.get("ok"), last_pf.get("country"), last_pf.get("dohReachable"),
+                    last_pf.get("splitRoutingDetected"), last_pf.get("recommendedTz"), last_pf.get("checked_at"),
+                ))
+            else:
+                print("PREFLIGHT: not_run_yet (baselines={})".format(len(baseline)))
+        return 0
+
+    if args.check_doh:
+        doh_urls = get_doh_endpoints(args.doh_urls)
+        target_node = norm_instance(args.node) if args.node else ""
+        res = check_doh(inst=target_node, endpoints=doh_urls, proxy_url=proxy_url)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print("=== DoH Connectivity Check (ok={} | reachable={}/{}) ===".format(
+                "PASS" if res["ok"] else "FAIL", res["reachableCount"], res["totalCount"]
+            ))
+            for ep in res["endpoints"]:
+                print("  [{}] {} (http={}, {}ms{})".format(
+                    "PASS" if ep["ok"] else "FAIL",
+                    ep["url"],
+                    ep["http_code"],
+                    ep["latency_ms"],
+                    ", err=" + ep["error"] if ep["error"] else "",
+                ))
+        return 0 if res["ok"] else 2
+
+    if args.preflight:
+        doh_urls = get_doh_endpoints(args.doh_urls)
+        target_node = norm_instance(args.node) if args.node else ""
+        res = run_preflight(
+            inst=target_node,
+            proxy_url=proxy_url,
+            expected_tz=args.expected_tz,
+            doh_urls=doh_urls,
+            cf_trace_url=args.cf_trace_url or None,
+            ai_trace_url=args.ai_trace_url or None,
+        )
+        save_preflight_summary(res)
+        if args.json:
+            print(json.dumps(redact_preflight_for_display(res, mask=args.mask_ip), indent=2, ensure_ascii=False))
+        else:
+            print(format_preflight_text(res, mask=args.mask_ip))
+        return 0 if res["ok"] else 2
 
     if args.clear_drift:
         res = clear_drift_cooldown(args.clear_drift, only_if_drift=True)

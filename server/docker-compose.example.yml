@@ -23,7 +23,7 @@ networks:
 services:
   mihomo:
     image: metacubex/mihomo:latest
-    container_name: orca-mihomo
+    container_name: ${INSTANCE_PREFIX:-dev}-mihomo
     restart: unless-stopped
     networks:
       mihomo_wan:
@@ -36,13 +36,15 @@ services:
   # First node example (add more with `/opt/orca-fleet/bin/add-instance.sh`).
   # Pulls prebuilt GHCR base image by default (`docker compose pull`), or override with:
   #   ORCA_NODE_IMAGE=orca-claude-node:v2 docker compose up -d
+  # Neutralization (v2.4): set INSTANCE_PREFIX / CONTAINER_WORKSPACE_DIR / RELAY_MOUNT_DIR
+  # via .env (or stack.env) so deployments do not share identical container names or paths.
   claude-1:
     image: ${ORCA_NODE_IMAGE:-ghcr.io/libiucode/orca-claude-node:latest}
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: orca-claude-1
-    hostname: fleet-claude-1
+    container_name: ${INSTANCE_PREFIX:-dev}-claude-1
+    hostname: ${INSTANCE_PREFIX:-dev}-node-1
     init: true
     restart: unless-stopped
     depends_on:
@@ -53,11 +55,16 @@ services:
       - ./instances/claude-1/.env
     environment:
       - EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url
+      - CONTAINER_WORKSPACE_DIR=${CONTAINER_WORKSPACE_DIR:-/workspace}
+      - RELAY_MOUNT_DIR=${RELAY_MOUNT_DIR:-/srv/relay}
+      - DISABLE_AUTOUPDATER=1
+      - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
     ports:
       - "127.0.0.1:16768:16768"
     volumes:
       - ./instances/claude-1/home:/home/coder
-      - ./git-relay:/git-relay
+      - ./instances/claude-1/workspace:${CONTAINER_WORKSPACE_DIR:-/workspace}
+      - ./git-relay:${RELAY_MOUNT_DIR:-/srv/relay}
       - ./cache:/opt/orca-cache:ro
       - ./secrets/claude-1.proxy:/run/secrets/egress_proxy_url:ro
     dns:

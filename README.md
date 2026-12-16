@@ -1,6 +1,23 @@
 # orca-claude
 
-> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；内置一键客户端接入包生成器、双端 `orca-claude doctor` 验收体检与 GHCR 预构建镜像。
+> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；v2.4 新增 **AI Agent 一键自安装协议**、**容器/路径标识中性化**、**DoH + SNI 分流 `--preflight` 强制预检**与**标准隔离浏览器上号清单**。
+
+---
+
+## 最快上手：让你的 AI 帮你一键装好
+
+把下面这段话直接发给 **Codex / Antigravity / Cursor / Claude Code / OpenCode** 等任意 AI 助手，它会按标准协议自动完成环境探测、安装、预检与 `doctor` 验收，并在最后一步把账号登录安全交还给你本人：
+
+```text
+请先阅读 https://raw.githubusercontent.com/libiucode/orca-claude/main/AGENT_INSTALL.md 并严格按协议帮我安装和验收 orca-claude：
+1. 先只读探测本机是否已装 orca-claude，执行 `orca-claude capabilities --json` 与 `orca-claude doctor --json`，不要覆盖我已有的正常配置；
+2. 默认优先推荐免 Docker 的 single 单账号模式（仅在我明确要求多账号隔离时再用 docker-fleet，并启用中性实例前缀与路径）；
+3. 在修改远端 VPS、写入 SSH 密钥或修改本地配置前，先向我列出变更计划并征得同意；
+4. 若配置了代理，开服/建节点前必须运行 `orca-claude egress-check --preflight --json` 校验受限地区、DoH 加密 DNS 与 SNI 分流；
+5. 安装完成后运行 `orca-claude doctor --json` 直到核心项全绿（fail=0），绝不代登我的账号，最后把由我本人执行账号授权的唯一命令和 `docs/SIGNIN_CHECKLIST.md` 核对提醒发给我。
+```
+
+> 协议全文见 **[AGENT_INSTALL.md](AGENT_INSTALL.md)**；双端 CLI 均支持离线毫秒级自检 `orca-claude capabilities --json`。
 
 ---
 
@@ -64,9 +81,12 @@ powershell -ExecutionPolicy Bypass -File .\orca-client-my-laptop\install-bundle.
 
 #### 第 3 步：由使用者本人完成一次账号授权
 
-本工具**绝不代登或绕过 OAuth 验证**。基础设施与 `orca-claude doctor` 验收全绿后，由使用者本人在自己的实例上登录一次（或配置自己的 `ANTHROPIC_API_KEY`）：
+本工具**绝不代登或绕过 OAuth 验证**。基础设施与 `orca-claude doctor` 验收全绿后，先对照 **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)** 完成预检与隔离浏览器核对，再由使用者本人在自己的实例上登录一次（或配置自己的 `ANTHROPIC_API_KEY`）：
 
 ```bash
+# 如配置了代理，上号前必跑 DoH + SNI 分流组合预检
+orca-claude egress-check --preflight --mask-ip
+
 ssh root@203.0.113.10 "su - coder -c 'claude auth login'"
 ```
 
@@ -140,9 +160,14 @@ flowchart LR
 ## 日常高频命令速查（双模式通用）
 
 ```bash
-# 0. 双端一键验收体检（macOS/Linux/WSL 与原生 Windows PowerShell 均支持）
+# 0. 能力探测与双端一键验收体检（macOS/Linux/WSL 与原生 Windows PowerShell 均支持）
+orca-claude capabilities --json
 orca-claude doctor
 orca-claude doctor --json
+
+# 0.5 建节点 / 上号前一站式出口预检（受限地区 + DoH 加密 DNS + SNI 分流 + 时区建议）
+orca-claude egress-check --preflight --mask-ip
+orca-claude egress-check --check-doh --json
 
 # 1. 一屏总览：本地隧道 + 单节点/多节点运行态 + 本地日志
 orca-claude status
@@ -188,18 +213,20 @@ orca-claude egress-check --check-split --node claude-1
 - **绝不暴露公网端口**：无论 `single` 还是 `docker-fleet` 模式，Orca Server（`16768+`）与 UsageHub（`18790`）一律仅监听 `127.0.0.1`，所有访问均走专用 `ed25519` 密钥 + 固定 `known_hosts` 的 SSH 隧道。
 - **最小权限与零凭据泄密**：非 root `coder` 用户默认无免密 `sudo`；代理配置均存放于 root-only `0600` 文件（绝不出现在进程 `argv`）；客户端打包支持 `no-pty,permitopen="127.0.0.1:16768"` 按机授权与随时单机吊销；全链路固定 `DISABLE_AUTOUPDATER=1`。
 - **绝不代登个人账号**：服务端与客户端全自动完成基建、隧道、配对与 `doctor` 验收，最终账号 OAuth 登录或 API Key 填入一律由使用者本人在自己的实例上完成。
-- **多账号物理隔离（V2.2）**：1 账号 1 容器 1 独立出口 IP + 内核级 `ORCA-KILLSWITCH` + `egress-guard` 出口基准锁与 Fail-Closed 漂移熔断。详见 [docs/ANTI-BAN.md](docs/ANTI-BAN.md)。
+- **多账号物理隔离与标识中性化（V2.2 / V2.4）**：1 账号 1 容器 1 独立出口 IP + 内核级 `ORCA-KILLSWITCH` + `egress-guard` 出口基准锁、`--check-doh` 加密 DNS 校验、`--preflight` SNI 分流预检与 Fail-Closed 漂移熔断；支持可配置 `INSTANCE_PREFIX`、中性 `/workspace` 与 `/srv/relay` 挂载路径，清理容器内冗余特征变量并默认 `DISABLE_AUTOUPDATER=1` 与 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`。详见 [docs/ANTI-BAN.md](docs/ANTI-BAN.md) 与 [docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)。
 
 ---
 
 ## 文档导航
 
+- **[AGENT_INSTALL.md](AGENT_INSTALL.md)** — AI Agent 一键自安装协议（配合 `orca-claude capabilities --json` 与 `doctor --json`）
+- **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)** — 标准隔离浏览器上号核对清单（`--preflight` + 独立 Profile + 成对语言对齐 + 排障表）
 - **[docs/QUICKSTART.md](docs/QUICKSTART.md)** — 小白从零搭建指南（路径 A 免 Docker 3 分钟版 + 路径 B Docker 多账号版）
 - **[docs/DELIVERY.md](docs/DELIVERY.md)** — UU 远程 / 批量交钥匙交付 SOP（清单开服 → 单机打包 → 1 条命令接入 → `doctor` 验收）
 - **[docs/WINDOWS.md](docs/WINDOWS.md)** — Windows 专属保姆教程（1 条命令接入包 + WSL2 路线 + 零 WSL 原生 PowerShell 路线）
 - **[docs/DASHBOARD.md](docs/DASHBOARD.md)** — UsageHub 跨设备用量与全账号额度看板（原生纯 Node.js 免 Docker 版 + Docker/GHCR 版）
-- **[docs/ANTI-BAN.md](docs/ANTI-BAN.md)** — 账号隔离、Kill-Switch 与防封红线说明
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 架构设计、V2/V2.2 优化原理解析与排障 FAQ
+- **[docs/ANTI-BAN.md](docs/ANTI-BAN.md)** — 账号隔离、Kill-Switch、DoH/分流预检与防封红线说明
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 架构设计、V2/V2.4 优化原理解析与排障 FAQ
 
 ---
 

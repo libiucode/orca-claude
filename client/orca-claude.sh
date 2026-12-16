@@ -19,8 +19,10 @@ if [ -f "${CONFIG_FILE}" ]; then
   . "${CONFIG_FILE}"
 fi
 
+ORCA_CLAUDE_VERSION="2.4.0"
 FLEET_MODE="${ORCA_FLEET_MODE:-docker-fleet}"
 SINGLE_ENV_NAME="${ORCA_SINGLE_ENV_NAME:-us-claude-1}"
+INSTANCE_PREFIX="${ORCA_INSTANCE_PREFIX:-${INSTANCE_PREFIX:-orca}}"
 USAGE_HUB_PORT="${ORCA_USAGE_HUB_PORT:-}"
 REMOTE_HOST="${ORCA_FLEET_HOST:-${US_CLAUDE_REMOTE_HOST:-}}"
 SSH_KEY="${ORCA_FLEET_SSH_KEY:-${CONFIG_DIR}/id_ed25519}"
@@ -28,10 +30,11 @@ KNOWN_HOSTS="${ORCA_FLEET_KNOWN_HOSTS:-${CONFIG_DIR}/known_hosts}"
 ORCA_BIN="${ORCA_CLI_COMMAND:-orca}"
 REMOTE_FLEET_DIR="${ORCA_FLEET_REMOTE_DIR:-/opt/orca-fleet}"
 RELAY_DIR="${REMOTE_FLEET_DIR}/git-relay"
+RELAY_MOUNT_DIR="${ORCA_RELAY_MOUNT_DIR:-${RELAY_MOUNT_DIR:-/srv/relay}}"
 RELAY_URL_PREFIX="${ORCA_CLAUDE_RELAY_URL_PREFIX:-${US_CLAUDE_RELAY_URL_PREFIX:-${REMOTE_HOST}:${RELAY_DIR}}}"
 US_CLAUDE_HOME="${ORCA_CLAUDE_HOME:-${US_CLAUDE_HOME:-${HOME}/.orca-claude}}"
 JOURNAL="${US_CLAUDE_HOME}/journal.tsv"
-REMOTE_WS="/home/coder/workspaces"
+REMOTE_WS="${ORCA_CONTAINER_WORKSPACE_DIR:-${CONTAINER_WORKSPACE_DIR:-/home/coder/workspaces}}"
 FLEET_BASE_PORT="${ORCA_FLEET_BASE_PORT:-16768}"
 if [ -n "${ORCA_FLEET_NODE_COUNT:-}" ]; then
   FLEET_NODE_COUNT="${ORCA_FLEET_NODE_COUNT}"
@@ -379,14 +382,17 @@ Commands (original, all still supported)
       --json                             Structured JSON output
       --dry-run                          (new) print the plan, touch nothing
 
+  capabilities [--json]                  Print CLI protocol version, supported modes, operations,
+                                         and preflight capabilities (local, zero SSH/network)
   status [--check-egress] [--check-rtt] [--fresh] [--deep] [--json]
                                          Show SSH tunnels + mux + single/fleet runtime status
   doctor [--json]                        Run end-to-end health & delivery acceptance checklist
-                                         ([PASS]/[WARN]/[FAIL]: config/key, SSH/mux, tunnels,
-                                         remote single/docker-fleet runtime, Orca pairing, UsageHub)
-  egress-check [--lock-baseline] [--check-split] [--node <claude-N>] [--clear-drift <claude-N>] [--json] [--mask-ip]
-                                         Verify/lock egress IP+country+ASN baseline, trip Fail-Closed drift circuit-breaker,
-                                         or run low-frequency Cloudflare /cdn-cgi/trace split-routing check
+                                         ([PASS]/[WARN]/[FAIL]/[SKIP]: config/key, SSH/mux, tunnels,
+                                         remote single/docker-fleet runtime, Orca pairing, UsageHub,
+                                         and egress/preflight summary)
+  egress-check [--preflight] [--check-doh] [--lock-baseline] [--check-split] [--node <claude-N>] [--clear-drift <claude-N>] [--json] [--mask-ip]
+                                         Run pre-node/pre-signin preflight (geo+DoH+SNI split-routing+TZ),
+                                         check encrypted DNS (DoH), lock/verify egress baseline, or clear drift
   repos [--json]                         List all repos synced in /git-relay and which containers hold them
   push [local-dir] [--repo <name>] [--wip] [--force]
                                          Push local Mac Git repo incrementally via SSH to US /git-relay (fleet/latest)
@@ -1566,6 +1572,102 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# capabilities — Machine-readable local capability descriptor (zero SSH/net)
+# ---------------------------------------------------------------------------
+detect_client_platform() {
+  local u
+  u="$(uname -s 2>/dev/null || echo unknown)"
+  case "${u}" in
+    Darwin) echo "darwin" ;;
+    Linux)
+      if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+        echo "wsl"
+      else
+        echo "linux"
+      fi
+      ;;
+    MINGW*|MSYS*|CYGWIN*) echo "windows" ;;
+    *) echo "unknown" ;;
+  esac
+}
+
+cmd_capabilities() {
+  local JSON_MODE=0 a
+  for a in "$@"; do
+    case "$a" in
+      --json) JSON_MODE=1 ;;
+      -h|--help) usage; return 0 ;;
+    esac
+  done
+
+  local PLAT
+  PLAT="$(detect_client_platform)"
+  local CUR_MODE="${FLEET_MODE}"
+  case "${CUR_MODE}" in
+    single|docker-fleet) ;;
+    *) CUR_MODE="docker-fleet" ;;
+  esac
+
+  if [ "${JSON_MODE}" -eq 1 ]; then
+    cat <<EOF
+{
+  "protocolVersion": "1.0",
+  "version": "${ORCA_CLAUDE_VERSION}",
+  "platform": "${PLAT}",
+  "configuredMode": "${CUR_MODE}",
+  "modes": [
+    "single",
+    "docker-fleet"
+  ],
+  "operations": [
+    "capabilities",
+    "doctor",
+    "status",
+    "board",
+    "work",
+    "go",
+    "run",
+    "dispatch",
+    "pair",
+    "egress-check",
+    "fanout",
+    "pick",
+    "push",
+    "pull",
+    "repos",
+    "runs",
+    "cooldown",
+    "handoff",
+    "add-node",
+    "mux"
+  ],
+  "preflightChecks": [
+    "egress",
+    "doh",
+    "split-routing",
+    "doctor"
+  ],
+  "usageHubSupported": true,
+  "installBundleScripts": {
+    "unix": "install-bundle.sh",
+    "windows": "install-bundle.ps1",
+    "packager": "scripts/pack-client.sh"
+  }
+}
+EOF
+  else
+    echo "=== orca-claude capabilities ==="
+    echo "  Protocol Version : 1.0"
+    echo "  CLI Version      : ${ORCA_CLAUDE_VERSION}"
+    echo "  Platform         : ${PLAT} (configured mode: ${CUR_MODE})"
+    echo "  Modes            : single, docker-fleet"
+    echo "  Preflight Checks : egress, doh, split-routing, doctor"
+    echo "  UsageHub         : supported"
+    echo "  Bundle Scripts   : install-bundle.sh, install-bundle.ps1, scripts/pack-client.sh"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # doctor — End-to-end health & delivery acceptance checklist (single & docker-fleet)
 # ---------------------------------------------------------------------------
 cmd_doctor() {
@@ -1584,7 +1686,7 @@ cmd_doctor() {
   local CHECKS_TSV="${TMP_DOC}/checks.tsv"
   : > "${CHECKS_TSV}"
 
-  local PASS_C=0 WARN_C=0 FAIL_C=0
+  local PASS_C=0 WARN_C=0 FAIL_C=0 SKIP_C=0
 
   doc_add() {
     # id status title detail hint
@@ -1593,6 +1695,7 @@ cmd_doctor() {
       PASS) PASS_C=$((PASS_C + 1)) ;;
       WARN) WARN_C=$((WARN_C + 1)) ;;
       FAIL) FAIL_C=$((FAIL_C + 1)) ;;
+      SKIP) SKIP_C=$((SKIP_C + 1)) ;;
     esac
     # Strip newlines/tabs so TSV remains strictly 5 columns
     detail="$(printf '%s' "${detail}" | tr '\n\t' '  ')"
@@ -1837,8 +1940,54 @@ PY
     doc_add "usage_hub" "PASS" "UsageHub (optional)" "not enabled (skipped)" ""
   fi
 
+  # 7. Egress & Preflight summary (DoH + SNI split-routing + region alignment)
+  if [ "${SSH_OK}" -eq 1 ]; then
+    local PF_JSON="${TMP_DOC}/preflight-summary.json"
+    ssh_us "${REMOTE_FLEET_DIR}/bin/egress-guard.sh --status-summary --json" > "${PF_JSON}" 2>/dev/null || true
+    eval "$(python3 - "${PF_JSON}" <<'PY'
+import json, shlex, sys
+try:
+    raw = open(sys.argv[1], encoding="utf-8").read()
+    d = json.loads(raw[raw.index("{"):]) if "{" in raw else {}
+except Exception:
+    d = {}
+if not d or "hasPreflight" not in d:
+    st = "SKIP"
+    det = "remote egress preflight summary unavailable or not enabled"
+    hint = "Run: orca-claude egress-check --preflight (before sign-in, see docs/SIGNIN_CHECKLIST.md)"
+elif not d.get("hasPreflight"):
+    st = "WARN"
+    det = "preflight not recorded yet (baselines={})".format(d.get("baselineNodeCount", 0))
+    hint = "Run: orca-claude egress-check --preflight (before sign-in, see docs/SIGNIN_CHECKLIST.md)"
+else:
+    pf = d.get("preflight") or {}
+    cc = pf.get("country") or "-"
+    doh = bool(pf.get("dohReachable"))
+    split = bool(pf.get("splitRoutingDetected"))
+    tz = pf.get("recommendedTz") or "-"
+    at = pf.get("checked_at") or "-"
+    if pf.get("ok"):
+        st = "PASS"
+        det = "preflight PASS (country={}, doh={}, split={}, tz={}, at={})".format(cc, doh, split, tz, at)
+        hint = ""
+    else:
+        st = "WARN"
+        det = "last preflight FAILED (country={}, doh={}, split={}, tz={}, at={})".format(cc, doh, split, tz, at)
+        hint = "Re-check proxy/DoH/split-routing: orca-claude egress-check --preflight"
+print("PF_ST=" + shlex.quote(st))
+print("PF_DET=" + shlex.quote(det))
+print("PF_HINT=" + shlex.quote(hint))
+PY
+)"
+    doc_add "egress_preflight" "${PF_ST}" "Egress & Preflight status" "${PF_DET}" "${PF_HINT}"
+  else
+    doc_add "egress_preflight" "SKIP" "Egress & Preflight status" \
+      "skipped because SSH is unreachable" \
+      "Once connected, run: orca-claude egress-check --preflight"
+  fi
+
   if [ "${JSON_MODE}" -eq 1 ]; then
-    python3 - "${CHECKS_TSV}" "${FLEET_MODE}" "${PASS_C}" "${WARN_C}" "${FAIL_C}" <<'PY'
+    python3 - "${CHECKS_TSV}" "${FLEET_MODE}" "${PASS_C}" "${WARN_C}" "${FAIL_C}" "${SKIP_C}" <<'PY'
 import json, sys
 checks = []
 for line in open(sys.argv[1], encoding="utf-8"):
@@ -1858,6 +2007,7 @@ print(json.dumps({
     "pass": int(sys.argv[3]),
     "warn": int(sys.argv[4]),
     "fail": fail_c,
+    "skip": int(sys.argv[6]),
     "checks": checks,
 }, ensure_ascii=False, indent=2))
 PY
@@ -1869,9 +2019,9 @@ PY
     done < "${CHECKS_TSV}"
     echo "---"
     if [ "${FAIL_C}" -eq 0 ]; then
-      printf 'Summary: %d PASS, %d WARN, %d FAIL  ->  READY\n' "${PASS_C}" "${WARN_C}" "${FAIL_C}"
+      printf 'Summary: %d PASS, %d WARN, %d SKIP, %d FAIL  ->  READY\n' "${PASS_C}" "${WARN_C}" "${SKIP_C}" "${FAIL_C}"
     else
-      printf 'Summary: %d PASS, %d WARN, %d FAIL  ->  ACTION REQUIRED\n' "${PASS_C}" "${WARN_C}" "${FAIL_C}"
+      printf 'Summary: %d PASS, %d WARN, %d SKIP, %d FAIL  ->  ACTION REQUIRED\n' "${PASS_C}" "${WARN_C}" "${SKIP_C}" "${FAIL_C}"
     fi
   fi
 
@@ -1886,7 +2036,7 @@ if [ $# -eq 0 ]; then
   CMD="status"
 else
   case "$1" in
-    run|dispatch|status|doctor|egress-check|repos|push|pull|runs|pick|cooldown|handoff|pair|add-node|mux|work|go|fanout|board|-h|--help|help)
+    capabilities|run|dispatch|status|doctor|egress-check|repos|push|pull|runs|pick|cooldown|handoff|pair|add-node|mux|work|go|fanout|board|-h|--help|help)
       CMD="$1"
       shift
       ;;
@@ -1898,6 +2048,7 @@ else
 fi
 
 case "${CMD}" in
+  capabilities) cmd_capabilities "$@" ;;
   run) run_auto "$@" ;;
   work|go) cmd_work "$@" ;;
   fanout)
@@ -1978,8 +2129,16 @@ PY
 
   egress-check)
     if [ "${FLEET_MODE}" = "single" ]; then
-      echo "ERROR: 'egress-check' requires multi-account docker-fleet mode (ORCA_FLEET_MODE=docker-fleet)." >&2
-      exit 1
+      ALLOW_SINGLE_EG=0
+      for a in "$@"; do
+        case "$a" in
+          --preflight|--check-doh|--status-summary) ALLOW_SINGLE_EG=1 ;;
+        esac
+      done
+      if [ "${ALLOW_SINGLE_EG}" -eq 0 ]; then
+        echo "ERROR: In single mode, pass --preflight or --check-doh (baseline drift guard requires ORCA_FLEET_MODE=docker-fleet)." >&2
+        exit 1
+      fi
     fi
     if [ $# -gt 0 ]; then
       ssh_us "${REMOTE_FLEET_DIR}/bin/egress-guard.sh $(printf '%q ' "$@")"
@@ -2022,16 +2181,17 @@ PY
         echo "Usage: $0 pair <claude-N>" >&2
         exit 1
       fi
+      INST="${INST#${INSTANCE_PREFIX}-}"
       INST="${INST#orca-}"
       INST="${INST#us-}"
       ENV_NAME="us-${INST}"
-      PAIR_URL="$(ssh_us "u=\$(docker logs 'orca-${INST}' 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n \"\$u\" ] || u=\$(${REMOTE_FLEET_DIR}/bin/pair-code.sh '${INST}' 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' \"\$u\"")"
+      PAIR_URL="$(ssh_us "c='${INSTANCE_PREFIX}-${INST}'; docker inspect \"\$c\" >/dev/null 2>&1 || c='orca-${INST}'; u=\$(docker logs \"\$c\" 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); [ -n \"\$u\" ] || u=\$(${REMOTE_FLEET_DIR}/bin/pair-code.sh '${INST}' 2>&1 | grep -oE 'orca://pair\\?code=[A-Za-z0-9._-]+' | tail -n 1); printf '%s' \"\$u\"")"
       if [ -z "${PAIR_URL}" ]; then
         echo "ERROR: could not obtain pairing URL for ${INST}" >&2
         exit 1
       fi
       "${ORCA_BIN}" environment add --name "${ENV_NAME}" --pairing-code "${PAIR_URL}" --json
-      "${ORCA_BIN}" repo add --path /home/coder/workspaces --kind folder --environment "${ENV_NAME}" --json || true
+      "${ORCA_BIN}" repo add --path "${REMOTE_WS}" --kind folder --environment "${ENV_NAME}" --json || true
     fi
     ;;
 

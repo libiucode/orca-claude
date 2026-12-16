@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Offline unit tests for server/bin/egress-guard.py (V2.2 Fail-Closed egress guard)."""
+import http.server
 import importlib.util
 import json
 import os
 import pathlib
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -191,6 +194,182 @@ class TestEgressGuard(unittest.TestCase):
             self.assertIn("EGRESS_PROXY_URL=", argv)
             self.assertIn("DISABLE_AUTOUPDATER=1", argv)
             self.assertIn("http://127.0.0.1:18080", argv)
+
+
+class _MockEgressHandler(http.server.BaseHTTPRequestHandler):
+    routes = {}
+
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self):
+        path_only = self.path.split("?", 1)[0]
+        entry = self.routes.get(path_only)
+        if entry is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        code, ctype, body = entry
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class TestEgressGuardV24MockHttp(unittest.TestCase):
+    """Offline mock HTTP server tests for --check-doh and --preflight (zero external network)."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="egress-v24-http-"))
+        self.routes = {}
+
+        class BoundHandler(_MockEgressHandler):
+            routes = self.routes
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BoundHandler)
+        self.port = self.server.server_address[1]
+        self.base = "http://127.0.0.1:{}".format(self.port)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        shutil.rmtree(str(self.tmp), ignore_errors=True)
+
+    def _run_cli(self, extra_args, extra_env=None):
+        env = dict(os.environ)
+        env.update({
+            "FLEET_STATE_DIR": str(self.tmp),
+            "FLEET_COOLDOWNS_FILE": str(self.tmp / "cooldowns.json"),
+            "EGRESS_GUARD_RETRY_SEC": "0",
+            "EGRESS_GUARD_STAGGER_SEC": "0",
+            "EGRESS_GUARD_CURL_TIMEOUT": "5",
+            "EGRESS_GUARD_GEO_URL": self.base + "/geo",
+            "EGRESS_GUARD_FALLBACK_GEO_URL": self.base + "/geo-fallback",
+            "EGRESS_GUARD_CF_TRACE_URL": self.base + "/cf-trace",
+            "EGRESS_GUARD_AI_TRACE_URL": self.base + "/ai-trace",
+            "EGRESS_GUARD_DOH_URLS": "{}/doh1,{}/doh2".format(self.base, self.base),
+        })
+        if extra_env:
+            env.update(extra_env)
+        p = subprocess.run(
+            [sys.executable, str(GUARD_PATH)] + extra_args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=20,
+        )
+        return p.returncode, p.stdout, p.stderr
+
+    def _set_healthy_routes(self, ip="198.51.100.10", cc="US", tz="America/Los_Angeles"):
+        self.routes.clear()
+        self.routes["/geo"] = (
+            200,
+            "application/json",
+            json.dumps({
+                "status": "success",
+                "query": ip,
+                "country": "United States" if cc == "US" else cc,
+                "countryCode": cc,
+                "timezone": tz,
+                "as": "AS64501 Example ISP",
+                "org": "Example ISP",
+                "proxy": False,
+                "hosting": False,
+            }),
+        )
+        self.routes["/geo-fallback"] = (503, "text/plain", "unavailable")
+        self.routes["/doh1"] = (200, "application/dns-json", json.dumps({"Status": 0, "Answer": [{"data": "192.0.2.1"}]}))
+        self.routes["/doh2"] = (200, "application/dns-message", b"\x00\x00\x81\x80\x00\x01\x00\x01")
+        self.routes["/cf-trace"] = (200, "text/plain", "fl=1\nip={}\nloc={}\ncolo=SJC\n".format(ip, cc))
+        self.routes["/ai-trace"] = (200, "text/plain", "fl=2\nip={}\nloc={}\ncolo=SJC\n".format(ip, cc))
+
+    def test_check_doh_success_with_fallback(self):
+        self._set_healthy_routes()
+        self.routes["/doh1"] = (503, "text/plain", "down")
+        rc, out, err = self._run_cli(["--check-doh", "--json"])
+        self.assertEqual(rc, 0, msg=err)
+        d = json.loads(out)
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["dohReachable"])
+        self.assertEqual(d["reachableCount"], 1)
+        self.assertEqual(d["totalCount"], 2)
+
+    def test_check_doh_all_fail_closed(self):
+        self._set_healthy_routes()
+        self.routes["/doh1"] = (503, "text/plain", "down")
+        self.routes["/doh2"] = (502, "text/plain", "bad gateway")
+        rc, out, err = self._run_cli(["--check-doh", "--json"])
+        self.assertEqual(rc, 2, msg=err)
+        d = json.loads(out)
+        self.assertFalse(d["ok"])
+        self.assertFalse(d["dohReachable"])
+        self.assertEqual(d["reachableCount"], 0)
+
+    def test_preflight_pass_and_json_schema(self):
+        self._set_healthy_routes(ip="198.51.100.10", cc="US", tz="America/Los_Angeles")
+        rc, out, err = self._run_cli(["--preflight", "--expected-tz", "America/Los_Angeles", "--json"])
+        self.assertEqual(rc, 0, msg=err)
+        d = json.loads(out)
+        for key in ("ok", "checks", "exitIp", "country", "recommendedTz", "splitRoutingDetected", "dohReachable"):
+            self.assertIn(key, d)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["exitIp"], "198.51.100.10")
+        self.assertEqual(d["country"], "US")
+        self.assertEqual(d["recommendedTz"], "America/Los_Angeles")
+        self.assertFalse(d["splitRoutingDetected"])
+        self.assertTrue(d["dohReachable"])
+        ids = {c["id"]: c["status"] for c in d["checks"]}
+        self.assertEqual(ids["egress_geo"], "PASS")
+        self.assertEqual(ids["doh"], "PASS")
+        self.assertEqual(ids["split_routing"], "PASS")
+        self.assertEqual(ids["timezone_alignment"], "PASS")
+
+        # Saved summary should be readable via --status-summary --json
+        rc2, out2, _ = self._run_cli(["--status-summary", "--json"])
+        self.assertEqual(rc2, 0)
+        s = json.loads(out2)
+        self.assertTrue(s["hasPreflight"])
+        self.assertTrue(s["preflight"]["ok"])
+
+    def test_preflight_restricted_region_fail_closed(self):
+        self._set_healthy_routes(ip="198.51.100.88", cc="CN", tz="Asia/Shanghai")
+        rc, out, err = self._run_cli(["--preflight", "--json"])
+        self.assertEqual(rc, 2, msg=err)
+        d = json.loads(out)
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["country"], "CN")
+        ids = {c["id"]: c["status"] for c in d["checks"]}
+        self.assertEqual(ids["egress_geo"], "FAIL")
+
+    def test_preflight_sni_split_routing_detected_fail_closed(self):
+        self._set_healthy_routes(ip="198.51.100.10", cc="US", tz="America/Los_Angeles")
+        self.routes["/ai-trace"] = (200, "text/plain", "fl=2\nip=203.0.113.77\nloc=DE\ncolo=FRA\n")
+        rc, out, err = self._run_cli(["--preflight", "--json"])
+        self.assertEqual(rc, 2, msg=err)
+        d = json.loads(out)
+        self.assertFalse(d["ok"])
+        self.assertTrue(d["splitRoutingDetected"])
+        ids = {c["id"]: c["status"] for c in d["checks"]}
+        self.assertEqual(ids["split_routing"], "FAIL")
+
+    def test_preflight_doh_unreachable_fail_closed(self):
+        self._set_healthy_routes(ip="198.51.100.10", cc="US", tz="America/Los_Angeles")
+        self.routes["/doh1"] = (503, "text/plain", "down")
+        self.routes["/doh2"] = (503, "text/plain", "down")
+        rc, out, err = self._run_cli(["--preflight", "--json"])
+        self.assertEqual(rc, 2, msg=err)
+        d = json.loads(out)
+        self.assertFalse(d["ok"])
+        self.assertFalse(d["dohReachable"])
+        ids = {c["id"]: c["status"] for c in d["checks"]}
+        self.assertEqual(ids["doh"], "FAIL")
 
 
 if __name__ == "__main__":
