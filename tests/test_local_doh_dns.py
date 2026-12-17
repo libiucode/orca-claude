@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline unit tests for server/bin/local-doh-dns.py (zero external network)."""
+import concurrent.futures
 import http.server
 import importlib.util
 import os
@@ -7,9 +8,11 @@ import pathlib
 import shutil
 import socket
 import socketserver
+import stat
 import struct
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -136,9 +139,26 @@ class TestLocalDoHDNS(unittest.TestCase):
                 resp = build_a_response(data, ip, ttl=30)
                 self.request.sendall(struct.pack("!H", len(resp)) + resp)
 
-        self.docker_udp = socketserver.ThreadingUDPServer(("127.0.0.1", 0), MockDockerUDP)
-        self.docker_port = self.docker_udp.server_address[1]
-        self.docker_tcp = socketserver.ThreadingTCPServer(("127.0.0.1", self.docker_port), MockDockerTCP)
+        class _ReuseUDP(socketserver.ThreadingUDPServer):
+            allow_reuse_address = True
+
+        class _ReuseTCP(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        self.docker_udp = None
+        self.docker_tcp = None
+        for _ in range(10):
+            u = _ReuseUDP(("127.0.0.1", 0), MockDockerUDP)
+            port = u.server_address[1]
+            try:
+                t = _ReuseTCP(("127.0.0.1", port), MockDockerTCP)
+                self.docker_udp = u
+                self.docker_tcp = t
+                self.docker_port = port
+                break
+            except OSError:
+                u.server_close()
+        self.assertIsNotNone(self.docker_tcp, "Failed to bind paired mock Docker UDP+TCP port")
         self.docker_udp_t = threading.Thread(target=self.docker_udp.serve_forever, daemon=True)
         self.docker_tcp_t = threading.Thread(target=self.docker_tcp.serve_forever, daemon=True)
         self.docker_udp_t.start()
@@ -252,6 +272,98 @@ class TestLocalDoHDNS(unittest.TestCase):
         r2.write_text("nameserver 1.1.1.1\nnameserver 8.8.8.8\n", encoding="utf-8")
         # Never returns public DNS for raw port-53 forwarding
         self.assertEqual(self.mod.detect_docker_dns(str(r2)), ("127.0.0.11", 53))
+
+    def test_bounded_concurrency_caps_threads_and_returns_servfail_on_overload(self):
+        # Slow resolver simulating upstream latency to force concurrent saturation
+        gate = threading.Event()
+        active_peak = {"cur": 0, "max": 0}
+        lock = threading.Lock()
+
+        class SlowResolver:
+            timeout = 2.0
+
+            def resolve(self, packet, use_tcp=False):
+                with lock:
+                    active_peak["cur"] += 1
+                    if active_peak["cur"] > active_peak["max"]:
+                        active_peak["max"] = active_peak["cur"]
+                gate.wait(0.15)
+                with lock:
+                    active_peak["cur"] -= 1
+                return build_a_response(packet, "198.51.100.77", ttl=30)
+
+        max_workers = 8
+        max_queue = 8
+        srv = self.mod.LocalDoHDNSServer(
+            "127.0.0.1",
+            0,
+            SlowResolver(),
+            max_workers=max_workers,
+            max_queue=max_queue,
+        )
+        port = srv.start()
+        try:
+            def _send(idx):
+                pkt = self.mod.build_dns_query("burst-{}.example.com".format(idx), qtype=1, txid=(0x1000 + idx) & 0xFFFF)
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    s.settimeout(3.0)
+                    s.sendto(pkt, ("127.0.0.1", port))
+                    resp, _ = s.recvfrom(4096)
+                    _tx, flags = struct.unpack("!HH", resp[:4])
+                    return flags & 0x0F
+                finally:
+                    s.close()
+
+            peak_worker_threads = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=100) as client_pool:
+                futs = [client_pool.submit(_send, i) for i in range(100)]
+                # Sample live dns-w worker thread count during the burst
+                for _ in range(15):
+                    w_cnt = sum(1 for t in threading.enumerate() if t.name.startswith("dns-w"))
+                    if w_cnt > peak_worker_threads:
+                        peak_worker_threads = w_cnt
+                    time.sleep(0.01)
+                gate.set()
+                rcodes = [f.result(timeout=5.0) for f in futs]
+
+            # Strict thread ceiling: never exceeds max_workers
+            self.assertLessEqual(peak_worker_threads, max_workers)
+            self.assertLessEqual(active_peak["max"], max_workers)
+            # Excess burst above max_workers+max_queue fast-failed with SERVFAIL (2)
+            self.assertIn(0, rcodes)
+            self.assertIn(2, rcodes)
+            self.assertGreater(srv.udp_server.overload_drops, 0)
+        finally:
+            gate.set()
+            srv.stop()
+
+    def test_rotating_file_handler_bounds_size_and_enforces_0600(self):
+        log_path = self.tmp / "local-doh-dns.log"
+        logger, handler = self.mod.build_logger(
+            log_file=str(log_path),
+            max_bytes=2048,
+            backups=2,
+            verbose=True,
+        )
+        try:
+            for i in range(120):
+                logger.info("rotation-test-line-%04d %s", i, "x" * 64)
+            handler.flush()
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+
+        self.assertTrue(log_path.is_file())
+        rot1 = pathlib.Path(str(log_path) + ".1")
+        rot2 = pathlib.Path(str(log_path) + ".2")
+        rot3 = pathlib.Path(str(log_path) + ".3")
+        self.assertTrue(rot1.is_file(), "Expected rotated backup .1")
+        self.assertTrue(rot2.is_file(), "Expected rotated backup .2")
+        self.assertFalse(rot3.exists(), "Backup count must stay capped at 2")
+        for p in (log_path, rot1, rot2):
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+            self.assertLessEqual(p.stat().st_size, 4096)
 
 
 if __name__ == "__main__":

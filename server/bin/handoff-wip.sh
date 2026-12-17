@@ -159,7 +159,7 @@ FETCH_SCRIPT = r"""
 set -euo pipefail
 mkdir -p /home/coder/workspaces
 if [ ! -d "$TARGET_PATH/.git" ]; then
-  git clone -q "$RELAY_BARE" "$TARGET_PATH" >/dev/null 2>&1
+  git clone --no-local -q "$RELAY_BARE" "$TARGET_PATH" >/dev/null 2>&1
   cd "$TARGET_PATH"
   git remote rename origin relay >/dev/null 2>&1 || true
 else

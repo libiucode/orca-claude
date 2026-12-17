@@ -1,6 +1,6 @@
 # orca-claude
 
-> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；v2.5 新增 **本地代理感知 DoH/DNS Stub（`local-doh-dns.py`）**、**全局 `NODE_USE_ENV_PROXY=1`**、**容器纵深加固（`umask 077` / `no-new-privileges` / `pids_limit: 512` / 禁网桥横向互访）**、**非重试快速熔断与 429 防挂死看门狗**、**30 天出口 IP 变更告警与 opt-in `--geoip-host-fallback`**，并延续 **AI Agent 一键自安装协议**与**标准隔离浏览器上号清单**。
+> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；v2.6 新增 **零依赖容器自愈 Supervisor（`orca-supervisor.py`）**、**独立 `_proxy` 零能力隔离（`setpriv` `CapEff=0`）**、**有界线程池 DoH/DNS Stub 与轮转日志**、**内网 `NO_PROXY` / `.npm` 权限收敛 / 精简 `Config.Env` 指纹 / `git clone --no-local` 防 `EXDEV`**，并延续 v2.5 的 **全局 `NODE_USE_ENV_PROXY=1`**、**非重试快速熔断与 429 防挂死看门狗**、**AI Agent 一键自安装协议**与**标准隔离浏览器上号清单**。
 
 ---
 
@@ -213,7 +213,7 @@ orca-claude egress-check --check-split --node claude-1
 - **绝不暴露公网端口**：无论 `single` 还是 `docker-fleet` 模式，Orca Server（`16768+`）与 UsageHub（`18790`）一律仅监听 `127.0.0.1`，所有访问均走专用 `ed25519` 密钥 + 固定 `known_hosts` 的 SSH 隧道。
 - **最小权限与零凭据泄密**：非 root `coder` 用户默认无免密 `sudo`；代理配置均存放于 root-only `0600` 文件（绝不出现在进程 `argv`）；客户端打包支持 `no-pty,permitopen="127.0.0.1:16768"` 按机授权与随时单机吊销；全链路固定 `DISABLE_AUTOUPDATER=1`。
 - **绝不代登个人账号**：服务端与客户端全自动完成基建、隧道、配对与 `doctor` 验收，最终账号 OAuth 登录或 API Key 填入一律由使用者本人在自己的实例上完成。
-- **多账号物理隔离、纵深加固与标识中性化（V2.2 / V2.4 / V2.5）**：1 账号 1 容器 1 独立出口 IP + 内核级 `ORCA-KILLSWITCH`（含禁同网桥容器横向互访与 `enable_icc: "false"`）+ 本地代理感知 DoH/DNS Stub（`127.0.0.1:53`）+ 全局 `NODE_USE_ENV_PROXY=1` + `umask 077` / `no-new-privileges` / `pids_limit: 512` + 预装 `gh`/`fd`/`sqlite3` 与中性默认 Git 身份；`egress-guard` 出口基准锁、`--check-doh`、`--preflight`、opt-in `--geoip-host-fallback`、30 天 IP 变更频次告警；`fleet-run.py` 非重试快速熔断（`account_restricted` / `auth_sign_in_not_permitted` / `billing_exhausted`）与 429 静默挂死看门狗，只读 `/git-relay` 清晰诊断。详见 [docs/ANTI-BAN.md](docs/ANTI-BAN.md) 与 [docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)。
+- **多账号物理隔离、纵深加固与自愈运行态（V2.2 / V2.4 / V2.5 / V2.6）**：1 账号 1 容器 1 独立出口 IP + 内核级 `ORCA-KILLSWITCH`（含禁同网桥容器横向互访与 `enable_icc: "false"`）+ `orca-supervisor.py` 轻量自愈进程守护 + 独立 `_proxy` 零能力隔离（`setpriv` `CapEff=0`/`CapBnd=0`/`Umask=0077`）+ 有界并发 DoH/DNS Stub（`127.0.0.1:53`）+ 内网 `NO_PROXY` + 全局 `NODE_USE_ENV_PROXY=1`（默认不设全局 `NODE_OPTIONS` 规避反调试检查）+ `.claude`/`.codex`/`.orca-data`/`.npm` 权限收敛 + `git clone --no-local` 防跨设备 `EXDEV`；`egress-guard` 出口基准锁、`--check-doh`、`--preflight`、opt-in `--geoip-host-fallback`、30 天 IP 变更频次告警；`fleet-run.py` 非重试快速熔断与 429 静默挂死看门狗。详见 [docs/ANTI-BAN.md](docs/ANTI-BAN.md) 与 [docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)。
 
 ---
 

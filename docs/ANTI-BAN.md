@@ -9,10 +9,10 @@
 ## 1. 严格「1 账号 = 1 容器 = 1 独立出口 IP + 匹配时区」
 
 - 每个节点（默认中性命名 `${INSTANCE_PREFIX}-claude-N`，向后兼容既有 `orca-claude-N`）拥有完全独立的持久化目录 `/opt/orca-fleet/instances/claude-N/home:/home/coder` 与中性工作目录 `/workspace`（`CONTAINER_WORKSPACE_DIR`）、中性中继挂载点 `/srv/relay`（`RELAY_MOUNT_DIR`，自动向后兼容 `/git-relay`）；
-- 容器运行时自动剥离 `ORCA_FLEET_*` / `CLAUDE_FLEET_*` 等冗余产品/号池特征环境变量，并在 `Dockerfile`、`entrypoint.sh` 与 `orca-single.service` 全链路固定 `DISABLE_AUTOUPDATER=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 与 `NODE_USE_ENV_PROXY=1`（解决 Node 22 原生 `fetch()` 忽略代理环境变量问题）；**严禁私改或伪造未公开环境变量 `CLAUDE_CODE_ENTRYPOINT`**；
-- 容器与宿主机隔离默认统一 `umask 077`，启动时自动将 `/home/coder/.claude`、`/home/coder/.codex`、`/home/coder/.orca-data` 权限收敛为 `0700`（`go-rwx`），并施加 `security_opt: ["no-new-privileges:true"]`、`pids_limit: 512` 与 `mem_limit: 3g`；
+- 容器运行时自动剥离 `ORCA_FLEET_*` / `CLAUDE_FLEET_*` 等冗余产品/号池特征环境变量，并在 `Dockerfile`、`entrypoint.sh` 与 `orca-single.service` 全链路固定 `DISABLE_AUTOUPDATER=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 与 `NODE_USE_ENV_PROXY=1`（解决 Node 22 原生 `fetch()` 忽略代理环境变量问题）；**严禁私改或伪造未公开环境变量 `CLAUDE_CODE_ENTRYPOINT`**；**且默认绝不全局导出 `NODE_OPTIONS`**（因 Claude Code CLI 会检查 `NODE_OPTIONS` 做反调试检测；如需屏蔽 Node 22 `UNDICI-EHPA` 警告，仅在非 Claude 节点显式设置 opt-in 开关 `ORCA_SUPPRESS_NODE_PROXY_WARNING=1`）；
+- 容器入口首行即生效 `umask 077`，启动时自动将 `/home/coder/.claude`、`/home/coder/.codex`、`/home/coder/.orca-data`、`/home/coder/.npm` 权限收敛为 `0700`（`go-rwx`）并将 `/home/coder/.codex/installation_id` 收敛为 `0600`，并施加 `security_opt: ["no-new-privileges:true"]`、`pids_limit: 512` 与 `mem_limit: 3g`；
 - 每个容器只登录 **1 个** Claude 账号，禁止在同一容器反复切换多个账号；
-- 每个容器通过只读密钥文件 `EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url`（宿主机 `/opt/orca-fleet/secrets/<node>.proxy`，`root:root 0600`）固定绑定 Mihomo 的 **1 个专属入站端口**（如 `10011`、`10012`……），该端口再固定映射至 **1 条干净的住宅/ISP 独立出口**；
+- 每个容器直接以只读卷挂载密钥文件到 `/run/secrets/egress_proxy_url:ro`（宿主机 `/opt/orca-fleet/secrets/<node>.proxy`，`root:root 0600`，v2.6 起 `entrypoint.sh` 自动探测该路径，无需再向 `Config.Env` 注入冗余 `EGRESS_PROXY_URL_FILE` 指纹变量，仍向后兼容显式自定义覆盖），固定绑定 Mihomo 的 **1 个专属入站端口**（如 `10011`、`10012`……），该端口再固定映射至 **1 条干净的住宅/ISP 独立出口**；
 - 容器 `TZ` 环境变量应与出口 IP 所在地区保持一致（如美西节点设 `America/Los_Angeles`，美东设 `America/New_York`）；
 - 容器内核参数默认关闭 IPv6（`disable_ipv6=1`），避免 IPv6 旁路泄露宿主机 IP。
 
@@ -24,7 +24,10 @@
 
 `orca-claude` 实施**双保险防直连**：
 1. **内核层（`server/bin/apply-killswitch.sh`）**：在宿主机 `DOCKER-USER` 链顶部插入 `ORCA-KILLSWITCH`，仅放行已建立回包流量与发往 `orca-mihomo (172.30.0.2)` 的定向网桥流量，**同时阻断同网桥容器间横向互访（配合 `com.docker.network.bridge.enable_icc: "false"` 消除跨容器探测 `orcad` 端口的暴露面）并物理 `DROP` 一切离开 `br-orca-claude` 的直连 TCP/UDP/ICMP/DNS/IPv6 数据包**；并通过 `orca-killswitch.service` 开机持久化。
-2. **容器入口层与本地代理感知 DoH Stub（`server/entrypoint.sh` + `server/bin/local-doh-dns.py`）**：如果 `EGRESS_PROXY_URL_FILE` / `EGRESS_PROXY_URL` 均为空，容器默认直接 `exit 1` 拒绝启动（Fail-Closed），除非显式声明 `ORCA_ALLOW_DIRECT_EGRESS=1`。v2.5 在 `gost (127.0.0.1:18080)` 就绪后自动拉起监听 `127.0.0.1:53`（UDP+TCP）的零依赖本地 DoH Stub：单标签主机名（如 `mihomo`）与 `.internal`/`.local` 转发回原 Docker 内置解析器（`/etc/resolv.conf.docker` → `127.0.0.11:53`），公网 FQDN 全部经 `127.0.0.1:18080` 以 RFC 8484 DoH POST 到数字 IP 上游池（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`），禁 IPv6 下 `AAAA` 快速返回 `NOERROR` 空答复，**绝不向外网直发任何 53 端口数据包**（可通过 `ORCA_LOCAL_DNS_STUB=0` 关闭）。
+2. **容器入口层、轻量级 Supervisor 与有界 DoH Stub（`server/entrypoint.sh` + `server/bin/orca-supervisor.py` + `server/bin/local-doh-dns.py`）**：如果 `/run/secrets/egress_proxy_url`、`EGRESS_PROXY_URL_FILE` 与 `EGRESS_PROXY_URL` 均为空，容器默认直接 `exit 1` 拒绝启动（Fail-Closed），除非显式声明 `ORCA_ALLOW_DIRECT_EGRESS=1`。v2.6 由零依赖 `orca-supervisor.py` 按序拉起并守护 `gost (127.0.0.1:18080)` 与 `local-doh-dns.py (127.0.0.1:53)`：
+   - 两者均以独立非特权系统用户 **`_proxy`**（UID != 0 且 != 1001）+ `setpriv` 清零 Capabilities（`CapEff=0`、`CapBnd=0`、`NoNewPrivs=1`、`Umask=0077`）运行，`/etc/gost/gost.yaml` 与代理/DNS 日志均为 `_proxy:_proxy 0600`，`coder` 无法读取；
+   - `local-doh-dns.py` 使用固定大小有界线程池（默认 `max_workers=16` + 有界待处理队列，超载快速返回 `SERVFAIL` 防打穿 `pids_limit: 512`）及 `RotatingFileHandler`（`5 MiB × 2`，`0600`）：单标签主机名（如 `mihomo`）与 `.internal`/`.local` 转发回原 Docker 内置解析器（`/etc/resolv.conf.docker` → `127.0.0.11:53`），公网 FQDN 经 `127.0.0.1:18080` 以 RFC 8484 DoH POST 到数字 IP 上游池（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`），禁 IPv6 下 `AAAA` 快速返回 `NOERROR` 空答复，**绝不向外网直发任何 53 端口数据包**（可通过 `ORCA_LOCAL_DNS_STUB=0` 关闭）；
+   - `NO_PROXY`/`no_proxy` 统一同步为 `127.0.0.1,localhost,::1,mihomo,.internal,.local`，避免内部服务名误经代理暴露给上游；任一辅助进程意外崩溃后 supervisor 在 `0.5–1s` 内自动自愈拉起；容器内 Python 代码请用 `urllib.request`/`requests`（遵循代理变量）而非裸 `http.client` 直连。
 3. **Mihomo Fail-Closed 层（`server/mihomo/config.example.yaml`）**：全局 `ipv6: false`，非 WireGuard 入站与代理显式 `udp: false`，DNS 启用 `respect-rules: true` + 多组数字 IP DoH（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`）作为 `proxy-server-nameserver` 与 `nameserver` 引导冗余，规则末尾明确 `MATCH,REJECT` 兜底。
 
 ---
@@ -43,11 +46,12 @@
 
 - 各容器的 `~/.claude/.credentials.json` 与 `~/.claude.json` 严格留在各自容器目录中，**绝不跨容器复制、挂载或推送至 `/git-relay`**；
 - 容器间交接任务（`handoff-wip.sh`）**仅通过 `/git-relay` 传递代码快照和纯文本交接摘要**；
-- V2.2 最小权限容器（`orca-claude-node:v2`）：
+- V2.2 / V2.6 最小权限容器（`orca-claude-node:v4` / `orca-gpt-node:v3`）：
   - 默认 `ARG ORCA_CODER_SUDO=0`，彻底移除 `coder` 的 `NOPASSWD sudo`；
-  - 宿主机 `/opt/orca-fleet/secrets/<node>.proxy`（`0700` 目录、`root:root 0600` 文件）以只读卷挂载到容器 `/run/secrets/egress_proxy_url:ro`，配合 `EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url`，彻底从 `docker-compose.yml` 与 `.env` 中移除明文 `EGRESS_PROXY_URL`，`docker inspect` 的 `Config.Env` 零代理凭据且 `coder` 无法读取；
-  - `entrypoint.sh` 渲染 `root:root 0600` 的 `/etc/gost/gost.yaml` 并以 `gost -C /etc/gost/gost.yaml` 启动，进程 `argv` 零凭据；
+  - 宿主机 `/opt/orca-fleet/secrets/<node>.proxy`（`0700` 目录、`root:root 0600` 文件）以只读卷挂载到容器 `/run/secrets/egress_proxy_url:ro`，v2.6 自动探测该默认挂载路径（无需向 `Config.Env` 注入冗余 `EGRESS_PROXY_URL_FILE`），`docker inspect` 的 `Config.Env` 零代理凭据且 `coder` 无法读取；
+  - `entrypoint.sh` 首行 `umask 077` 渲染 `_proxy:_proxy 0600` 的 `/etc/gost/gost.yaml` 并交由 `orca-supervisor.py` 通过 `setpriv` 以 `_proxy` 零能力运行 `gost -C /etc/gost/gost.yaml` 与 `local-doh-dns.py`，进程 `argv` 零凭据、`coder` 无法访问配置或 `/proc/<pid>/mem`；
   - `Dockerfile`、`entrypoint.sh` 与 `fleet-run.py` 全链路固化 `DISABLE_AUTOUPDATER=1`，防止慢网后台自动更新中断损坏 `/opt/claude-code/claude` 二进制；
+  - 跨挂载点克隆 `/git-relay` 仓库默认使用 `git clone --no-local` 防止 `EXDEV` 硬链接报错。
 - `fleet_probe.py` 批量 `docker inspect` 时仅提取环境变量**键名**，从不读取环境变量值，避免任何代理密码或密钥出现在内存/日志中。
 
 ---

@@ -13,11 +13,16 @@
 3. **宿主机调度与执行层（`server/bin/`）**：
    - `fleet_probe.py`：统一承载 `fleet-status.sh`、`fleet-pick.sh`、`fleet-repos.sh` 的高速宿主机探测与打分逻辑；
    - `fleet-run.py` + `handoff-wip.sh`：负责原子抢锁、Git 快路径对齐、实时流式输出、限流检测与跨号 WIP 自动接力。
-4. **物理隔离与标识中性化容器层（`server/Dockerfile` + `server/entrypoint.sh` + `server/bin/local-doh-dns.py`）**：
+4. **物理隔离与标识中性化容器层（`server/Dockerfile` + `server/entrypoint.sh` + `server/bin/orca-supervisor.py` + `server/bin/local-doh-dns.py`）**：
    - 容器运行在受 `ORCA-KILLSWITCH` 保护的 `br-orca-claude` 隔离网桥中（`enable_icc: "false"` + Kill-Switch 禁止同网桥容器横向互访，仅放行至 `172.30.0.2`），出口经 `gost (127.0.0.1:18080) -> ${INSTANCE_PREFIX}-mihomo (172.30.0.2:1001N) -> 独立住宅代理`；
-   - v2.5 强化容器内网络与纵深边界：全局导出 `NODE_USE_ENV_PROXY=1`（确保 Node 22 原生 `fetch()` 遵循代理环境变量）；内置零依赖本地代理感知 DoH/DNS Stub（`local-doh-dns.py`，监听 `127.0.0.1:53` UDP+TCP，单标签/内网域名交还 Docker DNS `127.0.0.11`，公网 FQDN 走 `127.0.0.1:18080` RFC 8484 DoH + 有界 TTL 缓存，禁 IPv6 下 `AAAA` 即时返回 `NOERROR` 空答复）；统一 `umask 077` 与敏感目录（`.claude`/`.codex`/`.orca-data`）`0700` 权限收敛，模板默认 `security_opt: ["no-new-privileges:true"]`、`pids_limit: 512`、`mem_limit: 3g`（支持可选最小 `cap_drop: ["ALL"]` + 最小能力集说明）；预装 `gh`、`fd`、`sqlite3` 与中性默认 Git 身份（`Developer <dev@localhost.localdomain>`）；`fleet-run.py` 与 `handoff-wip.sh` 写入前检测只读 relay 并返回清晰 `read_only_relay` 诊断；
+   - **v2.6 运行态最小权限与自愈加固**：
+     - **零依赖容器 Supervisor（`orca-supervisor.py`）**：`entrypoint.sh` 首行即设 `umask 077` 并在完成初始化后 `exec` 移交 `orca-supervisor.py` 接管运行态——按序拉起 `gost (127.0.0.1:18080)` → `local-doh-dns.py (127.0.0.1:53)` 并切换 `/etc/resolv.conf` → 主进程 `orcad`；任一辅助进程意外崩溃（如 `kill -9`）后 **0.5–1 秒内自动拉起**（带指数退避上限），收到 `SIGTERM`/`SIGINT` 或主进程退出时有序清理级联退出；启动时自动将超过 `20 MiB` 的 `/home/coder/.orca-data/logs/daemon.log` 原子截断为尾部 `1 MiB`（保持 `coder:coder 0600`），并把 `gost` stderr 写入轮转上限 `5 MiB × 2` 的 `/var/log/gost-proxy.stderr`；
+     - **独立 `_proxy` 零能力隔离**：`gost` 与 `local-doh-dns.py` 严格降权至独立非特权系统用户 `_proxy`（UID != 0 且 != 1001，绝不用 `coder` 跑代理以防通过 `/proc/<pid>/mem` 或配置读取凭据），通过 `setpriv` 清零所有 Linux Capabilities（`CapEff=0000000000000000`、`CapBnd=0000000000000000`、`NoNewPrivs=1`、`Umask=0077`；仅当宿主机 `net.ipv4.ip_unprivileged_port_start > 53` 时自适应为 53 端口保留最小 `net_bind_service`）；`/etc/gost/gost.yaml` 与 `/var/log/{gost-proxy.log,gost-proxy.stderr,local-doh-dns.log}` 均归属 `_proxy:_proxy 0600`，`coder` 无法读取；
+     - **有界并发 DNS Stub**：`local-doh-dns.py` 采用固定大小有界线程池（默认 `--max-workers 16` / `ORCA_DNS_MAX_WORKERS` + 有界待处理队列，超载快速返回 `SERVFAIL` 而绝不打穿 `pids_limit: 512`）与 `RotatingFileHandler`（`5 MiB × 2`，`0600`）；
+     - **内网 `NO_PROXY` 与低指纹环境**：`NO_PROXY` / `no_proxy` 同步扩展为 `127.0.0.1,localhost,::1,mihomo,.internal,.local`；启动时自动收敛 `.claude`/`.codex`/`.orca-data`/`.npm` 与 `.codex/installation_id` 权限；默认直接读取挂载点 `/run/secrets/egress_proxy_url`（compose 模板去掉冗余 `EGRESS_PROXY_URL_FILE` 等部署路径指纹环境变量，仍向后兼容显式覆盖）；跨设备从 `/git-relay` 克隆时默认追加 `git clone --no-local` 防止 `EXDEV` 硬链接错误；
+     - **Python 代理与 `NODE_OPTIONS` 注意事项**：容器内 Python 脚本访问外网请使用遵循代理环境变量的 `urllib.request` / `requests` / `httpx`（避免使用忽略 `HTTP_PROXY` 的底层 `http.client` 直连，否则会被 `ORCA-KILLSWITCH` 物理阻断）；因 Claude Code CLI 会检查 `NODE_OPTIONS` 做反调试检测，**默认绝不全局导出 `NODE_OPTIONS=--disable-warning=UNDICI-EHPA`**（仅提供默认关闭的 opt-in 开关 `ORCA_SUPPRESS_NODE_PROXY_WARNING=1`）；
    - v2.4/v2.5 支持可配置 `INSTANCE_PREFIX`、中性工作目录 `CONTAINER_WORKSPACE_DIR`（默认 `/workspace`）与中性中继路径 `RELAY_MOUNT_DIR`（默认 `/srv/relay`，自动向后兼容 `/git-relay`）；启动降权至 `coder` 前自动剥离冗余 `ORCA_FLEET_*` / `CLAUDE_FLEET_*` 变量并固化 `DISABLE_AUTOUPDATER=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 与 `NODE_USE_ENV_PROXY=1`；
-   - 开服与建节点支持强制 `egress-guard.py --preflight`（受限地区 Fail-Closed + 多主备数字 IP DoH 连通性 + 通用/目标 AI 域名 `/cdn-cgi/trace` SNI 分流校验 + 时区建议 + 30 天 IP 变更频次告警 + 可选 `--geoip-host-fallback`），双端 CLI 提供离线 `capabilities --json`（`v2.5.0`）以支撑 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 自安装协议。
+   - 开服与建节点支持强制 `egress-guard.py --preflight`（受限地区 Fail-Closed + 多主备数字 IP DoH 连通性 + 通用/目标 AI 域名 `/cdn-cgi/trace` SNI 分流校验 + 时区建议 + 30 天 IP 变更频次告警 + 可选 `--geoip-host-fallback`），双端 CLI 提供离线 `capabilities --json`（`v2.6.0`）以支撑 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 自安装协议。
 
 ---
 
@@ -70,3 +75,7 @@
 6. **Ubuntu 24.04+/25.x AppArmor userns 或 npm 更新中断恢复**
    - Ubuntu 24.04+/25.x 启用了非特权 userns AppArmor 限制（可能影响嵌套沙盒 `fusermount3`/`apply-seccomp`），容器默认以 `no-new-privileges:true` 运行不受影响，宿主机 `single` 模式如需嵌套沙盒请按发行版 AppArmor profile 授权。
    - 若历史 npm 安装更新中断导致 `claude` 丢失或报 `ENOTEMPTY`，删除残留的 `@anthropic-ai/.claude-code-*` 目录并改用原生二进制安装（`/opt/claude-code/claude` + `DISABLE_AUTOUPDATER=1`）即可根治。
+7. **容器内跨挂载点 `git clone` 报 `EXDEV` 或 Python `http.client` 直连超时**
+   - 容器内 `/git-relay`（或 `/srv/relay`）与 `/home/coder/workspaces` 位于不同 bind mount 时，直接 `git clone /git-relay/<repo>.git` 可能因跨设备硬链接失败触发 `EXDEV`；`fleet-run.py` 与 `handoff-wip.sh` 已默认使用 `git clone --no-local`，手工克隆时亦请追加 `--no-local`。
+   - 容器内 Python 脚本请求外网时，请使用自动遵循 `HTTP_PROXY`/`HTTPS_PROXY` 的 `urllib.request` / `requests` / `httpx`，勿使用不读代理环境变量的裸 `http.client.HTTPSConnection` 直连公网（会被 `ORCA-KILLSWITCH` 阻断）。
+   - Node 22 在启用 `NODE_USE_ENV_PROXY=1` 时可能打印 `UNDICI-EHPA` 实验提示；因 Claude Code CLI 会检查 `NODE_OPTIONS` 做反调试检测，**切勿在 Claude 节点全局设置 `NODE_OPTIONS=--disable-warning=UNDICI-EHPA`**（仅可在非 Claude 节点按需设置 `ORCA_SUPPRESS_NODE_PROXY_WARNING=1`）。

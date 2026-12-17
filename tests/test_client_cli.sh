@@ -31,7 +31,7 @@ HELP="$(bash "$CLI" --help)"
 for c in capabilities run dispatch status doctor egress-check repos push pull runs pick cooldown handoff pair add-node mux work fanout board; do
   check "help lists '$c'" "grep -qE '^ *(★ )?${c}( |\\|)' <<< \"\$HELP\" || grep -qE '^  ${c}' <<< \"\$HELP\""
 done
-check "capabilities --json emits v2.5 schema" "bash '$CLI' capabilities --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"protocolVersion\"]==\"1.0\" and d[\"version\"]==\"2.5.0\" and \"doh\" in d[\"preflightChecks\"] and d[\"usageHubSupported\"] is True'"
+check "capabilities --json emits v2.6 schema" "bash '$CLI' capabilities --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"protocolVersion\"]==\"1.0\" and d[\"version\"]==\"2.6.0\" and \"doh\" in d[\"preflightChecks\"] and d[\"usageHubSupported\"] is True'"
 
 R="$T/demo"; git init -q -b main "$R"; echo base > "$R/a.txt"; git -C "$R" add -A; git -C "$R" commit -q -m init
 

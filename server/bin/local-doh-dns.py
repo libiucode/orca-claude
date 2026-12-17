@@ -19,8 +19,11 @@ Listens strictly on 127.0.0.1:53 (UDP + TCP) using Python 3.8+ standard library 
 import argparse
 import base64
 from collections import OrderedDict
+import concurrent.futures
 import http.client
 import ipaddress
+import logging
+import logging.handlers
 import os
 import re
 import signal
@@ -39,6 +42,10 @@ DEFAULT_PORT = 53
 DEFAULT_PROXY = "http://127.0.0.1:18080"
 DEFAULT_DOCKER_DNS = "127.0.0.11:53"
 DEFAULT_DOCKER_RESOLV = "/etc/resolv.conf.docker"
+DEFAULT_MAX_WORKERS = 16
+DEFAULT_MAX_QUEUE = 32
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_LOG_BACKUPS = 2
 DEFAULT_DOH_URLS = (
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
@@ -305,6 +312,69 @@ class TTLCache:
             return len(self._store)
 
 
+class _SecureRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler enforcing 0600 permissions and safe fallback when parent dir is non-writable."""
+
+    def _open(self):
+        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        fd = os.open(self.baseFilename, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(fd, self.mode, encoding=self.encoding or "utf-8")
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+            for idx in range(self.backupCount + 1):
+                path = self.baseFilename if idx == 0 else self.rotation_filename("{}.{}".format(self.baseFilename, idx))
+                if os.path.exists(path):
+                    try:
+                        os.chmod(path, 0o600)
+                    except OSError:
+                        pass
+        except PermissionError:
+            # Parent directory (e.g. /var/log under unprivileged _proxy) may not permit rename().
+            # Truncate in-place so log size remains strictly bounded without crashing.
+            if self.stream:
+                try:
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+            fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            os.close(fd)
+            if not self.delay:
+                self.stream = self._open()
+
+
+def build_logger(log_file="", max_bytes=DEFAULT_LOG_MAX_BYTES, backups=DEFAULT_LOG_BACKUPS, verbose=False):
+    """Configure a bounded RotatingFileHandler (0600) or stderr StreamHandler."""
+    logger = logging.getLogger("local_doh_dns.{}".format(id(object())))
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.propagate = False
+    fmt = logging.Formatter("%(asctime)s [local-doh-dns] %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S")
+    if log_file:
+        handler = _SecureRotatingFileHandler(
+            log_file,
+            maxBytes=max(1024, int(max_bytes)),
+            backupCount=max(0, int(backups)),
+            encoding="utf-8",
+        )
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(fmt)
+    logger.addHandler(handler)
+    return logger, handler
+
+
 class ProxyAwareDoHResolver:
     """Routes internal names to Docker DNS and external FQDNs via local HTTP proxy DoH."""
 
@@ -317,6 +387,7 @@ class ProxyAwareDoHResolver:
         timeout=4.0,
         cache_max=1024,
         verbose=False,
+        logger=None,
     ):
         self.proxy_url = proxy_url or DEFAULT_PROXY
         pu = urlsplit(self.proxy_url)
@@ -337,13 +408,19 @@ class ProxyAwareDoHResolver:
         self.disable_aaaa = bool(disable_aaaa)
         self.timeout = float(timeout)
         self.verbose = bool(verbose)
+        self.logger = logger
         self.cache = TTLCache(max_entries=cache_max)
         self.ssl_ctx = ssl.create_default_context()
         self._pref_lock = threading.Lock()
         self._preferred_idx = 0
 
     def _log(self, msg):
-        if self.verbose:
+        if self.logger is not None:
+            if self.verbose:
+                self.logger.info("%s", msg)
+            else:
+                self.logger.debug("%s", msg)
+        elif self.verbose:
             sys.stderr.write("[local-doh-dns] {}\n".format(msg))
             sys.stderr.flush()
 
@@ -510,14 +587,72 @@ def _recv_exact(sock, count):
     return bytes(buf)
 
 
-class _DNSUDPServer(socketserver.ThreadingUDPServer):
-    allow_reuse_address = True
-    daemon_threads = True
+class _BoundedPoolMixin:
+    """Dispatches requests onto a fixed-size ThreadPoolExecutor with a bounded inflight cap."""
+
+    executor = None
+    inflight_sem = None
+    logger = None
+    overload_drops = 0
+    _drop_lock = None
+
+    def _record_overload_drop(self):
+        if self._drop_lock is not None:
+            with self._drop_lock:
+                self.overload_drops += 1
+                drops = self.overload_drops
+        else:
+            self.overload_drops += 1
+            drops = self.overload_drops
+        if self.logger is not None and (drops == 1 or drops % 50 == 0):
+            self.logger.warning("inflight DNS capacity reached; fast-rejected %d request(s) with SERVFAIL", drops)
+
+    def _on_overload(self, request, client_address):
+        self.shutdown_request(request)
+
+    def _run_pooled(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            if self.inflight_sem is not None:
+                self.inflight_sem.release()
+
+    def process_request(self, request, client_address):
+        sem = self.inflight_sem
+        if sem is not None and not sem.acquire(blocking=False):
+            self._record_overload_drop()
+            self._on_overload(request, client_address)
+            return
+        try:
+            self.executor.submit(self._run_pooled, request, client_address)
+        except Exception:
+            if sem is not None:
+                sem.release()
+            self.shutdown_request(request)
 
 
-class _DNSTCPServer(socketserver.ThreadingTCPServer):
+class _DNSUDPServer(_BoundedPoolMixin, socketserver.UDPServer):
     allow_reuse_address = True
-    daemon_threads = True
+
+    def _on_overload(self, request, client_address):
+        data, sock = request
+        if data and len(data) >= 12:
+            q = parse_dns_question(data)
+            q_end = q["q_end"] if q is not None else 12
+            resp = build_empty_response(data, q_end, rcode=RCODE_SERVFAIL)
+            if resp:
+                try:
+                    sock.sendto(resp, client_address)
+                except OSError:
+                    pass
+        self.shutdown_request(request)
+
+
+class _DNSTCPServer(_BoundedPoolMixin, socketserver.TCPServer):
+    allow_reuse_address = True
 
 
 def _make_udp_handler(resolver):
@@ -539,9 +674,9 @@ def _make_udp_handler(resolver):
 def _make_tcp_handler(resolver):
     class TCPHandler(socketserver.BaseRequestHandler):
         def handle(self):
-            self.request.settimeout(5.0)
+            self.request.settimeout(min(max(resolver.timeout, 1.0), 5.0))
             try:
-                while True:
+                for _ in range(32):
                     hdr = _recv_exact(self.request, 2)
                     if not hdr:
                         break
@@ -561,18 +696,37 @@ def _make_tcp_handler(resolver):
 
 
 class LocalDoHDNSServer:
-    """Manages paired UDP + TCP DNS listeners on the same local bind address/port."""
+    """Manages paired UDP + TCP DNS listeners backed by a fixed-size bounded thread pool."""
 
-    def __init__(self, listen_host, listen_port, resolver):
+    def __init__(
+        self,
+        listen_host,
+        listen_port,
+        resolver,
+        max_workers=DEFAULT_MAX_WORKERS,
+        max_queue=DEFAULT_MAX_QUEUE,
+        logger=None,
+    ):
         self.listen_host = listen_host
         self.listen_port = int(listen_port)
         self.resolver = resolver
+        self.max_workers = max(1, int(max_workers))
+        self.max_queue = max(0, int(max_queue))
+        self.logger = logger
         self.udp_server = None
         self.tcp_server = None
         self.bound_port = None
         self._threads = []
+        self._executor = None
+        self._inflight_sem = None
+        self._drop_lock = threading.Lock()
 
     def start(self):
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="dns-w",
+        )
+        self._inflight_sem = threading.BoundedSemaphore(self.max_workers + self.max_queue)
         last_err = None
         attempts = 5 if self.listen_port == 0 else 1
         for _ in range(attempts):
@@ -582,6 +736,11 @@ class LocalDoHDNSServer:
                 udp = _DNSUDPServer((self.listen_host, self.listen_port), _make_udp_handler(self.resolver))
                 port = udp.server_address[1]
                 tcp = _DNSTCPServer((self.listen_host, port), _make_tcp_handler(self.resolver))
+                for srv in (udp, tcp):
+                    srv.executor = self._executor
+                    srv.inflight_sem = self._inflight_sem
+                    srv.logger = self.logger
+                    srv._drop_lock = self._drop_lock
                 self.udp_server = udp
                 self.tcp_server = tcp
                 self.bound_port = port
@@ -593,6 +752,8 @@ class LocalDoHDNSServer:
                 if tcp is not None:
                     tcp.server_close()
         if self.udp_server is None or self.tcp_server is None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
             raise last_err or OSError("Failed to bind DNS stub")
 
         for name, srv in (("dns-udp", self.udp_server), ("dns-tcp", self.tcp_server)):
@@ -612,6 +773,22 @@ class LocalDoHDNSServer:
         for t in self._threads:
             t.join(timeout=2.0)
         self._threads = []
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=True)
+            except Exception:
+                pass
+            self._executor = None
+
+
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return default
 
 
 def build_arg_parser():
@@ -654,13 +831,49 @@ def build_arg_parser():
     )
     ap.add_argument("--timeout", type=float, default=4.0, help="Upstream request timeout seconds (default: 4.0)")
     ap.add_argument("--cache-max", type=int, default=1024, help="Max bounded cache entries (default: 1024)")
+    ap.add_argument(
+        "--max-workers",
+        type=int,
+        default=_env_int("ORCA_DNS_MAX_WORKERS", DEFAULT_MAX_WORKERS),
+        help="Fixed worker thread pool size (default: 16, env: ORCA_DNS_MAX_WORKERS)",
+    )
+    ap.add_argument(
+        "--max-queue",
+        type=int,
+        default=_env_int("ORCA_DNS_MAX_QUEUE", DEFAULT_MAX_QUEUE),
+        help="Max queued requests above max-workers before fast SERVFAIL (default: 32, env: ORCA_DNS_MAX_QUEUE)",
+    )
+    ap.add_argument(
+        "--log-file",
+        default=os.environ.get("ORCA_DNS_LOG_FILE", ""),
+        help="Optional rotating log file path (0600, default: stderr)",
+    )
+    ap.add_argument(
+        "--log-max-bytes",
+        type=int,
+        default=_env_int("ORCA_DNS_LOG_MAX_BYTES", DEFAULT_LOG_MAX_BYTES),
+        help="Max bytes per log file before rotation (default: 5242880)",
+    )
+    ap.add_argument(
+        "--log-backups",
+        type=int,
+        default=_env_int("ORCA_DNS_LOG_BACKUPS", DEFAULT_LOG_BACKUPS),
+        help="Number of rotated log backups to retain (default: 2)",
+    )
     ap.add_argument("--ready-file", default="", help="Optional path to write bound host:port once ready")
-    ap.add_argument("--verbose", action="store_true", help="Log diagnostic warnings to stderr")
+    ap.add_argument("--verbose", action="store_true", help="Log diagnostic warnings")
     return ap
 
 
 def main(argv=None):
+    os.umask(0o077)
     args = build_arg_parser().parse_args(argv)
+    logger, log_handler = build_logger(
+        log_file=args.log_file,
+        max_bytes=args.log_max_bytes,
+        backups=args.log_backups,
+        verbose=args.verbose,
+    )
     if args.docker_dns:
         docker_dns = parse_host_port(args.docker_dns, 53)
     else:
@@ -675,8 +888,16 @@ def main(argv=None):
         timeout=args.timeout,
         cache_max=args.cache_max,
         verbose=args.verbose,
+        logger=logger,
     )
-    server = LocalDoHDNSServer(args.listen, args.port, resolver)
+    server = LocalDoHDNSServer(
+        args.listen,
+        args.port,
+        resolver,
+        max_workers=args.max_workers,
+        max_queue=args.max_queue,
+        logger=logger,
+    )
     bound_port = server.start()
 
     if args.ready_file:
@@ -685,12 +906,17 @@ def main(argv=None):
             f.write("{}:{}\n".format(args.listen, bound_port))
         os.replace(tmp, args.ready_file)
 
-    sys.stderr.write(
-        "[local-doh-dns] listening on {}:{} (UDP+TCP) | proxy={} | docker_dns={}:{} | disable_aaaa={}\n".format(
-            args.listen, bound_port, args.proxy, docker_dns[0], docker_dns[1], args.disable_aaaa
-        )
+    logger.info(
+        "listening on %s:%d (UDP+TCP) | proxy=%s | docker_dns=%s:%d | disable_aaaa=%s | max_workers=%d | max_queue=%d",
+        args.listen,
+        bound_port,
+        args.proxy,
+        docker_dns[0],
+        docker_dns[1],
+        args.disable_aaaa,
+        server.max_workers,
+        server.max_queue,
     )
-    sys.stderr.flush()
 
     stop_ev = threading.Event()
 
@@ -710,6 +936,11 @@ def main(argv=None):
                 os.unlink(args.ready_file)
             except OSError:
                 pass
+        try:
+            logger.removeHandler(log_handler)
+            log_handler.close()
+        except Exception:
+            pass
     return 0
 
 

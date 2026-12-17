@@ -116,6 +116,13 @@ CONTAINER_NAME="${INSTANCE_PREFIX}-${NAME}"
 HOST_NAME="${INSTANCE_PREFIX}-node-${NAME}"
 
 render_compose_block() {
+  local extra_env=""
+  if [ "${CONTAINER_WORKSPACE_DIR}" != "/workspace" ]; then
+    extra_env+="      - CONTAINER_WORKSPACE_DIR=${CONTAINER_WORKSPACE_DIR}"$'\n'
+  fi
+  if [ "${RELAY_MOUNT_DIR}" != "/srv/relay" ]; then
+    extra_env+="      - RELAY_MOUNT_DIR=${RELAY_MOUNT_DIR}"$'\n'
+  fi
   cat <<EOF
 
   ${NAME}:
@@ -131,10 +138,7 @@ render_compose_block() {
     env_file:
       - ./instances/${NAME}/.env
     environment:
-      - EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url
-      - CONTAINER_WORKSPACE_DIR=${CONTAINER_WORKSPACE_DIR}
-      - RELAY_MOUNT_DIR=${RELAY_MOUNT_DIR}
-      - DISABLE_AUTOUPDATER=1
+${extra_env}      - DISABLE_AUTOUPDATER=1
       - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
       - NODE_USE_ENV_PROXY=1
     ports:

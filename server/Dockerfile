@@ -44,11 +44,13 @@ RUN mkdir -p /opt/orca-server \
      fi \
   && rm -rf /tmp/orca-cache
 
-# Create isolated non-root coder user
-# Passwordless sudo is OFF by default so coder cannot read root-only secret boundaries
-# (/etc/gost/gost.yaml 0600, /run/secrets/*). Opt in explicitly with --build-arg ORCA_CODER_SUDO=1.
+# Create isolated non-root coder user and dedicated unprivileged _proxy user (UID != 0, != 1001)
+# Passwordless sudo is OFF by default so coder cannot read root-only or _proxy secret boundaries
+# (/etc/gost/gost.yaml 0600 _proxy:_proxy, /run/secrets/* 0600 root:root). Opt in with ORCA_CODER_SUDO=1.
 ARG ORCA_CODER_SUDO=0
-RUN useradd -m -u 1001 -s /bin/bash coder \
+RUN groupadd --system _proxy \
+  && useradd --system --gid _proxy --home-dir /nonexistent --shell /usr/sbin/nologin _proxy \
+  && useradd -m -u 1001 -s /bin/bash coder \
   && if [ "${ORCA_CODER_SUDO}" = "1" ]; then \
        echo "coder ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/coder && chmod 440 /etc/sudoers.d/coder; \
      else rm -f /etc/sudoers.d/coder; fi
@@ -78,9 +80,14 @@ WORKDIR /workspace
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY bin/local-doh-dns.py /usr/local/bin/local-doh-dns.py
+COPY bin/orca-supervisor.py /usr/local/bin/orca-supervisor.py
 # Credential-free egress RTT probe used by fleet-status --check-rtt (installed by entrypoint)
 COPY bin/egress-probe.sh /usr/local/share/orca/egress-probe.sh
-RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/local-doh-dns.py /usr/local/share/orca/egress-probe.sh
+RUN chmod 755 \
+  /usr/local/bin/entrypoint.sh \
+  /usr/local/bin/local-doh-dns.py \
+  /usr/local/bin/orca-supervisor.py \
+  /usr/local/share/orca/egress-probe.sh
 
 # node4: run containers with `docker run --init` (tini as PID 1) so orphaned claude/bash
 # children from closed PTYs are reaped even if orcad restarts.

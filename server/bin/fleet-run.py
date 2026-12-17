@@ -850,7 +850,7 @@ def ensure_repo_on_instance(inst, repo, git_url, quiet=False):
         clone_script = r"""
 set -euo pipefail
 mkdir -p /home/coder/workspaces
-git clone "$RELAY_BARE" "$REPO_PATH" >/dev/null 2>&1
+git clone --no-local "$RELAY_BARE" "$REPO_PATH" >/dev/null 2>&1
 cd "$REPO_PATH"
 git remote rename origin relay >/dev/null 2>&1 || true
 if git ls-remote "$RELAY_BARE" refs/heads/fleet/latest 2>/dev/null | grep -q fleet/latest; then

@@ -19,7 +19,7 @@ if [ -f "${CONFIG_FILE}" ]; then
   . "${CONFIG_FILE}"
 fi
 
-ORCA_CLAUDE_VERSION="2.5.0"
+ORCA_CLAUDE_VERSION="2.6.0"
 FLEET_MODE="${ORCA_FLEET_MODE:-docker-fleet}"
 SINGLE_ENV_NAME="${ORCA_SINGLE_ENV_NAME:-us-claude-1}"
 INSTANCE_PREFIX="${ORCA_INSTANCE_PREFIX:-${INSTANCE_PREFIX:-orca}}"
@@ -1245,7 +1245,7 @@ REMOTE_ALIGN_SCRIPT='
 set -euo pipefail
 mkdir -p /home/coder/workspaces
 if [ ! -d "$REPO_PATH/.git" ]; then
-  git clone -q "$RELAY_BARE" "$REPO_PATH"
+  git clone --no-local -q "$RELAY_BARE" "$REPO_PATH"
   cd "$REPO_PATH"
   git remote rename origin relay >/dev/null 2>&1 || true
 else

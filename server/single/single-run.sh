@@ -102,7 +102,7 @@ if [ -n "${REPO}" ]; then
   WORK_DIR="${WS_DIR}/${REPO}"
   if [ -d "${RELAY_BARE}" ]; then
     if [ ! -d "${WORK_DIR}/.git" ]; then
-      run_as_coder git clone -q "${RELAY_BARE}" "${WORK_DIR}"
+      run_as_coder git clone --no-local -q "${RELAY_BARE}" "${WORK_DIR}"
       run_as_coder git -C "${WORK_DIR}" remote rename origin relay >/dev/null 2>&1 || true
     else
       run_as_coder git -C "${WORK_DIR}" remote get-url relay >/dev/null 2>&1 || run_as_coder git -C "${WORK_DIR}" remote add relay "${RELAY_BARE}"
