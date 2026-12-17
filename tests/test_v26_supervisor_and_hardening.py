@@ -380,6 +380,9 @@ class TestV26HardeningContracts(unittest.TestCase):
         ):
             self.assertIn(needle, ep, msg="Missing in server/entrypoint.sh: " + needle)
 
+        # Supervisor argv must not contain `--dns-script` so `pkill -f local-doh-dns.py` never kills supervisor
+        self.assertNotIn("--dns-script /usr/local/bin/local-doh-dns.py", ep)
+
         # NODE_OPTIONS must NOT be unconditionally exported globally
         for line in lines:
             stripped = line.strip()

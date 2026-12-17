@@ -107,11 +107,9 @@ unset EGRESS_PROXY_URL EGRESS_PROXY_URL_FILE
 GOST_LOG_LEVEL="${GOST_LOG_LEVEL:-warn}"
 case "${GOST_LOG_LEVEL}" in debug|info|warn|error) ;; *) GOST_LOG_LEVEL=warn ;; esac
 
-SUPERVISOR_ARGS=(
-  --proxy-user _proxy
-  --log-file /var/log/orca-supervisor.log
-  --daemon-log /home/coder/.orca-data/logs/daemon.log
-)
+# Keep supervisor argv free of child script/binary paths (`local-doh-dns.py`, `gost`) so
+# `pkill -f local-doh-dns.py` / `pgrep -f gost` targets only the child and never the supervisor.
+SUPERVISOR_ARGS=(--proxy-user _proxy)
 
 if [ -n "${PROXY_RAW}" ]; then
   if ! id -u _proxy >/dev/null 2>&1; then
@@ -214,13 +212,7 @@ PROXY_EOF
   # shellcheck disable=SC1091
   source /etc/profile.d/orca-proxy.sh
 
-  SUPERVISOR_ARGS+=(
-    --enable-gost
-    --gost-bin /usr/local/bin/gost
-    --gost-config "${GOST_CFG}"
-    --gost-addr 127.0.0.1:18080
-    --gost-stderr-log /var/log/gost-proxy.stderr
-  )
+  SUPERVISOR_ARGS+=(--enable-bridge)
   echo "[orca-node] Egress proxy bridge configured on 127.0.0.1:18080 (user=_proxy, TZ=${TZ}, gost log=${GOST_LOG_LEVEL})"
 
   # v2.5/v2.6: Local proxy-aware DoH/DNS stub on 127.0.0.1:53 (UDP+TCP), supervised as _proxy.
@@ -231,17 +223,7 @@ PROXY_EOF
       cp /etc/resolv.conf /etc/resolv.conf.docker
       chmod 644 /etc/resolv.conf.docker
     fi
-    SUPERVISOR_ARGS+=(
-      --enable-dns
-      --dns-script /usr/local/bin/local-doh-dns.py
-      --dns-listen 127.0.0.1
-      --dns-port 53
-      --dns-proxy "http://127.0.0.1:18080"
-      --dns-log /var/log/local-doh-dns.log
-      --dns-ready-file /run/orca-proxy/local-doh-dns.ready
-      --resolv-conf /etc/resolv.conf
-      --docker-resolv /etc/resolv.conf.docker
-    )
+    SUPERVISOR_ARGS+=(--enable-dns)
     echo "[orca-node] Local proxy-aware DoH DNS stub configured on 127.0.0.1:53 (user=_proxy, docker backup: /etc/resolv.conf.docker)"
   fi
 elif [ "${ORCA_ALLOW_DIRECT_EGRESS:-0}" = "1" ]; then

@@ -602,7 +602,7 @@ def build_arg_parser():
     ap.add_argument("--daemon-log-keep-bytes", type=int, default=DEFAULT_DAEMON_LOG_KEEP_BYTES)
 
     # gost options
-    ap.add_argument("--enable-gost", action="store_true", help="Supervise gost proxy bridge")
+    ap.add_argument("--enable-gost", "--enable-bridge", dest="enable_gost", action="store_true", help="Supervise gost proxy bridge")
     ap.add_argument("--gost-bin", default=DEFAULT_GOST_BIN)
     ap.add_argument("--gost-config", default=DEFAULT_GOST_CONFIG)
     ap.add_argument("--gost-addr", default=DEFAULT_GOST_ADDR)
