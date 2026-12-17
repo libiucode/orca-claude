@@ -622,5 +622,66 @@ class TestEmbeddedShellSyntax(EnvMixin, unittest.TestCase):
             self.assertEqual(p.returncode, 0, "{}: {}".format(name, p.stderr))
 
 
+# ---------------------------------------------------------------------------
+# 8. v2.5 Fast circuit-breakers (account_restricted, sign_in_not_permitted,
+#    billing_exhausted) & read-only relay detection
+# ---------------------------------------------------------------------------
+class TestV25CircuitBreakersAndReadOnlyRelay(EnvMixin, unittest.TestCase):
+    def test_classify_account_restricted_sign_in_and_billing_429(self):
+        now = int(time.time())
+        v1 = self.m.classify_outcome(1, {"is_error": True, "result": "Your account is on hold. Visit claude.ai/restricted"}, None, "", False, "UTC", now)
+        self.assertEqual(v1["status"], "account_restricted")
+        self.assertIs(v1.get("retryable"), False)
+        self.assertEqual(v1["cooldown_until"], now + 24 * 3600)
+
+        v2 = self.m.classify_outcome(1, {"is_error": True, "api_error_status": 403, "result": "HTTP 403 sign_in_not_permitted"}, None, "", False, "UTC", now)
+        self.assertEqual(v2["status"], "auth_sign_in_not_permitted")
+        self.assertIs(v2.get("retryable"), False)
+        self.assertEqual(v2["cooldown_until"], now + 12 * 3600)
+
+        v3 = self.m.classify_outcome(1, {"is_error": True, "api_error_status": 429, "result": "Your credit balance is too low to access the API (insufficient_quota)"}, None, "", False, "UTC", now)
+        self.assertEqual(v3["status"], "billing_exhausted")
+        self.assertIs(v3.get("retryable"), False)
+        self.assertEqual(v3["cooldown_until"], now + 6 * 3600)
+
+    def test_stream_state_immediate_abort_on_first_non_retryable_retry(self):
+        aborts = []
+        st = self.m.StreamState(retry_abort_after=4, callbacks={"on_abort": lambda r, d: aborts.append((r, d))})
+        st.feed(json.dumps({"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "credit balance is too low"}))
+        self.assertEqual(len(aborts), 1)
+        self.assertEqual(aborts[0][0], "billing_exhausted")
+
+        aborts2 = []
+        st2 = self.m.StreamState(retry_abort_after=4, callbacks={"on_abort": lambda r, d: aborts2.append((r, d))})
+        st2.feed(json.dumps({"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 403, "error": "account is on hold"}))
+        self.assertEqual(len(aborts2), 1)
+        self.assertEqual(aborts2[0][0], "account_restricted")
+
+    def test_read_only_relay_detection_fleet_run_and_handoff(self):
+        # 1. parse_post_sync maps STATE=READ_ONLY_RELAY cleanly
+        ro = self.m.parse_post_sync("STATE=READ_ONLY_RELAY\n", run_id="run-1")
+        self.assertEqual(ro["synced"], False)
+        self.assertEqual(ro["error"], "read_only_relay")
+
+        # 2. Host-side read-only relay dir returns clean read_only_relay without crash
+        bare, work, _ = self.sb.make_repo("rotest")
+        os.chmod(str(self.sb.relay), 0o555)
+        try:
+            res = self.m.sync_repo_to_relay("claude-1", "rotest", "/home/coder/workspaces/rotest", "run-ro", quiet=True)
+            self.assertEqual(res["synced"], False)
+            self.assertEqual(res["error"], "read_only_relay")
+
+            p = subprocess.run(
+                [sys.executable, str(HANDOFF), "--from", "claude-1", "--repo", "rotest", "--json"],
+                env=self.sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 2)
+            hd = json.loads(p.stdout)
+            self.assertFalse(hd["ok"])
+            self.assertEqual(hd["error"], "read_only_relay")
+        finally:
+            os.chmod(str(self.sb.relay), 0o755)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

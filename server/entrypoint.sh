@@ -27,11 +27,20 @@ if [ -f "/usr/share/zoneinfo/${TARGET_TZ}" ]; then
 fi
 export TZ="${TARGET_TZ}"
 
-# 2. Ensure isolated coder home, neutral workspace & relay paths exist (v2.4)
+# 2. Ensure isolated coder home, neutral workspace & relay paths exist (v2.4/v2.5)
 WS_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
 RELAY_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
 mkdir -p "${WS_DIR}" /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local/bin
 chown coder:coder /home/coder "${WS_DIR}" /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local /home/coder/.local/bin
+
+# v2.5: Tighten permissions on sensitive auth/session/state directories (0700, non-world-readable)
+for _sdir in /home/coder/.claude /home/coder/.codex /home/coder/.orca-data; do
+  if [ -d "${_sdir}" ]; then
+    chown coder:coder "${_sdir}"
+    chmod 700 "${_sdir}"
+    chmod -R go-rwx "${_sdir}" 2>/dev/null || true
+  fi
+done
 
 # Backward-compatible bridge between neutral RELAY_MOUNT_DIR (default /srv/relay) and legacy /git-relay
 if [ "${RELAY_DIR}" != "/git-relay" ]; then
@@ -48,23 +57,28 @@ if [ ! -f /home/coder/.bashrc ]; then
   chown coder:coder /home/coder/.bashrc
 fi
 grep -q "ORCA_USER_DATA_PATH" /home/coder/.bashrc || cat >> /home/coder/.bashrc <<'RC_EOF'
+umask 077
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
 [ -f /etc/profile.d/orca-env.sh ] && source /etc/profile.d/orca-env.sh
 [ -f /etc/profile.d/orca-proxy.sh ] && source /etc/profile.d/orca-proxy.sh
 RC_EOF
 chown coder:coder /home/coder/.bashrc
 
-# Always disable Claude Code background auto-updater and non-essential traffic across all shells
+# Always disable Claude Code background auto-updater, enable Node 22 env proxy, and enforce umask 077
 cat > /etc/profile.d/orca-env.sh <<'ENV_EOF'
+umask 077
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
 ENV_EOF
 chmod 644 /etc/profile.d/orca-env.sh
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
 
 # 3. Per-container egress proxy bridge (hides upstream credentials from coder env AND argv)
 # Preferred: EGRESS_PROXY_URL_FILE (compose `secrets:` -> /run/secrets/..., root:root 0400)
@@ -172,6 +186,7 @@ PY
     exit 1
   fi
   cat > /etc/profile.d/orca-proxy.sh <<'PROXY_EOF'
+umask 077
 export HTTP_PROXY="http://127.0.0.1:18080"
 export HTTPS_PROXY="http://127.0.0.1:18080"
 export ALL_PROXY="http://127.0.0.1:18080"
@@ -182,11 +197,51 @@ export NO_PROXY="127.0.0.1,localhost,::1"
 export no_proxy="127.0.0.1,localhost,::1"
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
 PROXY_EOF
   chmod 644 /etc/profile.d/orca-proxy.sh
   # shellcheck disable=SC1091
   source /etc/profile.d/orca-proxy.sh
   echo "[orca-node] Per-container egress proxy bridge active on 127.0.0.1:18080 (TZ=${TZ}, gost log=${GOST_LOG_LEVEL})"
+
+  # [E8] v2.5: Local proxy-aware DoH/DNS stub on 127.0.0.1:53 (UDP+TCP).
+  # Preserves Docker embedded DNS for single-label/internal names (e.g. `mihomo`),
+  # resolves public FQDNs via RFC 8484 DoH over 127.0.0.1:18080, never sends raw port-53 externally.
+  if [ "${ORCA_LOCAL_DNS_STUB:-1}" != "0" ] && [ -x /usr/local/bin/local-doh-dns.py ]; then
+    if [ -f /etc/resolv.conf ] && grep -E '^nameserver[[:space:]]+' /etc/resolv.conf | grep -qvE '^nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)'; then
+      cp /etc/resolv.conf /etc/resolv.conf.docker
+      chmod 644 /etc/resolv.conf.docker
+    fi
+    ( umask 077; touch /var/log/local-doh-dns.log )
+    chmod 600 /var/log/local-doh-dns.log
+    rm -f /run/local-doh-dns.ready
+    /usr/local/bin/local-doh-dns.py \
+      --listen 127.0.0.1 \
+      --port 53 \
+      --proxy "http://127.0.0.1:18080" \
+      --docker-resolv /etc/resolv.conf.docker \
+      --ready-file /run/local-doh-dns.ready >>/var/log/local-doh-dns.log 2>&1 &
+    DNS_STUB_PID=$!
+    DNS_READY=0
+    for _ in $(seq 1 20); do
+      if [ -f /run/local-doh-dns.ready ] && kill -0 "${DNS_STUB_PID}" >/dev/null 2>&1; then
+        DNS_READY=1
+        break
+      fi
+      sleep 0.15
+    done
+    if [ "${DNS_READY}" = "1" ]; then
+      # Overwrite /etc/resolv.conf in-place (Docker bind-mounts it; never mv/unlink).
+      cat > /etc/resolv.conf <<'DNS_EOF'
+# Managed by local-doh-dns.py (Docker original backed up to /etc/resolv.conf.docker)
+nameserver 127.0.0.1
+options edns0 trust-ad ndots:0
+DNS_EOF
+      echo "[orca-node] Local proxy-aware DoH DNS stub active on 127.0.0.1:53 (docker backup: /etc/resolv.conf.docker)"
+    else
+      echo "[orca-node] WARNING: local-doh-dns.py did not become ready; keeping original /etc/resolv.conf" >&2
+    fi
+  fi
 elif [ "${ORCA_ALLOW_DIRECT_EGRESS:-0}" = "1" ]; then
   rm -f /etc/profile.d/orca-proxy.sh
   echo "[orca-node] WARNING: EGRESS_PROXY_URL empty and ORCA_ALLOW_DIRECT_EGRESS=1 (direct VPS egress). (TZ=${TZ})"
@@ -229,6 +284,20 @@ export PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
+
+# v2.5: Ensure neutral Git author identity if /home/coder/.gitconfig lacks user.name/user.email
+if command -v git >/dev/null 2>&1; then
+  if [ -z "$(HOME=/home/coder gosu coder git config --global --get user.name 2>/dev/null || true)" ]; then
+    HOME=/home/coder gosu coder git config --global user.name "${ORCA_GIT_USER_NAME:-Developer}" 2>/dev/null || true
+  fi
+  if [ -z "$(HOME=/home/coder gosu coder git config --global --get user.email 2>/dev/null || true)" ]; then
+    HOME=/home/coder gosu coder git config --global user.email "${ORCA_GIT_USER_EMAIL:-dev@localhost.localdomain}" 2>/dev/null || true
+  fi
+fi
+
+# v2.5: Enforce umask 077 for orcad and all child PTY/shell processes
+umask 077
 
 # [E5] Resource bounds.
 # ORCA_TERMINAL_MEMORY_MAX is NOT used here: in orcad 1.4.310 it is applied through a

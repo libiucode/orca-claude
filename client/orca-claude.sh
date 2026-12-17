@@ -19,7 +19,7 @@ if [ -f "${CONFIG_FILE}" ]; then
   . "${CONFIG_FILE}"
 fi
 
-ORCA_CLAUDE_VERSION="2.4.0"
+ORCA_CLAUDE_VERSION="2.5.0"
 FLEET_MODE="${ORCA_FLEET_MODE:-docker-fleet}"
 SINGLE_ENV_NAME="${ORCA_SINGLE_ENV_NAME:-us-claude-1}"
 INSTANCE_PREFIX="${ORCA_INSTANCE_PREFIX:-${INSTANCE_PREFIX:-orca}}"
@@ -390,7 +390,7 @@ Commands (original, all still supported)
                                          ([PASS]/[WARN]/[FAIL]/[SKIP]: config/key, SSH/mux, tunnels,
                                          remote single/docker-fleet runtime, Orca pairing, UsageHub,
                                          and egress/preflight summary)
-  egress-check [--preflight] [--check-doh] [--lock-baseline] [--check-split] [--node <claude-N>] [--clear-drift <claude-N>] [--json] [--mask-ip]
+  egress-check [--preflight] [--check-doh] [--geoip-host-fallback] [--lock-baseline] [--check-split] [--node <claude-N>] [--clear-drift <claude-N>] [--json] [--mask-ip]
                                          Run pre-node/pre-signin preflight (geo+DoH+SNI split-routing+TZ),
                                          check encrypted DNS (DoH), lock/verify egress baseline, or clear drift
   repos [--json]                         List all repos synced in /git-relay and which containers hold them

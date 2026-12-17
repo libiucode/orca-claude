@@ -169,7 +169,7 @@ esac
 # ---------------------------------------------------------------------------
 if [ "${DRY_RUN}" -eq 1 ]; then
   step "DRY-RUN: Docker Multi-Account Fleet Setup Plan"
-  say "Mode            : docker-fleet (V2.4 isolated containers + Kill-Switch + Mihomo)"
+  say "Mode            : docker-fleet (V2.5 isolated containers + Kill-Switch + Mihomo + local DoH stub)"
   say "Fleet root      : ${FLEET_ROOT}"
   say "Node image      : ${ORCA_NODE_IMAGE}"
   say "Instance prefix : ${INSTANCE_PREFIX}"
@@ -226,11 +226,11 @@ mkdir -p \
 chmod 700 "${FLEET_ROOT}/mihomo" "${FLEET_ROOT}/secrets"
 chown -R 1001:1001 "${FLEET_ROOT}/git-relay"
 
-step "3/6 Installing V2.2 scripts & templates into ${FLEET_ROOT}"
+step "3/6 Installing V2.5 scripts & templates into ${FLEET_ROOT}"
 install -m 644 "${SCRIPT_DIR}/Dockerfile" "${FLEET_ROOT}/Dockerfile"
 install -m 755 "${SCRIPT_DIR}/entrypoint.sh" "${FLEET_ROOT}/entrypoint.sh"
 install -m 644 "${SCRIPT_DIR}/bin/fleet_probe.py" "${FLEET_ROOT}/bin/fleet_probe.py"
-for f in "${SCRIPT_DIR}"/bin/*.sh "${SCRIPT_DIR}/bin/fleet-run.py" "${SCRIPT_DIR}/bin/egress-guard.py"; do
+for f in "${SCRIPT_DIR}"/bin/*.sh "${SCRIPT_DIR}/bin/fleet-run.py" "${SCRIPT_DIR}/bin/egress-guard.py" "${SCRIPT_DIR}/bin/local-doh-dns.py"; do
   [ -f "$f" ] && install -m 755 "$f" "${FLEET_ROOT}/bin/$(basename "$f")"
 done
 for f in "${SCRIPT_DIR}"/tuning/*.sh; do

@@ -16,6 +16,7 @@ networks:
     driver: bridge
     driver_opts:
       com.docker.network.bridge.name: br-orca-claude
+      com.docker.network.bridge.enable_icc: "false"
     ipam:
       config:
         - subnet: 172.30.0.0/24
@@ -59,6 +60,7 @@ services:
       - RELAY_MOUNT_DIR=${RELAY_MOUNT_DIR:-/srv/relay}
       - DISABLE_AUTOUPDATER=1
       - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+      - NODE_USE_ENV_PROXY=1
     ports:
       - "127.0.0.1:16768:16768"
     volumes:
@@ -73,5 +75,12 @@ services:
     sysctls:
       net.ipv6.conf.all.disable_ipv6: 1
       net.ipv6.conf.default.disable_ipv6: 1
+    security_opt:
+      - no-new-privileges:true
+    # Optional stricter capability drop (keep these minimal caps so root entrypoint can start
+    # gost + local-doh-dns on 127.0.0.1:53 and drop to non-root `coder` via gosu):
+    # cap_drop: ["ALL"]
+    # cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID", "NET_BIND_SERVICE"]
+    pids_limit: 512
     shm_size: 256m
     mem_limit: 3g

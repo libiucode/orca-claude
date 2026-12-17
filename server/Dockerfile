@@ -7,7 +7,9 @@ ENV LC_ALL=en_US.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget git jq ripgrep openssh-client \
     python3 python3-pip python3-venv build-essential \
+    gh fd-find sqlite3 \
     tmux tzdata iproute2 dnsutils procps unzip sudo gosu locales vim-tiny less \
+  && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
   && locale-gen en_US.UTF-8 \
   && rm -rf /var/lib/apt/lists/*
 
@@ -62,9 +64,11 @@ RUN mkdir -p /tmp/claude-install-home /opt/claude-code \
   && rm -rf /tmp/claude-install-home \
   && su - coder -c "claude --version && node -v && (command -v orca-ide >/dev/null 2>&1 && orca-ide --version || echo 'orca-ide: deferred to runtime cache')"
 
-# Disable Claude Code background auto-updater and non-essential telemetry across all shells
+# Disable Claude Code background auto-updater and non-essential telemetry across all shells,
+# and enable Node 22 native fetch() HTTP_PROXY/HTTPS_PROXY support globally (v2.5).
 ENV DISABLE_AUTOUPDATER=1
 ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+ENV NODE_USE_ENV_PROXY=1
 
 # Neutral default workspace and relay mount directories (legacy /home/coder/workspaces remains supported)
 RUN mkdir -p /workspace /srv/relay /home/coder/workspaces \
@@ -73,9 +77,10 @@ RUN mkdir -p /workspace /srv/relay /home/coder/workspaces \
 WORKDIR /workspace
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY bin/local-doh-dns.py /usr/local/bin/local-doh-dns.py
 # Credential-free egress RTT probe used by fleet-status --check-rtt (installed by entrypoint)
 COPY bin/egress-probe.sh /usr/local/share/orca/egress-probe.sh
-RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/share/orca/egress-probe.sh
+RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/local-doh-dns.py /usr/local/share/orca/egress-probe.sh
 
 # node4: run containers with `docker run --init` (tini as PID 1) so orphaned claude/bash
 # children from closed PTYs are reaped even if orcad restarts.

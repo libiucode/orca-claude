@@ -9,7 +9,8 @@
 ## 1. 严格「1 账号 = 1 容器 = 1 独立出口 IP + 匹配时区」
 
 - 每个节点（默认中性命名 `${INSTANCE_PREFIX}-claude-N`，向后兼容既有 `orca-claude-N`）拥有完全独立的持久化目录 `/opt/orca-fleet/instances/claude-N/home:/home/coder` 与中性工作目录 `/workspace`（`CONTAINER_WORKSPACE_DIR`）、中性中继挂载点 `/srv/relay`（`RELAY_MOUNT_DIR`，自动向后兼容 `/git-relay`）；
-- 容器运行时自动剥离 `ORCA_FLEET_*` / `CLAUDE_FLEET_*` 等冗余产品/号池特征环境变量，并在 `Dockerfile`、`entrypoint.sh` 与 `orca-single.service` 全链路固定 `DISABLE_AUTOUPDATER=1` 与 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；
+- 容器运行时自动剥离 `ORCA_FLEET_*` / `CLAUDE_FLEET_*` 等冗余产品/号池特征环境变量，并在 `Dockerfile`、`entrypoint.sh` 与 `orca-single.service` 全链路固定 `DISABLE_AUTOUPDATER=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 与 `NODE_USE_ENV_PROXY=1`（解决 Node 22 原生 `fetch()` 忽略代理环境变量问题）；**严禁私改或伪造未公开环境变量 `CLAUDE_CODE_ENTRYPOINT`**；
+- 容器与宿主机隔离默认统一 `umask 077`，启动时自动将 `/home/coder/.claude`、`/home/coder/.codex`、`/home/coder/.orca-data` 权限收敛为 `0700`（`go-rwx`），并施加 `security_opt: ["no-new-privileges:true"]`、`pids_limit: 512` 与 `mem_limit: 3g`；
 - 每个容器只登录 **1 个** Claude 账号，禁止在同一容器反复切换多个账号；
 - 每个容器通过只读密钥文件 `EGRESS_PROXY_URL_FILE=/run/secrets/egress_proxy_url`（宿主机 `/opt/orca-fleet/secrets/<node>.proxy`，`root:root 0600`）固定绑定 Mihomo 的 **1 个专属入站端口**（如 `10011`、`10012`……），该端口再固定映射至 **1 条干净的住宅/ISP 独立出口**；
 - 容器 `TZ` 环境变量应与出口 IP 所在地区保持一致（如美西节点设 `America/Los_Angeles`，美东设 `America/New_York`）；
@@ -22,8 +23,8 @@
 单靠 `HTTP_PROXY` 环境变量并不可靠（某些子进程、DNS 请求或工具可能忽略代理环境变量直接走宿主机网卡）。
 
 `orca-claude` 实施**双保险防直连**：
-1. **内核层（`server/bin/apply-killswitch.sh`）**：在宿主机 `DOCKER-USER` 链顶部插入 `ORCA-KILLSWITCH`，仅放行回环返回流量与发往 `orca-mihomo (172.30.0.2)` 的网桥内流量，**物理 `DROP` 一切离开 `br-orca-claude` 的直连 TCP/UDP/ICMP/DNS/IPv6 数据包**；并通过 `orca-killswitch.service` 开机持久化。
-2. **容器入口层（`server/entrypoint.sh`）**：如果 `EGRESS_PROXY_URL_FILE` / `EGRESS_PROXY_URL` 均为空，容器默认直接 `exit 1` 拒绝启动（Fail-Closed），除非显式声明 `ORCA_ALLOW_DIRECT_EGRESS=1`。
+1. **内核层（`server/bin/apply-killswitch.sh`）**：在宿主机 `DOCKER-USER` 链顶部插入 `ORCA-KILLSWITCH`，仅放行已建立回包流量与发往 `orca-mihomo (172.30.0.2)` 的定向网桥流量，**同时阻断同网桥容器间横向互访（配合 `com.docker.network.bridge.enable_icc: "false"` 消除跨容器探测 `orcad` 端口的暴露面）并物理 `DROP` 一切离开 `br-orca-claude` 的直连 TCP/UDP/ICMP/DNS/IPv6 数据包**；并通过 `orca-killswitch.service` 开机持久化。
+2. **容器入口层与本地代理感知 DoH Stub（`server/entrypoint.sh` + `server/bin/local-doh-dns.py`）**：如果 `EGRESS_PROXY_URL_FILE` / `EGRESS_PROXY_URL` 均为空，容器默认直接 `exit 1` 拒绝启动（Fail-Closed），除非显式声明 `ORCA_ALLOW_DIRECT_EGRESS=1`。v2.5 在 `gost (127.0.0.1:18080)` 就绪后自动拉起监听 `127.0.0.1:53`（UDP+TCP）的零依赖本地 DoH Stub：单标签主机名（如 `mihomo`）与 `.internal`/`.local` 转发回原 Docker 内置解析器（`/etc/resolv.conf.docker` → `127.0.0.11:53`），公网 FQDN 全部经 `127.0.0.1:18080` 以 RFC 8484 DoH POST 到数字 IP 上游池（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`），禁 IPv6 下 `AAAA` 快速返回 `NOERROR` 空答复，**绝不向外网直发任何 53 端口数据包**（可通过 `ORCA_LOCAL_DNS_STUB=0` 关闭）。
 3. **Mihomo Fail-Closed 层（`server/mihomo/config.example.yaml`）**：全局 `ipv6: false`，非 WireGuard 入站与代理显式 `udp: false`，DNS 启用 `respect-rules: true` + 多组数字 IP DoH（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`）作为 `proxy-server-nameserver` 与 `nameserver` 引导冗余，规则末尾明确 `MATCH,REJECT` 兜底。
 
 ---
@@ -61,6 +62,16 @@
   - `--check-split`（仅低频人工/上号时触发）比对常规出口与 Cloudflare `/cdn-cgi/trace`（零凭据，不碰业务接口），检出分流立即标出 `split_routing_detected` 告警；
   - **v2.4 `--check-doh` 加密 DNS 预检**：经代理/节点依次探活多主备数字 IP DoH 端点（`1.1.1.1` / `8.8.8.8` / `9.9.9.9` `/dns-query`，禁 Keep-Alive 短连接），全部不可达时 Fail-Closed 返回非零退出码；
   - **v2.4 `--preflight` 建节点/上号前一站式强制预检**：串联执行「出口 IP + 受限地区 Fail-Closed 校验 → DoH 加密 DNS 连通性检查 → 通用 Cloudflare 与目标 AI 域名 `/cdn-cgi/trace` SNI 分流一致性校验 → 出口时区对齐建议」；`setup-server.sh`、`setup-single.sh`、`add-instance.sh` 在配置代理时默认自动触发（支持 `--skip-preflight` 供离线演练）。
+  - **v2.5 出口风控与回退加固**：
+    - 显式 opt-in 开关 `--geoip-host-fallback`（默认关闭）：仅当上游代理屏蔽第三方 GeoIP（如返回 TLS EOF）时允许启用，由宿主机直连查询**已通过代理测得的出口 IPv4** 并强校验返回 IP 完全一致（失配即 Fail-Closed）；
+    - 多探测点同因错误自动去重合并，并区分代理核心中断（`proxy_bridge_down`）与节点代理配置解析错误（`proxy_config_error`）；
+    - 滚动 **30 天出口 IP 变更频次记录**（`state/egress_ip_history.json`，0600），达阈值触发分级警告（`ip_churn_warn` / `ip_churn_high`），提醒避免高频换 IP 触发账号/支付风控。
+- **v2.5 非重试快速熔断与 429 防挂死看门狗（`fleet-run.py`）**：
+  - 识别 `account is on hold` / `claude.ai/restricted`（`account_restricted`，24h 隔离）、`sign_in_not_permitted`（`auth_sign_in_not_permitted`，12h 隔离）与计费/余额耗尽 429（`credit balance` / `billing` / `insufficient_quota` → `billing_exhausted`，6h 隔离），在首条事件即快速熔断隔离，绝不盲目空转重试；
+  - 内置流式静默与 429 响应体挂起看门狗（`--retry-stall-timeout-sec` 默认 45s、`--stream-stall-timeout-sec` 默认 120s，工具执行期豁免），防止代理挂起 429 响应体导致 CLI 僵死 ~200s。
+- **v2.5 宿主机环境与更新恢复注意**：
+  - **Ubuntu 24.04+/25.x AppArmor userns 限制**：Ubuntu 24.04+/25.x 默认通过 AppArmor 限制非特权用户命名空间（`kernel.apparmor_restrict_unprivileged_userns=1`），可能影响容器/宿主内 `fusermount3` 或嵌套沙盒 `apply-seccomp`；Docker 容器本身使用常规非嵌套运行态（`no-new-privileges:true` + `gosu coder`）不受影响，如在宿主机 single 模式使用嵌套沙盒工具，请按发行版官方 AppArmor profile 授权而勿全局禁用 AppArmor。
+  - **npm 更新中断致 `claude` 丢失 / `ENOTEMPTY` 恢复**：若使用 npm 全局安装曾在慢网更新中断，可能留下残留临时目录（如 `node_modules/@anthropic-ai/.claude-code-*`）导致 `ENOTEMPTY` 或 `claude` 命令丢失；本仓库优先使用官方原生二进制（`/opt/claude-code/claude`）并全链路锁定 `DISABLE_AUTOUPDATER=1`。若在历史 npm 节点遇到 `ENOTEMPTY`，清理残留 `.claude-code-*` 临时目录后重装原生二进制即可恢复。
 - **标准隔离浏览器上号核对清单**：每次新节点/新实例上号前，请务必对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 完成预检、干净独立浏览器 Profile、固定同出口代理及成对语言环境（`intl.accept_languages` / `intl.selected_languages` 设为 `en-US,en`）对齐。
 - **RTT 延迟探针（`egress-probe.sh`）**：仅通过容器本地 `gost -> mihomo` 向 `https://api.anthropic.com/` 发送 4 次**无认证、无 Cookie、无账号标识的 `HEAD` 请求**，且严格遵守：
   - 每节点每 15 分钟最多探测一次（`ORCA_RTT_TTL_SEC=900`）；

@@ -185,6 +185,7 @@ Environment=ORCA_USER_DATA_PATH=/home/${SINGLE_USER}/.orca-data
 Environment=ORCA_DAEMON_MAX_HOST_TERMINALS=32
 Environment=DISABLE_AUTOUPDATER=1
 Environment=CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+Environment=NODE_USE_ENV_PROXY=1
 # Optional root-only 0600 proxy/env file read by systemd before dropping privileges (never in argv)
 EnvironmentFile=-/etc/orca-single/proxy.env
 ExecStart=/opt/orca-server/bin/orca-ide serve --bind 127.0.0.1 --port ${SINGLE_PORT} --pairing-address 127.0.0.1
@@ -341,23 +342,28 @@ chown -R "${SINGLE_UID}:${SINGLE_GID}" \
   "${SINGLE_WORKSPACE_DIR}" \
   "${FLEET_ROOT}/git-relay"
 
-# Disable Claude background auto-updater and non-essential telemetry across all shells
+# Disable Claude background auto-updater, enable Node 22 env proxy, and enforce umask 077 across all shells
 cat > /etc/profile.d/orca-env.sh <<EOF
+umask 077
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
 export TZ="${SINGLE_TZ}"
 export ORCA_USER_DATA_PATH="/home/${SINGLE_USER}/.orca-data"
 EOF
 chmod 644 /etc/profile.d/orca-env.sh
+chmod 700 "/home/${SINGLE_USER}/.orca-data" "/home/${SINGLE_USER}/.claude"
 
 if [ ! -f "/home/${SINGLE_USER}/.bashrc" ]; then
   touch "/home/${SINGLE_USER}/.bashrc"
 fi
 grep -q "DISABLE_AUTOUPDATER=1" "/home/${SINGLE_USER}/.bashrc" || cat >> "/home/${SINGLE_USER}/.bashrc" <<EOF
+umask 077
 export PATH="/usr/local/bin:\$HOME/.local/bin:\$PATH"
 export ORCA_USER_DATA_PATH="/home/${SINGLE_USER}/.orca-data"
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
 EOF
 chown "${SINGLE_UID}:${SINGLE_GID}" "/home/${SINGLE_USER}/.bashrc"
 

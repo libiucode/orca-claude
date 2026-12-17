@@ -136,6 +136,7 @@ render_compose_block() {
       - RELAY_MOUNT_DIR=${RELAY_MOUNT_DIR}
       - DISABLE_AUTOUPDATER=1
       - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+      - NODE_USE_ENV_PROXY=1
     ports:
       - "127.0.0.1:${PORT}:${PORT}"
     volumes:
@@ -149,6 +150,9 @@ render_compose_block() {
     sysctls:
       net.ipv6.conf.all.disable_ipv6: 1
       net.ipv6.conf.default.disable_ipv6: 1
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
     shm_size: 256m
     mem_limit: 3g
 EOF

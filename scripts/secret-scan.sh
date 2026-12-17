@@ -29,7 +29,7 @@ root = pathlib.Path(sys.argv[1])
 extra_file = sys.argv[2].strip()
 
 ALLOWED_IPS = {"0.0.0.0", "1.1.1.1", "8.8.8.8", "9.9.9.9", "1.2.3.4"}
-SAFE_EMAIL_DOMAINS = {"example.com", "example.org", "example.invalid", "local", "x", "x.io", "openssh.com", "libssh.org"}
+SAFE_EMAIL_DOMAINS = {"example.com", "example.org", "example.invalid", "local", "localhost.localdomain", "x", "x.io", "openssh.com", "libssh.org"}
 PLACEHOLDER_CRED_RE = re.compile(r"^(?:user|username|replace[_a-z0-9-]*|your[_a-z0-9-]*)$", re.I)
 
 HIGH_SIGNAL_PATTERNS = [

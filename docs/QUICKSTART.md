@@ -2,7 +2,7 @@
 
 本指南提供两条完整路径（也可以直接把 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 交给你的 AI 助手一键自动完成安装与验收）：
 - **路径 A：免 Docker 单账号极速版（推荐 80% 个人用户，2C2G VPS 约 3 分钟跑通）**
-- **路径 B：Docker 多账号物理隔离版（可选进阶，2–5+ 账号防关联隔离 + 限流自动接力 + v2.4 中性命名与强制预检）**
+- **路径 B：Docker 多账号物理隔离版（可选进阶，2–5+ 账号防关联隔离 + 限流自动接力 + v2.5 本地代理 DoH Stub / 纵深隔离 / 中性命名与强制预检）**
 
 ---
 
@@ -39,7 +39,7 @@ sudo bash server/setup-server.sh --mode single
 
 脚本会自动完成（**零 Docker**）：
 - 安装 Node.js 22+、`git`、`ripgrep`、`jq`、官方原生 `claude` CLI 与无头 Orca Server；
-- 创建受限非 root 用户 `coder`（无免密 `sudo`），全局设置 `DISABLE_AUTOUPDATER=1`；
+- 创建受限非 root 用户 `coder`（无免密 `sudo`），全局设置 `DISABLE_AUTOUPDATER=1`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`、`NODE_USE_ENV_PROXY=1` 与 `umask 077`；
 - 安装并启动 `orca-single.service`（严格仅监听 `127.0.0.1:16768`，绝不暴露公网，可选通过 root-only `0600` `/etc/orca-single/proxy.env` 走代理）；
 - 可选安装纯 Node.js 原生版 `orca-usage-hub-native.service`（仅占 ~45 MiB 内存，仅监听 `127.0.0.1:18790`）；
 - 可选应用 TCP BBR/fq 与 sshd 低延迟调优，并在结尾打印配对码与下一步命令。
@@ -131,7 +131,7 @@ cd /opt/orca-fleet && docker build -t orca-claude-node:v2 .
 nano /opt/orca-fleet/mihomo/config.yaml
 cd /opt/orca-fleet && docker compose up -d mihomo
 
-# 2. 添加节点（v2.4 默认在创建前自动执行 --preflight 校验 DoH/地区/SNI 分流，--neutral-names 启用中性容器前缀与路径）
+# 2. 添加节点（v2.5 默认在创建前自动执行 --preflight 校验 DoH/地区/SNI 分流，容器自带 local-doh-dns.py + NODE_USE_ENV_PROXY=1 + no-new-privileges + pids_limit=512 + gh/fd/sqlite3）
 printf '%s\n' 'http://mihomo:10011' | /opt/orca-fleet/bin/add-instance.sh --neutral-names claude-1 16768 America/Los_Angeles -
 /opt/orca-fleet/bin/egress-guard.sh --preflight --node claude-1 --mask-ip
 

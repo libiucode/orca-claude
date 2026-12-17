@@ -28,6 +28,7 @@ Design invariants:
 import argparse
 import datetime
 import fcntl
+import ipaddress
 import json
 import os
 import pathlib
@@ -43,6 +44,8 @@ BASELINE_FILE = STATE_DIR / "egress_baseline.json"
 BASELINE_LOCK = STATE_DIR / "egress_baseline.lock"
 PREFLIGHT_STATE_FILE = STATE_DIR / "last_preflight.json"
 PREFLIGHT_STATE_LOCK = STATE_DIR / "last_preflight.lock"
+IP_HISTORY_FILE = STATE_DIR / "egress_ip_history.json"
+IP_HISTORY_LOCK = STATE_DIR / "egress_ip_history.lock"
 COOLDOWNS_FILE = pathlib.Path(os.environ.get("FLEET_COOLDOWNS_FILE") or str(STATE_DIR / "cooldowns.json"))
 COOLDOWNS_LOCK = COOLDOWNS_FILE.parent / "cooldowns.lock"
 INSTANCE_PREFIX = (os.environ.get("INSTANCE_PREFIX") or "orca").strip() or "orca"
@@ -53,8 +56,19 @@ PRIMARY_GEO_URL = os.environ.get(
     "http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,timezone,isp,org,as,proxy,hosting",
 )
 FALLBACK_GEO_URL = os.environ.get("EGRESS_GUARD_FALLBACK_GEO_URL", "https://ipinfo.io/json")
+HOST_GEO_URL_TEMPLATE = os.environ.get(
+    "EGRESS_GUARD_HOST_GEO_URL_TEMPLATE",
+    "http://ip-api.com/json/{ip}?fields=status,message,query,country,countryCode,regionName,city,timezone,isp,org,as,proxy,hosting",
+)
+HOST_FALLBACK_GEO_URL_TEMPLATE = os.environ.get(
+    "EGRESS_GUARD_HOST_FALLBACK_GEO_URL_TEMPLATE",
+    "https://ipinfo.io/{ip}/json",
+)
 CF_TRACE_URL = os.environ.get("EGRESS_GUARD_CF_TRACE_URL", "https://cloudflare.com/cdn-cgi/trace")
 AI_TRACE_URL = os.environ.get("EGRESS_GUARD_AI_TRACE_URL", "https://claude.ai/cdn-cgi/trace")
+IP_CHURN_WINDOW_DAYS = 30
+IP_CHURN_WARN_THRESHOLD = int(os.environ.get("EGRESS_IP_CHURN_WARN", "3"))
+IP_CHURN_HIGH_THRESHOLD = int(os.environ.get("EGRESS_IP_CHURN_HIGH", "5"))
 
 # RFC 8484 wireformat DNS query for "example.com IN A" (zero credentials, numeric IP DoH)
 _DOH_DNS_QUERY = "AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"
@@ -96,6 +110,15 @@ DRIFT_PAUSE_SEC = 365 * 86400  # Held until manual --clear-drift or --lock-basel
 PROXY_AUTH_RE = re.compile(
     r"(?:407|proxy\s+authentication\s+required|connect\s+tunnel\s+failed,\s*response\s+407"
     r"|socks5.*authentication|proxy.*auth(?:entication)?\s+(?:failed|required|rejected))",
+    re.I,
+)
+PROXY_CONFIG_RE = re.compile(
+    r"(?:could\s+not\s+resolve\s+proxy|unsupported\s+proxy|malformed.*proxy|invalid\s+proxy"
+    r"|proxy\s+syntax|bad\s+proxy|failed\s+parsing\s+proxy)",
+    re.I,
+)
+TLS_EOF_RE = re.compile(
+    r"(?:unexpected\s+eof|eof\s+while\s+reading|ssl_connect|tlsv1|openssl\s+ssl|gnutls_handshake|ssl\s+connect\s+error)",
     re.I,
 )
 TIMEOUT_RE = re.compile(r"(?:timed?\s*out|operation\s+timed\s+out|connection\s+timed\s+out)", re.I)
@@ -217,6 +240,63 @@ def _locked_json_rw(target_path, lock_path, mutator, mode=0o600, group_1001=Fals
         except OSError:
             pass
         os.close(lfd)
+
+
+def record_exit_ip_history(target_key, ip_str, now=None):
+    """Record exit IP seen for target_key in a rolling 30-day window and emit tiered churn warnings."""
+    key = str(target_key or "").strip()
+    ip_s = str(ip_str or "").strip()
+    now_ts = int(now if now is not None else time.time())
+    cutoff = now_ts - IP_CHURN_WINDOW_DAYS * 86400
+    if not key or not ip_s:
+        return {
+            "window_days": IP_CHURN_WINDOW_DAYS,
+            "distinct_ip_count": 0,
+            "warn_threshold": IP_CHURN_WARN_THRESHOLD,
+            "high_threshold": IP_CHURN_HIGH_THRESHOLD,
+            "level": "ok",
+            "warning": "",
+        }
+
+    def mutate(data):
+        bucket = data.get(key)
+        if not isinstance(bucket, dict):
+            bucket = {}
+        # Prune entries outside rolling 30-day window
+        pruned = {}
+        for k_ip, meta in bucket.items():
+            last_seen = int(meta.get("last_seen") or 0) if isinstance(meta, dict) else int(meta or 0)
+            if last_seen >= cutoff:
+                if isinstance(meta, dict):
+                    pruned[k_ip] = meta
+                else:
+                    pruned[k_ip] = {"first_seen": last_seen, "last_seen": last_seen}
+        existing = pruned.get(ip_s)
+        if isinstance(existing, dict):
+            existing["last_seen"] = now_ts
+        else:
+            pruned[ip_s] = {"first_seen": now_ts, "last_seen": now_ts}
+        data[key] = pruned
+        count = len(pruned)
+        return count, True
+
+    distinct_count = _locked_json_rw(IP_HISTORY_FILE, IP_HISTORY_LOCK, mutate, mode=0o600, group_1001=False)
+    level = "ok"
+    warn_code = ""
+    if distinct_count >= IP_CHURN_HIGH_THRESHOLD:
+        level = "high"
+        warn_code = "ip_churn_high({}/{}d)".format(distinct_count, IP_CHURN_WINDOW_DAYS)
+    elif distinct_count >= IP_CHURN_WARN_THRESHOLD:
+        level = "warn"
+        warn_code = "ip_churn_warn({}/{}d)".format(distinct_count, IP_CHURN_WINDOW_DAYS)
+    return {
+        "window_days": IP_CHURN_WINDOW_DAYS,
+        "distinct_ip_count": distinct_count,
+        "warn_threshold": IP_CHURN_WARN_THRESHOLD,
+        "high_threshold": IP_CHURN_HIGH_THRESHOLD,
+        "level": level,
+        "warning": warn_code,
+    }
 
 
 def load_baseline():
@@ -426,14 +506,109 @@ def _call_curl(curl_fn, inst, url, max_time, headers=None):
 
 
 def classify_curl_failure(rc, stderr, http_code):
-    """Classify curl transport errors into proxy_auth_rejected / proxy_bridge_down / timeout / transport_error."""
-    if http_code == 407 or PROXY_AUTH_RE.search(stderr or ""):
+    """Classify curl transport errors, distinguishing proxy core outage vs proxy config parse/resolve error."""
+    err_s = stderr or ""
+    if http_code == 407 or PROXY_AUTH_RE.search(err_s):
         return "proxy_auth_rejected"
-    if rc == 28 or TIMEOUT_RE.search(stderr or ""):
+    if rc == 5 or PROXY_CONFIG_RE.search(err_s):
+        return "proxy_config_error"
+    if rc == 28 or TIMEOUT_RE.search(err_s):
         return "timeout"
-    if rc == 7 and ("127.0.0.1" in (stderr or "") or "18080" in (stderr or "") or "Failed to connect" in (stderr or "")):
+    if rc == 7 and (
+        "127.0.0.1" in err_s
+        or "18080" in err_s
+        or "Failed to connect" in err_s
+        or "Connection refused" in err_s
+    ):
         return "proxy_bridge_down"
+    if rc == 35 or TLS_EOF_RE.search(err_s):
+        return "tls_eof"
     return "transport_error"
+
+
+def dedupe_probe_errors(error_kinds):
+    """Merge identical failure reasons across multiple probe endpoints into a concise summary."""
+    counts = {}
+    order = []
+    for raw in error_kinds or []:
+        k = str(raw or "").strip()
+        if not k:
+            continue
+        if k not in counts:
+            counts[k] = 0
+            order.append(k)
+        counts[k] += 1
+    if not order:
+        return ""
+    total = sum(counts.values())
+    if len(order) == 1:
+        k = order[0]
+        return "{} (all {} probes)".format(k, total) if total > 1 else k
+    return ", ".join("{} (x{})".format(k, counts[k]) for k in order)
+
+
+def is_valid_ipv4(ip_str):
+    try:
+        ipaddress.IPv4Address(str(ip_str or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
+def probe_geo_host_fallback(measured_ip, host_curl_fn=None):
+    """Opt-in host-direct GeoIP lookup for an ALREADY-MEASURED exit IPv4, with strict IP equality check.
+
+    Used ONLY when `--geoip-host-fallback` is explicitly requested (default OFF) and proxy-routed
+    third-party GeoIP endpoints fail (e.g. TLS EOF blocked by upstream proxy).
+    """
+    ip_s = str(measured_ip or "").strip()
+    if not is_valid_ipv4(ip_s):
+        return {"ok": False, "error_kind": "geoip_host_fallback_invalid_ip", "http_code": 0, "rc": 1}
+
+    fn = host_curl_fn or (lambda _inst, url, mt: exec_curl_direct(url, proxy_url="", max_time=mt))
+    candidates = [
+        ("ip-api", HOST_GEO_URL_TEMPLATE.format(ip=ip_s)),
+        ("ipinfo", HOST_FALLBACK_GEO_URL_TEMPLATE.format(ip=ip_s)),
+    ]
+    saw_mismatch = False
+    returned_ip = ""
+    errs = []
+    for src, url in candidates:
+        rc, body, err, code = _call_curl(fn, "", url, CURL_MAX_TIME)
+        if rc != 0:
+            errs.append(classify_curl_failure(rc, err, code))
+            continue
+        if code != 200:
+            errs.append("http_{}".format(code))
+            continue
+        smp = parse_geo_payload(body, source=src)
+        if not is_valid_geo(smp):
+            errs.append("invalid_geo_payload")
+            continue
+        if smp["ip"] != ip_s:
+            saw_mismatch = True
+            returned_ip = smp["ip"]
+            errs.append("ip_mismatch")
+            continue
+        smp["geoip_host_fallback"] = True
+        return {"ok": True, "sample": smp}
+
+    if saw_mismatch:
+        return {
+            "ok": False,
+            "error_kind": "geoip_host_fallback_ip_mismatch",
+            "expected_ip": ip_s,
+            "returned_ip": returned_ip,
+            "http_code": 200,
+            "rc": 0,
+        }
+    return {
+        "ok": False,
+        "error_kind": "country_lookup_failed",
+        "error_summary": dedupe_probe_errors(errs),
+        "http_code": 0,
+        "rc": 1,
+    }
 
 
 def parse_geo_payload(raw_text, source="ip-api"):
@@ -500,45 +675,92 @@ def is_valid_geo(sample):
 
 
 def _single_geo_attempt(inst, curl_fn=exec_curl_in_container):
-    """One non-keep-alive geo probe attempt (primary + fallback only on HTTP 429/5xx/bad JSON)."""
+    """One non-keep-alive geo probe attempt (primary + fallback only on HTTP 429/5xx/bad JSON/TLS EOF)."""
+    errs = []
     rc, body, err, code = curl_fn(inst, PRIMARY_GEO_URL, CURL_MAX_TIME)
     if rc != 0 or code == 407:
         kind = classify_curl_failure(rc, err, code)
-        if kind in ("proxy_auth_rejected", "proxy_bridge_down", "timeout"):
+        if kind in ("proxy_auth_rejected", "proxy_bridge_down", "proxy_config_error", "timeout"):
             return {"ok": False, "error_kind": kind, "http_code": code, "rc": rc}
-    if rc == 0 and code == 200:
+        errs.append(kind)
+    elif code == 200:
         sample = parse_geo_payload(body, source="ip-api")
         if is_valid_geo(sample):
             return {"ok": True, "sample": sample}
+        errs.append("invalid_geo_payload")
+    else:
+        errs.append("http_{}".format(code))
 
-    # Primary failed to return valid country/IP (e.g. 429/5xx/malformed) — try fallback once
+    # Primary failed to return valid country/IP (e.g. 429/5xx/malformed/TLS EOF) — try fallback once
     rc2, body2, err2, code2 = curl_fn(inst, FALLBACK_GEO_URL, CURL_MAX_TIME)
     if rc2 != 0 or code2 == 407:
         kind2 = classify_curl_failure(rc2, err2, code2)
-        if kind2 in ("proxy_auth_rejected", "proxy_bridge_down"):
+        if kind2 in ("proxy_auth_rejected", "proxy_bridge_down", "proxy_config_error"):
             return {"ok": False, "error_kind": kind2, "http_code": code2, "rc": rc2}
         if kind2 == "timeout" and rc != 0:
             return {"ok": False, "error_kind": "timeout", "http_code": code2, "rc": rc2}
-        return {"ok": False, "error_kind": "country_lookup_failed", "http_code": code2 or code, "rc": rc2}
+        errs.append(kind2)
+        return {
+            "ok": False,
+            "error_kind": "country_lookup_failed",
+            "error_summary": dedupe_probe_errors(errs),
+            "http_code": code2 or code,
+            "rc": rc2,
+        }
 
     if code2 == 200:
         sample2 = parse_geo_payload(body2, source="ipinfo")
         if is_valid_geo(sample2):
             return {"ok": True, "sample": sample2}
+        errs.append("invalid_geo_payload")
+    else:
+        errs.append("http_{}".format(code2))
 
-    return {"ok": False, "error_kind": "country_lookup_failed", "http_code": code2 or code, "rc": rc2}
+    return {
+        "ok": False,
+        "error_kind": "country_lookup_failed",
+        "error_summary": dedupe_probe_errors(errs),
+        "http_code": code2 or code,
+        "rc": rc2,
+    }
 
 
-def probe_node_geo(inst, curl_fn=exec_curl_in_container, sleep_fn=time.sleep):
-    """Probe a single node; on first timeout wait RETRY_DELAY_SEC and re-probe once in-place."""
+def probe_node_geo(
+    inst,
+    curl_fn=exec_curl_in_container,
+    sleep_fn=time.sleep,
+    geoip_host_fallback=False,
+    host_curl_fn=None,
+    cf_trace_url=None,
+):
+    """Probe a single node; on first timeout wait RETRY_DELAY_SEC and re-probe once in-place.
+
+    When `geoip_host_fallback=True` (explicit opt-in, default OFF) and proxy-routed GeoIP fails
+    with non-core errors (e.g. upstream blocks third-party GeoIP with TLS EOF), measure the exit
+    IPv4 via proxy Cloudflare trace and query GeoIP directly from host with strict IP equality check.
+    """
     res = _single_geo_attempt(inst, curl_fn=curl_fn)
+    retried = False
     if not res["ok"] and res["error_kind"] == "timeout":
         if RETRY_DELAY_SEC > 0:
             sleep_fn(RETRY_DELAY_SEC)
-        res2 = _single_geo_attempt(inst, curl_fn=curl_fn)
-        res2["retried"] = True
-        return res2
-    res["retried"] = False
+        res = _single_geo_attempt(inst, curl_fn=curl_fn)
+        retried = True
+
+    if (
+        not res["ok"]
+        and geoip_host_fallback
+        and res.get("error_kind") not in ("proxy_auth_rejected", "proxy_bridge_down", "proxy_config_error")
+    ):
+        trace = probe_cloudflare_split(inst, "", "", curl_fn=curl_fn, trace_url=cf_trace_url or CF_TRACE_URL)
+        measured_ip = trace.get("cf_ip", "") if trace.get("ok") else ""
+        if is_valid_ipv4(measured_ip):
+            fb = probe_geo_host_fallback(measured_ip, host_curl_fn=host_curl_fn)
+            fb["retried"] = retried
+            fb["used_geoip_host_fallback"] = True
+            return fb
+
+    res["retried"] = retried
     return res
 
 
@@ -610,22 +832,26 @@ def check_doh(inst="", endpoints=None, curl_fn=None, proxy_url="", max_time=CURL
         })
     reachable_count = sum(1 for r in results if r["ok"])
     doh_ok = reachable_count > 0
+    err_summary = dedupe_probe_errors([r["error"] for r in results if not r["ok"] and r.get("error")])
     return {
         "ok": doh_ok,
         "dohReachable": doh_ok,
         "reachableCount": reachable_count,
         "totalCount": len(results),
+        "errorSummary": err_summary,
         "endpoints": results,
     }
 
 
 def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
-                  cf_trace_url=None, ai_trace_url=None, curl_fn=None, sleep_fn=time.sleep):
+                  cf_trace_url=None, ai_trace_url=None, curl_fn=None, sleep_fn=time.sleep,
+                  geoip_host_fallback=False, host_curl_fn=None, now=None):
     """Comprehensive pre-node/pre-signin preflight:
       1. Egress IP & restricted-region Fail-Closed check
       2. Encrypted DNS (DoH) reachability check
       3. General Cloudflare vs Target AI domain /cdn-cgi/trace split-routing consistency check
       4. Exit timezone alignment recommendation
+      5. Rolling 30-day exit IP churn advisory
     """
     if curl_fn is None:
         curl_fn = make_curl_fn(node=inst, proxy_url=proxy_url)
@@ -634,7 +860,14 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
     checks = []
 
     # 1. Egress IP & restricted region check (Fail-Closed)
-    geo_res = probe_node_geo(inst, curl_fn=curl_fn, sleep_fn=sleep_fn)
+    geo_res = probe_node_geo(
+        inst,
+        curl_fn=curl_fn,
+        sleep_fn=sleep_fn,
+        geoip_host_fallback=geoip_host_fallback,
+        host_curl_fn=host_curl_fn,
+        cf_trace_url=cf_trace_url,
+    )
     exit_ip = ""
     country = ""
     asn = ""
@@ -642,11 +875,20 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
     geo_tz = ""
     if not geo_res.get("ok"):
         err_kind = geo_res.get("error_kind") or "country_lookup_failed"
+        err_sum = geo_res.get("error_summary") or ""
+        det = "egress geo lookup failed ({})".format(err_kind)
+        if err_sum and err_sum != err_kind:
+            det += " [{}]".format(err_sum)
         checks.append({
             "id": "egress_geo",
             "status": "FAIL",
-            "detail": "egress geo lookup failed ({})".format(err_kind),
-            "meta": {"error": err_kind, "http_code": geo_res.get("http_code", 0)},
+            "detail": det,
+            "meta": {
+                "error": err_kind,
+                "errorSummary": err_sum,
+                "http_code": geo_res.get("http_code", 0),
+                "geoipHostFallback": bool(geoip_host_fallback),
+            },
         })
     else:
         smp = geo_res["sample"]
@@ -655,19 +897,22 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
         asn = smp.get("asn") or ""
         org = smp.get("org") or ""
         geo_tz = smp.get("timezone") or ""
+        used_fb = bool(smp.get("geoip_host_fallback"))
         if country in restricted:
             checks.append({
                 "id": "egress_geo",
                 "status": "FAIL",
                 "detail": "restricted region detected: {}".format(country),
-                "meta": {"ip": exit_ip, "country": country, "asn": asn, "org": org, "restricted": True},
+                "meta": {"ip": exit_ip, "country": country, "asn": asn, "org": org, "restricted": True, "geoipHostFallback": used_fb},
             })
         else:
             checks.append({
                 "id": "egress_geo",
                 "status": "PASS",
-                "detail": "exit country={} asn={} org={}".format(country, asn or "-", org or "-"),
-                "meta": {"ip": exit_ip, "country": country, "asn": asn, "org": org, "restricted": False},
+                "detail": "exit country={} asn={} org={}{}".format(
+                    country, asn or "-", org or "-", " (via verified host fallback)" if used_fb else ""
+                ),
+                "meta": {"ip": exit_ip, "country": country, "asn": asn, "org": org, "restricted": False, "geoipHostFallback": used_fb},
             })
 
     # 2. DoH encrypted DNS connectivity check (Fail-Closed)
@@ -681,10 +926,13 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
             "meta": doh_res,
         })
     else:
+        doh_err = doh_res.get("errorSummary") or ""
         checks.append({
             "id": "doh",
             "status": "FAIL",
-            "detail": "all {} DoH endpoints unreachable (Fail-Closed)".format(doh_res["totalCount"]),
+            "detail": "all {} DoH endpoints unreachable (Fail-Closed){}".format(
+                doh_res["totalCount"], ": " + doh_err if doh_err else ""
+            ),
             "meta": doh_res,
         })
 
@@ -696,10 +944,19 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
 
     split_detected = False
     split_reasons = []
+    trace_errs = []
     if not cf_trace.get("ok"):
-        split_reasons.append("cf_trace_failed({})".format(cf_trace.get("error", "err")))
+        trace_errs.append(cf_trace.get("error", "err"))
     if not ai_trace.get("ok"):
-        split_reasons.append("ai_trace_failed({})".format(ai_trace.get("error", "err")))
+        trace_errs.append(ai_trace.get("error", "err"))
+    if trace_errs:
+        if len(trace_errs) == 2 and trace_errs[0] == trace_errs[1]:
+            split_reasons.append("trace_failed({})".format(dedupe_probe_errors(trace_errs)))
+        else:
+            if not cf_trace.get("ok"):
+                split_reasons.append("cf_trace_failed({})".format(cf_trace.get("error", "err")))
+            if not ai_trace.get("ok"):
+                split_reasons.append("ai_trace_failed({})".format(ai_trace.get("error", "err")))
 
     cf_ip = cf_trace.get("cf_ip", "")
     ai_ip = ai_trace.get("cf_ip", "")
@@ -767,12 +1024,31 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
         "meta": {"recommendedTz": recommended_tz, "expectedTz": exp_tz, "geoTz": geo_tz},
     })
 
+    # 5. Rolling 30-day exit IP churn advisory (never breaks stable single-IP setups)
+    ip_churn = record_exit_ip_history(target, exit_ip, now=now) if exit_ip else {
+        "window_days": IP_CHURN_WINDOW_DAYS,
+        "distinct_ip_count": 0,
+        "warn_threshold": IP_CHURN_WARN_THRESHOLD,
+        "high_threshold": IP_CHURN_HIGH_THRESHOLD,
+        "level": "ok",
+        "warning": "",
+    }
+    if ip_churn["level"] in ("warn", "high"):
+        checks.append({
+            "id": "ip_churn_30d",
+            "status": "WARN",
+            "detail": "{} distinct exit IPs observed in last {}d ({}) — avoid frequent IP switching".format(
+                ip_churn["distinct_ip_count"], ip_churn["window_days"], ip_churn["level"].upper()
+            ),
+            "meta": ip_churn,
+        })
+
     overall_ok = all(c["status"] != "FAIL" for c in checks)
     return {
         "ok": overall_ok,
         "mode": "preflight",
-        "timestamp": int(time.time()),
-        "checked_at": iso_utc(),
+        "timestamp": int(now if now is not None else time.time()),
+        "checked_at": iso_utc(now),
         "target": target,
         "exitIp": exit_ip,
         "country": country,
@@ -781,6 +1057,7 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
         "recommendedTz": recommended_tz,
         "splitRoutingDetected": split_detected,
         "dohReachable": doh_reachable,
+        "ipChurn30d": ip_churn,
         "checks": checks,
     }
 
@@ -857,11 +1134,18 @@ def format_preflight_text(payload, mask=False):
 
 
 def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
-                  curl_fn=exec_curl_in_container, sleep_fn=time.sleep, now=None):
+                  curl_fn=exec_curl_in_container, sleep_fn=time.sleep, now=None,
+                  geoip_host_fallback=False, host_curl_fn=None):
     """Probe and evaluate one node; returns structured result dict and optional baseline update."""
     inst = norm_instance(inst)
     now = int(now if now is not None else time.time())
-    probe = probe_node_geo(inst, curl_fn=curl_fn, sleep_fn=sleep_fn)
+    probe = probe_node_geo(
+        inst,
+        curl_fn=curl_fn,
+        sleep_fn=sleep_fn,
+        geoip_host_fallback=geoip_host_fallback,
+        host_curl_fn=host_curl_fn,
+    )
 
     if not probe["ok"]:
         kind = probe["error_kind"]
@@ -931,11 +1215,16 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
         status = "unlocked"
 
     split_info = None
-    warning = ""
+    warnings = []
     if check_split:
         split_info = probe_cloudflare_split(inst, sample["ip"], sample["country"], curl_fn=curl_fn)
         if split_info.get("split_routing_detected"):
-            warning = "split_routing_detected"
+            warnings.append("split_routing_detected")
+
+    ip_churn = record_exit_ip_history(inst, sample["ip"], now=now)
+    if ip_churn.get("warning"):
+        warnings.append(ip_churn["warning"])
+    warning = ",".join(warnings)
 
     res = {
         "instance": inst,
@@ -949,6 +1238,7 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
         "mismatches": mismatches,
         "warning": warning,
         "split_check": split_info,
+        "ip_churn_30d": ip_churn,
         "baseline_locked_at": (new_baseline or base or {}).get("locked_at") or "",
     }
     return res, new_baseline
@@ -1016,6 +1306,11 @@ def main(argv=None):
     ap.add_argument("--doh-urls", default="", help="Comma-separated DoH endpoint URLs (overrides defaults/EGRESS_GUARD_DOH_URLS)")
     ap.add_argument("--cf-trace-url", default="", help="Override general Cloudflare /cdn-cgi/trace URL")
     ap.add_argument("--ai-trace-url", default="", help="Override target AI domain /cdn-cgi/trace URL")
+    ap.add_argument(
+        "--geoip-host-fallback",
+        action="store_true",
+        help="Opt-in (default OFF): if upstream proxy blocks third-party GeoIP (e.g. TLS EOF), query host-direct GeoIP for the ALREADY-MEASURED exit IPv4 with strict IP equality verification",
+    )
     ap.add_argument("--node", default="", help="Target a single node (e.g. claude-5)")
     ap.add_argument("--clear-drift", default="", metavar="NODE", help="Clear egress_drift circuit-breaker pause on NODE")
     ap.add_argument("--json", action="store_true", help="Output structured JSON")
@@ -1079,6 +1374,7 @@ def main(argv=None):
             doh_urls=doh_urls,
             cf_trace_url=args.cf_trace_url or None,
             ai_trace_url=args.ai_trace_url or None,
+            geoip_host_fallback=args.geoip_host_fallback,
         )
         save_preflight_summary(res)
         if args.json:
@@ -1123,6 +1419,7 @@ def main(argv=None):
             baseline,
             lock_baseline=args.lock_baseline,
             check_split=args.check_split,
+            geoip_host_fallback=args.geoip_host_fallback,
         )
         results.append(res)
         if new_base:

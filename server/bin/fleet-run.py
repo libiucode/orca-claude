@@ -49,6 +49,7 @@ RUNS_DIR = STATE_DIR / "runs"
 QUOTA_FILE = STATE_DIR / "quota.json"
 QUOTA_LOCK = STATE_DIR / "quota.lock"
 RELAY_HOST_DIR = pathlib.Path(os.environ.get("FLEET_RELAY_HOST_DIR") or "/opt/orca-fleet/git-relay")
+RELAY_MOUNT_DIR = (os.environ.get("RELAY_MOUNT_DIR") or "/git-relay").rstrip("/") or "/git-relay"
 BIN_DIR = pathlib.Path(os.environ.get("FLEET_BIN_DIR") or "/opt/orca-fleet/bin")
 
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -103,6 +104,34 @@ RATE_LIMIT_PATTERNS = [
     r"out\s+of\s+extra\s+usage",
 ]
 _RATE_LIMIT_RE = re.compile("|".join("(?:{})".format(p) for p in RATE_LIMIT_PATTERNS), re.IGNORECASE)
+
+# v2.5 non-retryable fast circuit-breaker patterns (never retry blindly on the same account).
+# Policy note: never spoof or override undocumented internal env vars such as CLAUDE_CODE_ENTRYPOINT.
+ACCOUNT_RESTRICTED_PATTERNS = [
+    r"account\s+is\s+on\s+hold",
+    r"claude\.ai/restricted",
+    r"your\s+account\s+(?:has\s+been\s+|is\s+)restricted",
+    r"account\s+restricted",
+]
+_ACCOUNT_RESTRICTED_RE = re.compile("|".join("(?:{})".format(p) for p in ACCOUNT_RESTRICTED_PATTERNS), re.IGNORECASE)
+
+SIGN_IN_NOT_PERMITTED_PATTERNS = [
+    r"sign_in_not_permitted",
+    r"sign[- ]?in\s+not\s+permitted",
+]
+_SIGN_IN_NOT_PERMITTED_RE = re.compile("|".join("(?:{})".format(p) for p in SIGN_IN_NOT_PERMITTED_PATTERNS), re.IGNORECASE)
+
+BILLING_EXHAUSTED_PATTERNS = [
+    r"credit\s+balance(?:\s+is)?\s+(?:too\s+low|exhausted|zero|depleted|insufficient)",
+    r"\bcredit\s+balance\b",
+    r"insufficient_quota",
+    r"billing[_\s-]+(?:hard[_\s-]+limit|exhausted|disabled|error|required|not[_\s-]+active|limit)",
+    r"\bbilling\b.*(?:exhausted|limit|insufficient|failed|required|disabled)",
+    r"out\s+of\s+credits",
+    r"exceeded\s+your\s+current\s+quota.*billing",
+    r"please\s+(?:add|purchase|upgrade).*?(?:credit|billing)",
+]
+_BILLING_EXHAUSTED_RE = re.compile("|".join("(?:{})".format(p) for p in BILLING_EXHAUSTED_PATTERNS), re.IGNORECASE)
 
 
 class Progress:
@@ -509,6 +538,39 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
             "detail": "ok",
         }
 
+    # 0a. Account restricted / on hold (non-retryable fast circuit breaker, 24h quarantine)
+    if _ACCOUNT_RESTRICTED_RE.search(low):
+        return {
+            "status": "account_restricted",
+            "failover": True,
+            "retryable": False,
+            "cooldown_until": now + 24 * 3600,
+            "cooldown_reason": "account_restricted_manual_review",
+            "detail": (redact_secrets(combined, 300) or "account_restricted"),
+        }
+
+    # 0b. Explicit OAuth / login rejection (`sign_in_not_permitted`, 12h quarantine)
+    if _SIGN_IN_NOT_PERMITTED_RE.search(low):
+        return {
+            "status": "auth_sign_in_not_permitted",
+            "failover": True,
+            "retryable": False,
+            "cooldown_until": now + 12 * 3600,
+            "cooldown_reason": "auth_sign_in_not_permitted",
+            "detail": (redact_secrets(combined, 300) or "auth_sign_in_not_permitted"),
+        }
+
+    # 0c. Billing / credit balance exhaustion (including 429 billing errors — never retry blindly)
+    if _BILLING_EXHAUSTED_RE.search(low):
+        return {
+            "status": "billing_exhausted",
+            "failover": True,
+            "retryable": False,
+            "cooldown_until": now + 6 * 3600,
+            "cooldown_reason": "billing_exhausted_check_credits",
+            "detail": (redact_secrets(combined, 300) or "billing_exhausted"),
+        }
+
     # 1. Rate limit / quota exhaustion (highest priority for failover)
     rate_limit_patterns = RATE_LIMIT_PATTERNS
     is_rate_limit = rl_rejected or (api_status == 429) or any(re.search(p, low) for p in rate_limit_patterns)
@@ -609,6 +671,19 @@ def pick_instance(repo, excludes, prefer, pick_mode=""):
     if p.returncode != 0 or not data.get("ok"):
         return None, data
     return data["selected"], data
+
+
+def is_relay_writable_host():
+    """Detect whether RELAY_HOST_DIR is writable before creating bare repos or writing sync metadata."""
+    try:
+        RELAY_HOST_DIR.mkdir(parents=True, exist_ok=True)
+        probe = RELAY_HOST_DIR / ".orca-relay-write-probe-{}".format(os.getpid())
+        fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        os.close(fd)
+        os.unlink(str(probe))
+        return True, ""
+    except OSError as e:
+        return False, str(e)
 
 
 def init_relay_bare(repo):
@@ -818,6 +893,12 @@ POST_SYNC_SCRIPT = r"""
 set -euo pipefail
 cd "$REPO_PATH" 2>/dev/null || { echo "STATE=NOT_GIT"; exit 0; }
 if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]; then echo "STATE=NOT_GIT"; exit 0; fi
+RELAY_DIR="$(dirname "$RELAY_BARE")"
+if [ ! -w "$RELAY_DIR" ] || ! ( : > "$RELAY_DIR/.orca-write-probe-$$" ) 2>/dev/null; then
+  echo "STATE=READ_ONLY_RELAY"
+  exit 0
+fi
+rm -f "$RELAY_DIR/.orca-write-probe-$$" 2>/dev/null || true
 if [ "$(git remote get-url relay 2>/dev/null || true)" != "$RELAY_BARE" ]; then
   git remote set-url relay "$RELAY_BARE" >/dev/null 2>&1 || git remote add relay "$RELAY_BARE" >/dev/null 2>&1 || true
 fi
@@ -862,6 +943,12 @@ def parse_post_sync(stdout, run_id="", no_latest=False):
     kv = parse_kv_lines(stdout)
     if kv.get("STATE") == "NOT_GIT":
         return None
+    if kv.get("STATE") == "READ_ONLY_RELAY":
+        return {
+            "synced": False,
+            "error": "read_only_relay",
+            "detail": "Relay mount is read-only inside container; skipped push to relay",
+        }
     if kv.get("STATE") != "OK" or not kv.get("FULL_SHA"):
         return {"synced": False, "error": "invalid_sync_json"}
     return {
@@ -886,13 +973,18 @@ def sync_repo_to_relay(inst, repo, repo_path, run_id, quiet=False, no_latest=Fal
     """
     if not repo:
         return None
+    host_writable, ro_err = is_relay_writable_host()
+    if not host_writable:
+        msg = "Relay directory is read-only ({}); skipped post-run push".format(redact_secrets(ro_err, 120))
+        log_err("Post-run relay sync skipped on us-{} [read_only_relay]: {}".format(inst, msg), quiet)
+        return {"synced": False, "error": "read_only_relay", "detail": msg}
     if not (RELAY_HOST_DIR / "{}.git".format(repo)).exists():
         # Rare first-time path: keep original semantics (don't create a relay for a non-git dir).
         if not is_git_repo_in_container(inst, repo_path):
             return None
         init_relay_bare(repo)
     cont = "orca-{}".format(inst)
-    relay_bare_cont = "/git-relay/{}.git".format(repo)
+    relay_bare_cont = "{}/{}.git".format(RELAY_MOUNT_DIR, repo)
 
     p = docker_exec_script(
         cont,
@@ -1025,6 +1117,8 @@ class StreamState:
         self.t_last_event = None
         self.retry_count = 0
         self.last_retry = None
+        self.last_event_was_retry = False
+        self.in_tool_call = False
         self.abort_reason = ""
         self.abort_detail = ""
         self._streamed_in_msg = False
@@ -1077,12 +1171,14 @@ class StreamState:
         if ev_type == "system":
             st = ev.get("subtype")
             if st == "init":
+                self.last_event_was_retry = False
                 self.model_seen = ev.get("model") or self.model_seen
                 self.t_init = now
                 self._cb("on_stage", "cli_init", "", model=self.model_seen or None, init_ms=self._since(now))
             elif st and "retry" in str(st):
                 self._on_api_retry(ev)
         elif ev_type == "rate_limit_event":
+            self.last_event_was_retry = False
             self.last_rate_ev = ev
             rli = ev.get("rate_limit_info")
             entry = self._cb("on_rate", rli)
@@ -1099,6 +1195,7 @@ class StreamState:
                     ),
                 )
         elif ev_type == "stream_event":
+            self.last_event_was_retry = False
             inner = ev.get("event") or {}
             itype = inner.get("type")
             if itype == "content_block_delta":
@@ -1114,11 +1211,13 @@ class StreamState:
             elif itype == "message_start":
                 self._streamed_in_msg = False
         elif ev_type == "assistant":
+            self.last_event_was_retry = False
             self._mark_output()
             msg = ev.get("message") or {}
             if msg.get("model") and msg.get("model") != "<synthetic>":
                 self.model_seen = msg["model"]
             texts = []
+            saw_tool_use = False
             for blk in (msg.get("content") or []):
                 if not isinstance(blk, dict):
                     continue
@@ -1127,10 +1226,13 @@ class StreamState:
                     self.assistant_texts.append(blk["text"])
                     texts.append(blk["text"])
                 elif btype == "tool_use" and blk.get("name"):
+                    saw_tool_use = True
                     desc = describe_tool(blk)
                     self.tools_used.append(desc)
                     self._cb("on_end_text")
                     self._cb("on_stage", "tool", "#{} {}".format(len(self.tools_used), desc))
+            if saw_tool_use:
+                self.in_tool_call = True
             if texts and not self._streamed_in_msg:
                 # No partial deltas seen (flag absent / old CLI): echo the full block once.
                 for t in texts:
@@ -1138,21 +1240,36 @@ class StreamState:
                 self._cb("on_end_text")
             self._streamed_in_msg = False
             joined = "\n".join(texts)
-            synthetic = msg.get("model") == "<synthetic>" or ev.get("error") in ("rate_limit", "overloaded")
-            if joined and (synthetic or ev.get("error")) and _RATE_LIMIT_RE.search(joined):
-                self.request_abort("rate_limit_message", joined[:300])
+            synthetic = msg.get("model") == "<synthetic>" or ev.get("error") in (
+                "rate_limit", "overloaded", "authentication_failed", "billing_error"
+            )
+            if joined and (synthetic or ev.get("error")):
+                if _ACCOUNT_RESTRICTED_RE.search(joined):
+                    self.request_abort("account_restricted", joined[:300])
+                elif _SIGN_IN_NOT_PERMITTED_RE.search(joined):
+                    self.request_abort("auth_sign_in_not_permitted", joined[:300])
+                elif _BILLING_EXHAUSTED_RE.search(joined):
+                    self.request_abort("billing_exhausted", joined[:300])
+                elif _RATE_LIMIT_RE.search(joined):
+                    self.request_abort("rate_limit_message", joined[:300])
         elif ev_type == "user":
+            self.last_event_was_retry = False
             msg = ev.get("message") or {}
             for blk in (msg.get("content") or []):
-                if isinstance(blk, dict) and blk.get("type") == "tool_result" and blk.get("is_error"):
-                    self._cb("on_stage", "tool_error", "#{}".format(len(self.tools_used)))
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    self.in_tool_call = False
+                    if blk.get("is_error"):
+                        self._cb("on_stage", "tool_error", "#{}".format(len(self.tools_used)))
         elif ev_type == "result":
+            self.last_event_was_retry = False
+            self.in_tool_call = False
             self.result_ev = ev
             self._cb("on_end_text")
         return ev
 
     def _on_api_retry(self, ev):
         self.retry_count += 1
+        self.last_event_was_retry = True
         status = ev.get("error_status") or ev.get("status")
         try:
             status = int(status) if status is not None else None
@@ -1165,6 +1282,17 @@ class StreamState:
             n=self.retry_count, status=status, delay_ms=ev.get("retry_delay_ms"),
             max=ev.get("max_retries"), error=err[:80] or None,
         )
+        # v2.5 fast circuit-breakers: never waste retries on restricted/sign-in-rejected/billing-429 errors
+        if err:
+            if _ACCOUNT_RESTRICTED_RE.search(err):
+                self.request_abort("account_restricted", "account is on hold / restricted: {}".format(err[:240]))
+                return
+            if _SIGN_IN_NOT_PERMITTED_RE.search(err):
+                self.request_abort("auth_sign_in_not_permitted", "sign_in_not_permitted: {}".format(err[:240]))
+                return
+            if _BILLING_EXHAUSTED_RE.search(err):
+                self.request_abort("billing_exhausted", "billing_exhausted (status {}): {}".format(status, err[:240]))
+                return
         if self.retry_abort_after <= 0 or self.retry_count < self.retry_abort_after:
             return
         if status in (401, 403):
@@ -1179,7 +1307,15 @@ class StreamState:
 
     def synthesized_stderr(self):
         """Extra diagnostic text fed into classify_outcome so fast-aborts classify correctly."""
-        if self.abort_reason in ("rate_limit_message", "api_retry_exhausted", "no_first_event"):
+        if self.abort_reason in (
+            "rate_limit_message",
+            "api_retry_exhausted",
+            "no_first_event",
+            "account_restricted",
+            "auth_sign_in_not_permitted",
+            "billing_exhausted",
+            "stream_stall_watchdog",
+        ):
             return self.abort_detail
         return ""
 
@@ -1230,7 +1366,9 @@ def kill_attempt(proc, cont, pid_holder):
 
 def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, timeout_sec, quiet=False,
                        progress=None, stream=False, heartbeat_sec=20, abort_grace_sec=3.0,
-                       retry_abort_after=4, first_event_timeout_sec=90, on_rate=None, stop_event=None):
+                       retry_abort_after=4, first_event_timeout_sec=90,
+                       stream_stall_timeout_sec=120, retry_stall_timeout_sec=45,
+                       on_rate=None, stop_event=None):
     """
     Executes native `claude -p --output-format stream-json --verbose` inside orca-<inst>.
     Delivers prompt via stdin (zero shell injection risk). Streams progress live.
@@ -1341,7 +1479,28 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
                 )
                 continue
             ref = state.t_last_event or t_spawn
-            if heartbeat_sec and now - ref >= heartbeat_sec and now - last_beat >= heartbeat_sec:
+            idle_now = now - ref
+            # v2.5 watchdog: catch proxies hanging a 429/retry response body or silent API stream (~200s hang)
+            if state.t_first_event is not None and not state.abort_reason:
+                if retry_stall_timeout_sec and state.last_event_was_retry and idle_now >= retry_stall_timeout_sec:
+                    last_st = (state.last_retry or {}).get("status")
+                    if last_st == 429:
+                        msg = "rate_limit_error: 429 response body stalled silently for {}s (watchdog)".format(int(idle_now))
+                    else:
+                        msg = "gateway timeout: stream stalled silently for {}s after api_retry status={}".format(
+                            int(idle_now), last_st
+                        )
+                    state.request_abort("stream_stall_watchdog", msg)
+                    continue
+                if stream_stall_timeout_sec and (not state.in_tool_call) and idle_now >= stream_stall_timeout_sec:
+                    state.request_abort(
+                        "stream_stall_watchdog",
+                        "gateway timeout: stream stalled silently for {}s waiting on upstream API/proxy".format(
+                            int(idle_now)
+                        ),
+                    )
+                    continue
+            if heartbeat_sec and idle_now >= heartbeat_sec and now - last_beat >= heartbeat_sec:
                 last_beat = now
                 progress.stage(
                     "waiting", "",
@@ -1536,6 +1695,10 @@ def build_arg_parser():
                     help="Abort+fail over after N CLI api_retry events for 429/5xx/529/network (0=off, default 4)")
     ap.add_argument("--first-event-timeout-sec", type=int, default=90,
                     help="Fail over if the CLI emits no stream-json event within N s (0=off, default 90)")
+    ap.add_argument("--stream-stall-timeout-sec", type=int, default=120,
+                    help="Watchdog: abort if upstream API stream stays silent for N s outside tool execution (0=off, default 120)")
+    ap.add_argument("--retry-stall-timeout-sec", type=int, default=45,
+                    help="Watchdog: abort if 429/api_retry response body hangs silently for N s (0=off, default 45)")
     ap.add_argument("--no-latest", action="store_true",
                     help="Push only refs/heads/runs/<run_id> and leave refs/heads/fleet/latest untouched (used by fanout)")
     ap.add_argument("--pick-mode", choices=["interactive", "batch"], default="",
@@ -1719,6 +1882,8 @@ def main(argv=None):
                         abort_grace_sec=args.abort_grace_sec,
                         retry_abort_after=args.retry_abort_after,
                         first_event_timeout_sec=args.first_event_timeout_sec,
+                        stream_stall_timeout_sec=args.stream_stall_timeout_sec,
+                        retry_stall_timeout_sec=args.retry_stall_timeout_sec,
                         on_rate=lambda rli, _i=inst: update_quota_state(_i, rli, touch_last_used=True),
                         stop_event=stop_event,
                     )

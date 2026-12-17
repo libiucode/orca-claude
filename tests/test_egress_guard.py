@@ -371,6 +371,93 @@ class TestEgressGuardV24MockHttp(unittest.TestCase):
         ids = {c["id"]: c["status"] for c in d["checks"]}
         self.assertEqual(ids["doh"], "FAIL")
 
+    def test_v25_geoip_host_fallback_opt_in_and_ip_mismatch_blocked(self):
+        g = load_guard(self.tmp)
+        # Proxy GeoIP fails with TLS EOF, Cloudflare trace returns measured exit IP 198.51.100.55
+        def proxy_curl(inst, url, mt):
+            if "cdn-cgi/trace" in url:
+                return (0, "fl=1\nip=198.51.100.55\nloc=US\ncolo=SJC\n", "", 200)
+            return (35, "", "curl: (35) OpenSSL SSL_connect: unexpected eof while reading", 0)
+
+        host_calls = []
+        def host_curl_matching(_inst, url, mt):
+            host_calls.append(url)
+            return (
+                0,
+                json.dumps({
+                    "status": "success",
+                    "query": "198.51.100.55",
+                    "country": "United States",
+                    "countryCode": "US",
+                    "timezone": "America/Los_Angeles",
+                    "as": "AS64555 Example ISP",
+                    "org": "Example ISP",
+                }),
+                "",
+                200,
+            )
+
+        # 1. Default OFF: never calls host_curl_fn, fails closed with country_lookup_failed
+        r_off = g.probe_node_geo("claude-1", curl_fn=proxy_curl, geoip_host_fallback=False, host_curl_fn=host_curl_matching)
+        self.assertFalse(r_off["ok"])
+        self.assertEqual(r_off["error_kind"], "country_lookup_failed")
+        self.assertEqual(host_calls, [])
+
+        # 2. Opt-in ON with matching measured IPv4 -> PASS
+        r_on = g.probe_node_geo("claude-1", curl_fn=proxy_curl, geoip_host_fallback=True, host_curl_fn=host_curl_matching)
+        self.assertTrue(r_on["ok"])
+        self.assertTrue(r_on["sample"]["geoip_host_fallback"])
+        self.assertEqual(r_on["sample"]["ip"], "198.51.100.55")
+        self.assertEqual(r_on["sample"]["country"], "US")
+        self.assertEqual(len(host_calls), 1)
+        self.assertIn("198.51.100.55", host_calls[0])
+
+        # 3. Opt-in ON with mismatched IP returned by host GeoIP -> Fail-Closed!
+        def host_curl_mismatch(_inst, url, mt):
+            return (
+                0,
+                json.dumps({
+                    "status": "success",
+                    "query": "203.0.113.1",
+                    "country": "United States",
+                    "countryCode": "US",
+                    "as": "AS64599 Wrong Host",
+                }),
+                "",
+                200,
+            )
+
+        r_bad = g.probe_node_geo("claude-1", curl_fn=proxy_curl, geoip_host_fallback=True, host_curl_fn=host_curl_mismatch)
+        self.assertFalse(r_bad["ok"])
+        self.assertEqual(r_bad["error_kind"], "geoip_host_fallback_ip_mismatch")
+
+    def test_v25_error_dedup_proxy_core_vs_config_and_30d_ip_churn(self):
+        g = load_guard(self.tmp)
+        self.assertEqual(g.classify_curl_failure(5, "curl: (5) Could not resolve proxy: badhost", 0), "proxy_config_error")
+        self.assertEqual(g.classify_curl_failure(7, "Failed to connect to 127.0.0.1 port 18080", 0), "proxy_bridge_down")
+        self.assertEqual(g.classify_curl_failure(35, "OpenSSL SSL_connect: unexpected eof", 0), "tls_eof")
+
+        self.assertEqual(g.dedupe_probe_errors(["tls_eof", "tls_eof", "tls_eof"]), "tls_eof (all 3 probes)")
+        self.assertEqual(g.dedupe_probe_errors(["tls_eof", "timeout", "tls_eof"]), "tls_eof (x2), timeout (x1)")
+
+        # 30-day rolling IP churn tiers + pruning old entries
+        t0 = 1790000000
+        c1 = g.record_exit_ip_history("claude-1", "198.51.100.1", now=t0 - 35 * 86400)  # will expire
+        self.assertEqual(c1["level"], "ok")
+        g.record_exit_ip_history("claude-1", "198.51.100.2", now=t0)
+        c2 = g.record_exit_ip_history("claude-1", "198.51.100.3", now=t0 + 60)
+        self.assertEqual(c2["distinct_ip_count"], 2)  # old .1 pruned
+        self.assertEqual(c2["level"], "ok")
+        c3 = g.record_exit_ip_history("claude-1", "198.51.100.4", now=t0 + 120)
+        self.assertEqual(c3["distinct_ip_count"], 3)
+        self.assertEqual(c3["level"], "warn")
+        self.assertIn("ip_churn_warn", c3["warning"])
+        g.record_exit_ip_history("claude-1", "198.51.100.5", now=t0 + 180)
+        c5 = g.record_exit_ip_history("claude-1", "198.51.100.6", now=t0 + 240)
+        self.assertEqual(c5["distinct_ip_count"], 5)
+        self.assertEqual(c5["level"], "high")
+        self.assertIn("ip_churn_high", c5["warning"])
+
 
 if __name__ == "__main__":
     unittest.main()

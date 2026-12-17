@@ -36,7 +36,9 @@ orca-claude doctor
 - [ ] **绝不混用日常浏览器**：不要在已登录大量国内站点、装满无关插件、或登录过其他 Claude 账号的日常浏览器里完成授权；
 - [ ] **绑定同一条固定出口代理**：上号浏览器必须走与该 VPS 节点**完全一致**的固定出口 IP，上号期间不要来回切换代理节点或直连/代理反复横跳；
 - [ ] **关闭多余冲突插件**：暂时停用会篡改 Header、User-Agent、WebRTC 或拦截脚本的浏览器扩展；
-- [ ] **关闭浏览器系统直连回退**：确保浏览器代理设置走远端解析（SOCKS5h / HTTP 代理），不在本地暴露真实 ISP DNS。
+- [ ] **关闭浏览器系统直连回退**：确保浏览器代理设置走远端解析（SOCKS5h / HTTP 代理），不在本地暴露真实 ISP DNS；
+- [ ] **避免画蛇添足的反自动化启动参数（v2.5 实证避坑）**：根据 `Claude-Cage` PR #1799 实证，**不要**在登录浏览器强行叠加 `--disable-blink-features=AutomationControlled`、`--no-first-run`、`--no-default-browser-check`，也**不要**在已是 `en_US` 环境的系统上过度预写/覆写 `Preferences` 或强传 `--lang=en-US`——这些多余的伪装参数反而可能被登录网关直接识别为异常并触发 **`HTTP 403 sign_in_not_permitted`**；
+- [ ] **避开单出口机房/VPS IP 与支付风控（v2.5 实证避坑）**：不要用被高密共享的数据中心/VPS IP 登录或绑定付款卡——单出口 VPS/企业 IP 不仅容易直接触发 `sign_in_not_permitted`（`anthropics/claude-code#103625` / `#103056`），在绑卡或升级订阅时还会触发 Stripe 支付风控预拒（`Claude-Cage` Issue #1812）。请始终使用干净、稳定的住宅/ISP 独立固定出口。
 
 ---
 
@@ -45,10 +47,10 @@ orca-claude doctor
 浏览器发起登录请求时，服务端会同时检查 HTTP `Accept-Language` 请求头与浏览器 `navigator.languages` 列表。
 
 - [ ] **推荐语言设置**：使用标准英文双值/多值语言偏好，例如 **`en-US,en`**（与目标英文区出口一致）；
-- [ ] **务必成对对齐**：在 Chromium / Chrome 独立 Profile 的 `Preferences` 中，确保以下两项**同时成对一致**：
+- [ ] **务必成对对齐（仅在需要切换非英文系统语言时）**：若宿主机系统本身不是英文环境而需要配置独立 Chromium/Chrome Profile，在 `Preferences` 中确保以下两项**成对一致**（若系统本身已是干净 `en_US` 环境，保持浏览器自然默认即可，勿过度覆写 `Preferences` 或强塞 `--lang=en-US`）：
   - `intl.accept_languages`: `"en-US,en"`
   - `intl.selected_languages`: `"en-US,en"`
-- [ ] **禁止单独传入单值启动参数**：**不要**在命令行单独传 `--accept-lang=en-US`！单值语言标签（缺少回退语言 `en`，且与 `intl.selected_languages` 不一致）是极易触发登录页拒绝或风控拦截的常见配置坑；
+- [ ] **禁止单独传入单值启动参数**：**不要**在命令行单独传 `--accept-lang=en-US`，也**不要**强加 `--disable-blink-features=AutomationControlled` / `--no-first-run` / `--no-default-browser-check`；单值语言标签或异常反自动化启动旗标均可能直接触发 `HTTP 403 sign_in_not_permitted`；
 - [ ] **系统/浏览器时区对齐**：如使用独立隔离环境，确保浏览器呈现时区与第 1 步输出的 `recommendedTz` 一致。
 
 ---
@@ -86,8 +88,12 @@ orca-claude run --stream "Reply only OK"
 
 | 现象 / 报错 | 最常见根因 | 排查与修复动作 |
 |---|---|---|
-| 点击登录/回调后直接提示拒绝或无法完成授权 | 单独传了 `--accept-lang=en-US` 或 `intl.accept_languages` 与 `intl.selected_languages` 不一致 | 删除 `--accept-lang=...` 参数，在干净 Profile 中成对设置 `en-US,en` |
+| 邮箱验证或回调直接报 `HTTP 403 sign_in_not_permitted` | (1) 浏览器叠加了 `--disable-blink-features=AutomationControlled` / `--no-first-run` / `--no-default-browser-check` 或在 `en_US` 环境过度覆写 `Preferences`/`--lang=en-US`；(2) 使用了单出口 VPS/机房 IP 或高风险共享出口 | 移除上述启动旗标、改用自然默认干净 Profile；确认出口为纯净住宅/ISP IP 后重跑 `orca-claude egress-check --preflight` |
+| 绑卡/升级订阅被 Stripe 直接拒付 | 出口 IP 属于机房/VPS 段、代理地区与发卡行风控不匹配、或短时间内频繁切换多个出口 IP | 切换至长期稳定的住宅/ISP 固定出口并避免 30 天内高频换 IP（观察 `egress-guard` 的 30 天 `ip_churn_30d` 告警） |
+| 提示 `account is on hold` / `claude.ai/restricted` | 账号已被上游人工/风控受限（非重试类错误） | 切勿反复重试；`fleet-run.py` 会自动熔断隔离该节点（24h 冷却），请账号持有人亲自通过官方支持渠道申诉核查 |
+| 点击登录/回调后直接提示拒绝或无法完成授权 | 单独传了 `--accept-lang=en-US` 或 `intl.accept_languages` 与 `intl.selected_languages` 不一致 | 删除 `--accept-lang=...` 参数，在干净 Profile 中成对设置 `en-US,en`（若本机已为 `en_US` 则保持自然默认） |
 | 刚登录就报地区不可用 / `unsupported region` | 代理上游按 SNI/域名把 AI 流量分流到了受限地区，或代理出口本身在受限地区 | 运行 `orca-claude egress-check --preflight`，检查 `splitRoutingDetected` 与 `egress_geo`，更换纯净支持地区固定出口 |
+| 代理屏蔽了第三方 GeoIP（`tls_eof`）导致 `--preflight` 误判 | 上游代理阻断了 `ip-api.com` / `ipinfo.io` 的 TLS 握手 | 可显式追加 `--geoip-host-fallback`（默认关闭）：宿主机仅对**已通过代理测得的出口 IPv4** 直连查归属地，并强校验返回 IP 与实测出口 IP 完全一致（失配即 Fail-Closed） |
 | 页面一直转圈或登录回调超时 | DoH 不可达、DNS 泄露或代理不稳定 | 运行 `orca-claude egress-check --check-doh`，确认 `1.1.1.1` / `8.8.8.8` / `9.9.9.9` DoH 至少有一个可达，并在 Mihomo 中启用 `respect-rules: true` |
 | 浏览器授权成功，但终端 `claude` 提示未登录或立即掉线 | 浏览器走的出口与 VPS 节点出口不同，或时间/时区偏差过大 | 核对浏览器出口 IP 与节点 `exitIp` 一致；对齐容器 `TZ` 为 `recommendedTz` |
 | Docker 多账号模式下某节点被跳过无法调度 | 出口发生漂移触发了 `egress_drift` 熔断锁 | 运行 `orca-claude egress-check` 查看漂移详情，确认代理恢复后执行 `--clear-drift <node>` 或 `--lock-baseline` |

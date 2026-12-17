@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 BIN_DIR = os.environ.get("FLEET_BIN_DIR") or "/opt/orca-fleet/bin"
 RELAY_HOST_DIR = os.environ.get("FLEET_RELAY_HOST_DIR") or "/opt/orca-fleet/git-relay"
+RELAY_MOUNT_DIR = os.environ.get("RELAY_MOUNT_DIR") or "/git-relay"
 
 _REDACT_RULES = [
     (re.compile(r"\b((?:https?|socks5h?|socks4a?|ftp|ssh|wss?)://)[^\s/@:\"'`]+:[^\s/@\"'`]+@", re.I), r"\1<REDACTED>@"),
@@ -58,6 +59,29 @@ def run(cmd, input_text=None, check=True):
     return p
 
 
+def check_relay_writable_host(path):
+    """Probe whether host relay directory is writable (detects read-only mounts/perms cleanly)."""
+    try:
+        if not os.path.isdir(path):
+            os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".orca-relay-write-probe-{}".format(os.getpid()))
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        os.close(fd)
+        os.unlink(probe)
+        return True, ""
+    except OSError as e:
+        return False, str(e)
+
+
+def emit_read_only_relay_error(json_mode, detail):
+    msg = "Relay mount is read-only ({}); cannot push WIP snapshot or write handoff brief.".format(detail or "ro")
+    if json_mode:
+        print(json.dumps({"ok": False, "error": "read_only_relay", "detail": msg}, indent=2, ensure_ascii=False))
+    else:
+        sys.stderr.write("ERROR [read_only_relay]: {}\n".format(msg))
+    raise SystemExit(2)
+
+
 def write_brief_secure(path, text, uid=1001, gid=1001, mode=0o640):
     """Symlink-safe exclusive create in /git-relay (O_CREAT|O_EXCL|O_NOFOLLOW + fd fchmod/fchown + fsync)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
@@ -98,6 +122,12 @@ def b64d(s):
 
 SNAP_SCRIPT = r"""
 set -euo pipefail
+RELAY_DIR="$(dirname "$RELAY_BARE")"
+if [ ! -w "$RELAY_DIR" ] || ! ( : > "$RELAY_DIR/.orca-write-probe-$$" ) 2>/dev/null; then
+  echo "READ_ONLY_RELAY=1"
+  exit 0
+fi
+rm -f "$RELAY_DIR/.orca-write-probe-$$" 2>/dev/null || true
 cd "$REPO_PATH"
 git rev-parse --is-inside-work-tree >/dev/null
 ORIG_BRANCH=$(git rev-parse --abbrev-ref HEAD)
@@ -173,18 +203,31 @@ def main(argv=None):
     repo_path = args.worktree_path.strip() or f"/home/coder/workspaces/{repo}"
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     wip_branch = f"wip/handoff-{ts}"
-    relay_bare = f"/git-relay/{repo}.git"
-    handoff_md = f"/git-relay/handoff-{repo}-{ts}.md"
+    relay_mount = RELAY_MOUNT_DIR.rstrip("/") or "/git-relay"
+    relay_bare = f"{relay_mount}/{repo}.git"
+    handoff_md = f"{relay_mount}/handoff-{repo}-{ts}.md"
     if args.note_stdin:
         args.note = sys.stdin.read()[:4000]
     raw_note = args.note.strip() or "Continue the in-progress task from this WIP branch, run tests, and prepare clean commits."
     note = sanitize_brief_text(raw_note)
 
+    # 0. Pre-check relay writability on host before attempting git init / push / brief write
+    writable, ro_detail = check_relay_writable_host(RELAY_HOST_DIR)
+    if not writable:
+        emit_read_only_relay_error(args.json_mode, ro_detail)
+
     # 1. Ensure bare relay repo exists (code only)
     if not os.path.isdir(f"{RELAY_HOST_DIR}/{repo}.git"):
-        run(["docker", "exec", "-u", "coder", from_cont, "git", "init", "--bare", "-b", "main", relay_bare])
+        p_init = run(["docker", "exec", "-u", "coder", from_cont, "bash", "-c",
+                      'D="$(dirname "$1")"; if [ ! -w "$D" ] || ! ( : > "$D/.orca-init-probe-$$" ) 2>/dev/null; then echo READ_ONLY_RELAY; exit 42; fi; rm -f "$D/.orca-init-probe-$$" 2>/dev/null || true; git init --bare -b main "$1"',
+                      "--", relay_bare], check=False)
+        if p_init.returncode == 42 or "READ_ONLY_RELAY" in (p_init.stdout or ""):
+            emit_read_only_relay_error(args.json_mode, f"container {from_cont}:{relay_mount} is mounted read-only")
+        if p_init.returncode != 0:
+            err_tail = redact_secrets((p_init.stderr or "").strip()[-300:])
+            raise RuntimeError("Command failed ({}): docker exec ...\nstderr: {}".format(p_init.returncode, err_tail))
 
-    # 2. Snapshot source repo onto isolated WIP branch & push to /git-relay (single exec, single push)
+    # 2. Snapshot source repo onto isolated WIP branch & push to relay (single exec, single push)
     t = time.time()
     p = run([
         "docker", "exec", "-i", "-u", "coder",
@@ -197,6 +240,8 @@ def main(argv=None):
     ], input_text=SNAP_SCRIPT)
     timings["snapshot"] = int((time.time() - t) * 1000)
     kv = parse_kv(p.stdout)
+    if kv.get("READ_ONLY_RELAY") == "1":
+        emit_read_only_relay_error(args.json_mode, f"container {from_cont}:{relay_mount} is mounted read-only")
     if not kv.get("WIP_SHA"):
         raise RuntimeError(f"snapshot produced no metadata: {p.stdout[-300:]}")
     meta = {

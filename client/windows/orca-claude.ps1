@@ -24,7 +24,7 @@ $ConfigFile  = if ($env:ORCA_CLAUDE_CONFIG) { $env:ORCA_CLAUDE_CONFIG } else { J
 $JournalDir  = Join-Path $env:USERPROFILE ".orca-claude"
 $JournalFile = Join-Path $JournalDir "journal.tsv"
 
-$script:OrcaClaudeVersion   = "2.4.0"
+$script:OrcaClaudeVersion   = "2.5.0"
 $script:OrcaFleetMode       = if ($env:ORCA_FLEET_MODE) { $env:ORCA_FLEET_MODE } else { "docker-fleet" }
 $script:OrcaFleetHost       = $env:ORCA_FLEET_HOST
 $script:OrcaFleetSshKey     = Join-Path $ConfigDir "id_ed25519"
@@ -65,7 +65,7 @@ Daily commands (Native Windows PowerShell, Zero WSL):
   doctor [--json]                            Run end-to-end health & delivery acceptance checklist
                                              ([PASS]/[WARN]/[FAIL]/[SKIP] for config/ACL, SSH, tunnels,
                                              remote runtime, Orca pairing, UsageHub, and egress preflight)
-  egress-check [--preflight] [--check-doh] [--lock-baseline] [--check-split] [--node <claude-N>] [--json] [--mask-ip]
+  egress-check [--preflight] [--check-doh] [--geoip-host-fallback] [--lock-baseline] [--check-split] [--node <claude-N>] [--json] [--mask-ip]
                                              Run pre-node/pre-signin preflight (geo+DoH+SNI split-routing+TZ) or baseline guard
   board [--json]                             One screen: tunnels + status + recent runs + journal
   pick [--repo <name>] [--mode interactive|batch] [--prefer <x>] [--exclude <x>] [--json]
