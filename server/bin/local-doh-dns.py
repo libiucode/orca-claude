@@ -1,38 +1,42 @@
 #!/usr/bin/env python3
 """
-local-doh-dns.py — Zero-dependency local proxy-aware DoH/DNS stub for isolated containers.
+local-doh-dns.py — Zero-dependency local proxy-aware DoH/DNS stub for isolated containers (v2.8).
 
 Listens strictly on 127.0.0.1:53 (UDP + TCP) using Python 3.8+ standard library only:
-  1. Single-label hostnames (e.g. `mihomo`) and local/internal domains (`.internal`,
-     `.local`, `.localdomain`, `.lan`, `.home.arpa`, private reverse lookups) are
-     forwarded to the original Docker embedded resolver (backed up in
-     `/etc/resolv.conf.docker`, fallback `127.0.0.11:53`).
+  1. `localhost` A queries are answered directly as `127.0.0.1` (RFC 6761) for fast loopback
+     liveness without external traffic. Single-label hostnames (e.g. `mihomo`), authorized
+     internal suffixes aligned with `NO_PROXY` (`.internal`, `.local`), and private reverse
+     lookups are forwarded to the original Docker embedded resolver (`/etc/resolv.conf.docker`,
+     fallback `127.0.0.11:53`).
   2. External public FQDNs are resolved via RFC 8484 DNS-over-HTTPS (`POST` with
-     `application/dns-message`, `Connection: close`) strictly through the container's
-     local HTTP proxy bridge (`http://127.0.0.1:18080`) to numeric-IP DoH upstreams
-     (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`) with a bounded TTL in-memory cache.
-  3. Under IPv6-disabled containers (`--disable-aaaa`, enabled by default), `AAAA`
-     queries immediately return a clean `NOERROR` empty answer so clients never stall;
-     similarly `--disable-type65` (enabled by default) suppresses Type 65 (`HTTPS`/`SVCB`)
-     records to avoid QUIC/IPv6/ECH hints conflicting with the IPv4 TCP proxy chain.
-  4. Fast 2.5s per-hop DoH failover fits within glibc's 5s UDP timeout window, validates
-     RFC 1035 RCODE (`SERVFAIL`/`REFUSED`/`FORMERR` immediately fail over without caching),
-     re-probes the primary upstream every 300s, and optionally publishes a sanitized
-     sequence-ordered health status file (`--status-file`).
-  5. Never sends raw UDP/TCP port-53 packets to any public IP (preserves ORCA-KILLSWITCH).
+     `application/dns-message`, `Connection: close`) strictly through the container's local HTTP
+     proxy bridge (`http://127.0.0.1:18080`) to numeric-IP DoH upstreams (`1.1.1.1`, `8.8.8.8`,
+     `9.9.9.9`) with a bounded, decrementing-TTL, query-flag-aware LRU cache (TTL=0 never cached).
+  3. Validates HTTP `Content-Type: application/dns-message`, RFC 1035 QR=1, TXID, Question
+     section `(qname, qtype, qclass)` match, and RCODE (`SERVFAIL`/`REFUSED`/`FORMERR` fail over
+     immediately without caching), bounded by a per-request total budget (default 6.0s) and
+     per-hop timeout (default 2.5s), with 300s primary re-probing.
+  4. Pre-starts a fixed pool of worker threads (`--max-workers`, default 16) backed by a truly
+     bounded `queue.Queue(maxsize=max_inflight)` (default 48) before binding sockets or writing
+     the ready file; refuses startup cleanly if any worker thread fails to start.
+  5. Under IPv6-disabled containers (`--disable-aaaa`, `--disable-type65`), `AAAA` and Type 65
+     (`HTTPS`/`SVCB`) queries immediately return clean `NOERROR` empty answers.
+  6. Never sends raw UDP/TCP port-53 packets to any public IP (preserves ORCA-KILLSWITCH).
 """
 
 import argparse
 import base64
 from collections import OrderedDict
-import concurrent.futures
+import ctypes
 import http.client
 import ipaddress
 import json
 import logging
 import logging.handlers
 import os
+import queue
 import re
+import resource
 import signal
 import socket
 import socketserver
@@ -51,6 +55,7 @@ DEFAULT_PROXY = "http://127.0.0.1:18080"
 DEFAULT_DOCKER_DNS = "127.0.0.11:53"
 DEFAULT_DOCKER_RESOLV = "/etc/resolv.conf.docker"
 DEFAULT_TIMEOUT = 2.5
+DEFAULT_TOTAL_BUDGET = 6.0
 DEFAULT_PRIMARY_RETRY_SEC = 300.0
 DEFAULT_MAX_WORKERS = 16
 DEFAULT_MAX_QUEUE = 32
@@ -73,14 +78,49 @@ RCODE_NXDOMAIN = 3
 RCODE_REFUSED = 5
 FAILOVER_RCODES = frozenset((RCODE_FORMERR, RCODE_SERVFAIL, RCODE_REFUSED))
 
-INTERNAL_SUFFIXES = (
+# Aligned strictly with NO_PROXY="127.0.0.1,localhost,::1,mihomo,.internal,.local" (v2.8 / P2-07).
+DEFAULT_INTERNAL_SUFFIXES = (
     ".internal",
     ".local",
-    ".localdomain",
-    ".lan",
-    ".home.arpa",
-    ".docker",
 )
+INTERNAL_SUFFIXES = DEFAULT_INTERNAL_SUFFIXES
+
+
+def harden_core_dumps(disable_dumpable=True):
+    """Best-effort RLIMIT_CORE=0 and Linux PR_SET_DUMPABLE=0 (opt-out via ORCA_ALLOW_CORE_DUMP=1)."""
+    if os.environ.get("ORCA_ALLOW_CORE_DUMP") == "1":
+        return False
+    applied = False
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        applied = True
+    except (ValueError, OSError):
+        pass
+    if disable_dumpable and sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL(None)
+            # PR_SET_DUMPABLE = 4
+            if libc.prctl(4, 0, 0, 0, 0) == 0:
+                applied = True
+        except Exception:
+            pass
+    return applied
+
+
+def parse_internal_suffixes(spec):
+    """Parse comma-separated internal suffix list into normalized leading-dot lowercase tuple."""
+    if not spec:
+        return DEFAULT_INTERNAL_SUFFIXES
+    out = []
+    for raw in str(spec).split(","):
+        s = raw.strip().lower().rstrip(".")
+        if not s:
+            continue
+        if not s.startswith("."):
+            s = "." + s
+        if s not in out:
+            out.append(s)
+    return tuple(out) if out else DEFAULT_INTERNAL_SUFFIXES
 
 
 def is_local_or_private_ip(host):
@@ -130,14 +170,15 @@ def detect_docker_dns(resolv_path=DEFAULT_DOCKER_RESOLV, fallback=DEFAULT_DOCKER
     return fb_host, fb_port
 
 
-def is_internal_domain(qname):
-    """True for single-label names (e.g. `mihomo`), `.internal`/`.local*`, and private reverse PTR."""
+def is_internal_domain(qname, internal_suffixes=None):
+    """True for single-label names (e.g. `mihomo`), authorized internal suffixes, and private PTR."""
     name = str(qname or "").strip().rstrip(".").lower()
     if not name:
         return False
     if "." not in name:
         return True
-    for sfx in INTERNAL_SUFFIXES:
+    suffixes = INTERNAL_SUFFIXES if internal_suffixes is None else internal_suffixes
+    for sfx in suffixes:
         if name.endswith(sfx):
             return True
     if name.endswith(".in-addr.arpa"):
@@ -191,15 +232,52 @@ def _decode_dns_name(packet, offset):
     return ".".join(labels).lower(), next_offset
 
 
+def _extract_edns_do_bit(packet, q_end, qdcount, ancount, nscount, arcount):
+    """Inspect Additional section OPT RR (type 41) for DNSSEC OK (DO) bit."""
+    if arcount <= 0:
+        return 0
+    pos = q_end
+    n = len(packet)
+    for _ in range(max(0, qdcount - 1)):
+        name, pos = _decode_dns_name(packet, pos)
+        if name is None or pos + 4 > n:
+            return 0
+        pos += 4
+    for _ in range(ancount + nscount):
+        name, pos = _decode_dns_name(packet, pos)
+        if name is None or pos + 10 > n:
+            return 0
+        _rtype, _rclass, _rttl, rdlen = struct.unpack("!HHIH", packet[pos : pos + 10])
+        pos += 10 + rdlen
+        if pos > n:
+            return 0
+    for _ in range(arcount):
+        name, pos = _decode_dns_name(packet, pos)
+        if name is None or pos + 10 > n:
+            return 0
+        rtype, _rclass, rttl, rdlen = struct.unpack("!HHIH", packet[pos : pos + 10])
+        pos += 10 + rdlen
+        if pos > n:
+            return 0
+        if rtype == QTYPE_OPT:
+            return 1 if (rttl & 0x8000) else 0
+    return 0
+
+
 def parse_dns_question(packet):
-    """Parse DNS header and first question. Returns dict or None on malformed packet."""
+    """Parse DNS header, query flags (RD/CD/DO), and first question. Returns dict or None."""
     if not packet or len(packet) < 12:
         return None
     txid, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", packet[:12])
+    rd = 1 if (flags & 0x0100) else 0
+    cd = 1 if (flags & 0x0010) else 0
     if qdcount < 1:
         return {
             "txid": txid,
             "flags": flags,
+            "rd": rd,
+            "cd": cd,
+            "do": 0,
             "qdcount": qdcount,
             "qname": "",
             "qtype": 0,
@@ -211,22 +289,28 @@ def parse_dns_question(packet):
     if qname is None or pos + 4 > len(packet):
         return None
     qtype, qclass = struct.unpack("!HH", packet[pos : pos + 4])
+    q_end = pos + 4
+    do_bit = _extract_edns_do_bit(packet, q_end, qdcount, ancount, nscount, arcount)
     return {
         "txid": txid,
         "flags": flags,
+        "rd": rd,
+        "cd": cd,
+        "do": do_bit,
         "qdcount": qdcount,
         "qname": qname,
         "qtype": qtype,
         "qclass": qclass,
-        "q_end": pos + 4,
+        "q_end": q_end,
         "arcount": arcount,
     }
 
 
-def build_dns_query(qname, qtype=QTYPE_A, qclass=1, txid=0x1234, rd=True):
-    """Build a minimal standard RFC 1035 DNS query wire packet."""
-    flags = 0x0100 if rd else 0x0000
-    header = struct.pack("!HHHHHH", txid & 0xFFFF, flags, 1, 0, 0, 0)
+def build_dns_query(qname, qtype=QTYPE_A, qclass=1, txid=0x1234, rd=True, cd=False, do=False):
+    """Build a minimal standard RFC 1035 DNS query wire packet (optional RD/CD/EDNS DO flags)."""
+    flags = (0x0100 if rd else 0x0000) | (0x0010 if cd else 0x0000)
+    arcount = 1 if do else 0
+    header = struct.pack("!HHHHHH", txid & 0xFFFF, flags, 1, 0, 0, arcount)
     parts = []
     clean = str(qname or "").strip().strip(".")
     if clean:
@@ -235,6 +319,9 @@ def build_dns_query(qname, qtype=QTYPE_A, qclass=1, txid=0x1234, rd=True):
             parts.append(struct.pack("!B", len(b)) + b)
     parts.append(b"\x00")
     parts.append(struct.pack("!HH", qtype, qclass))
+    if do:
+        # EDNS0 OPT RR: root name (0x00), TYPE=41, UDP payload=1232, extTTL with DO=0x8000, RDLEN=0
+        parts.append(b"\x00" + struct.pack("!HHIH", QTYPE_OPT, 1232, 0x00008000, 0))
     return header + b"".join(parts)
 
 
@@ -251,6 +338,18 @@ def build_empty_response(packet, q_end, rcode=RCODE_NOERROR):
     return struct.pack("!HHHHHH", txid, resp_flags, 0, 0, 0, 0)
 
 
+def build_localhost_a_response(packet, q_end, ttl=60):
+    """Synthesize a direct 127.0.0.1 A response for `localhost` (RFC 6761)."""
+    if len(packet) < 12 or q_end < 12 or q_end > len(packet):
+        return b""
+    txid, req_flags, _qd = struct.unpack("!HHH", packet[:6])
+    rd = req_flags & 0x0100
+    resp_flags = 0x8180 | rd
+    hdr = struct.pack("!HHHHHH", txid, resp_flags, 1, 1, 0, 0)
+    ans = struct.pack("!HHHIH", 0xC00C, QTYPE_A, 1, int(ttl), 4) + socket.inet_aton("127.0.0.1")
+    return hdr + packet[12:q_end] + ans
+
+
 def patch_txid(response, txid):
     if not response or len(response) < 12:
         return response
@@ -258,75 +357,158 @@ def patch_txid(response, txid):
 
 
 def validate_doh_response(wire_req, response):
-    """Validate RFC 1035 DNS header (length >= 12, matching TXID) and extract RCODE (byte 3 low 4 bits)."""
+    """
+    Validate RFC 1035 DNS response:
+      - length >= 12 bytes
+      - matching TXID
+      - QR bit == 1 (response, not query or garbage text)
+      - Question section `(qname, qtype, qclass)` matches the outgoing query
+    Returns (is_valid, rcode_or_None).
+    """
     if not response or not isinstance(response, (bytes, bytearray)) or len(response) < 12:
         return False, None
-    if not wire_req or len(wire_req) < 2 or response[:2] != wire_req[:2]:
+    if not wire_req or len(wire_req) < 12 or response[:2] != wire_req[:2]:
         return False, None
+    # QR bit (bit 7 of byte 2) must be 1 for DNS responses
+    if (response[2] & 0x80) == 0:
+        return False, None
+    req_q = parse_dns_question(wire_req)
+    resp_q = parse_dns_question(response)
+    if req_q is not None and req_q["qdcount"] >= 1:
+        if resp_q is None or resp_q["qdcount"] < 1:
+            return False, None
+        if (resp_q["qname"], resp_q["qtype"], resp_q["qclass"]) != (
+            req_q["qname"],
+            req_q["qtype"],
+            req_q["qclass"],
+        ):
+            return False, None
     rcode = response[3] & 0x0F
     return True, rcode
 
 
-def extract_min_ttl(response, min_ttl=10, max_ttl=300, neg_ttl=15):
-    """Extract minimum RR TTL from a DNS response wire packet (bounds-checked)."""
+def extract_rr_ttl_offsets(response):
+    """
+    Walk Answer/Authority/Additional sections of a DNS wire response and return a list of
+    `(section_index, ttl_byte_offset, original_ttl)` for every non-OPT resource record.
+    Returns None if header/question parsing fails.
+    """
     if not response or len(response) < 12:
-        return neg_ttl
-    _, flags, qdcount, ancount, nscount, _ = struct.unpack("!HHHHHH", response[:12])
-    rcode = flags & 0x0F
+        return None
+    _, _flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", response[:12])
     pos = 12
     n = len(response)
     for _ in range(qdcount):
         name, pos = _decode_dns_name(response, pos)
         if name is None or pos + 4 > n:
-            return neg_ttl
+            return None
         pos += 4
-    rr_count = ancount if ancount > 0 else nscount
-    found = None
-    for _ in range(rr_count):
-        name, pos = _decode_dns_name(response, pos)
-        if name is None or pos + 10 > n:
-            break
-        rtype, _rclass, rttl, rdlength = struct.unpack("!HHIH", response[pos : pos + 10])
-        pos += 10 + rdlength
-        if pos > n:
-            break
-        if rtype == QTYPE_OPT:
-            continue
-        found = rttl if found is None else min(found, rttl)
-    if found is None:
-        return neg_ttl
-    if rcode != RCODE_NOERROR:
-        return max(5, min(neg_ttl, found))
-    return max(min_ttl, min(max_ttl, found))
+    entries = []
+    for sec_idx, count in ((0, ancount), (1, nscount), (2, arcount)):
+        for _ in range(count):
+            name, pos = _decode_dns_name(response, pos)
+            if name is None or pos + 10 > n:
+                return entries
+            rtype, _rclass, rttl, rdlength = struct.unpack("!HHIH", response[pos : pos + 10])
+            ttl_offset = pos + 4
+            next_pos = pos + 10 + rdlength
+            if next_pos > n:
+                return entries
+            if rtype != QTYPE_OPT:
+                entries.append((sec_idx, ttl_offset, rttl))
+            pos = next_pos
+    return entries
+
+
+def extract_min_ttl(response, max_ttl=300, neg_ttl=15):
+    """
+    Extract effective cache TTL from a DNS response wire packet (RFC 1035 compliant):
+      - Zero TTL in valid answers returns 0 (caller MUST NOT cache).
+      - Positive answer TTL is clamped to [1, max_ttl] (never inflated to 10).
+      - Empty NOERROR / NXDOMAIN uses Authority SOA TTL capped at neg_ttl (0 -> 0), or neg_ttl.
+      - Malformed or non-cacheable RCODEs return 0.
+    """
+    if not response or len(response) < 12:
+        return 0
+    _, flags, _qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", response[:12])
+    rcode = flags & 0x0F
+    rrs = extract_rr_ttl_offsets(response)
+    if rrs is None:
+        return 0
+
+    ans_ttls = [rttl for sec, _off, rttl in rrs if sec == 0]
+    auth_ttls = [rttl for sec, _off, rttl in rrs if sec == 1]
+
+    if rcode == RCODE_NOERROR:
+        if ancount > 0:
+            if not ans_ttls:
+                return 0
+            min_ans = min(ans_ttls)
+            if min_ans <= 0:
+                return 0
+            return max(1, min(int(max_ttl), int(min_ans)))
+        # NODATA (NOERROR with 0 answers)
+        if auth_ttls:
+            min_auth = min(auth_ttls)
+            if min_auth <= 0:
+                return 0
+            return max(1, min(int(neg_ttl), int(min_auth)))
+        return int(neg_ttl)
+
+    if rcode == RCODE_NXDOMAIN:
+        if auth_ttls:
+            min_auth = min(auth_ttls)
+            if min_auth <= 0:
+                return 0
+            return max(1, min(int(neg_ttl), int(min_auth)))
+        return int(neg_ttl)
+
+    return 0
 
 
 class TTLCache:
-    """Thread-safe bounded LRU+TTL cache for DNS wire responses."""
+    """Thread-safe bounded LRU+TTL cache that decrements wire RR TTLs on every cache hit."""
 
-    def __init__(self, max_entries=1024):
+    def __init__(self, max_entries=1024, clock_fn=time.monotonic):
         self.max_entries = max(16, int(max_entries))
+        self._clock = clock_fn
         self._lock = threading.Lock()
         self._store = OrderedDict()
 
-    def get(self, key):
-        now = time.monotonic()
+    def get(self, key, txid=None):
+        now = self._clock()
         with self._lock:
             item = self._store.get(key)
             if item is None:
                 return None
-            payload, expires_at = item
-            if now >= expires_at:
+            payload, inserted_at, orig_ttl, ttl_offsets = item
+            elapsed_f = max(0.0, now - inserted_at)
+            if elapsed_f >= orig_ttl:
                 self._store.pop(key, None)
                 return None
             self._store.move_to_end(key)
-            return payload
 
-    def put(self, key, payload, ttl_sec):
-        if ttl_sec <= 0:
+        elapsed = int(elapsed_f)
+        out = bytearray(payload)
+        if txid is not None and len(out) >= 12:
+            struct.pack_into("!H", out, 0, txid & 0xFFFF)
+        for off, orig_rr_ttl in ttl_offsets:
+            if off + 4 <= len(out):
+                rem = max(1, int(orig_rr_ttl) - elapsed) if orig_rr_ttl > 0 else 0
+                struct.pack_into("!I", out, off, rem)
+        return bytes(out)
+
+    def put(self, key, payload, ttl_sec, ttl_offsets=None):
+        if ttl_sec is None or ttl_sec <= 0:
             return
-        expires_at = time.monotonic() + float(ttl_sec)
+        if ttl_offsets is None:
+            parsed = extract_rr_ttl_offsets(payload)
+            ttl_offsets = tuple((off, orig) for _sec, off, orig in (parsed or ()))
+        else:
+            ttl_offsets = tuple(ttl_offsets)
+        inserted_at = self._clock()
         with self._lock:
-            self._store[key] = (payload, expires_at)
+            self._store[key] = (bytes(payload), inserted_at, float(ttl_sec), ttl_offsets)
             self._store.move_to_end(key)
             while len(self._store) > self.max_entries:
                 self._store.popitem(last=False)
@@ -361,7 +543,7 @@ class _SecureRotatingFileHandler(logging.handlers.RotatingFileHandler):
                     except OSError:
                         pass
         except PermissionError:
-            # Parent directory (e.g. /var/log under unprivileged _proxy) may not permit rename().
+            # Parent directory (e.g. legacy /var/log under _proxy) may not permit rename().
             # Truncate in-place so log size remains strictly bounded without crashing.
             if self.stream:
                 try:
@@ -410,9 +592,11 @@ class ProxyAwareDoHResolver:
         disable_aaaa=True,
         disable_type65=True,
         timeout=DEFAULT_TIMEOUT,
+        total_budget=DEFAULT_TOTAL_BUDGET,
         primary_retry_sec=DEFAULT_PRIMARY_RETRY_SEC,
         cache_max=1024,
         status_file="",
+        internal_suffixes=None,
         verbose=False,
         logger=None,
         clock_fn=time.monotonic,
@@ -436,12 +620,14 @@ class ProxyAwareDoHResolver:
         self.disable_aaaa = bool(disable_aaaa)
         self.disable_type65 = bool(disable_type65)
         self.timeout = max(0.1, float(timeout))
+        self.total_budget = max(self.timeout, float(total_budget))
         self.primary_retry_sec = max(0.0, float(primary_retry_sec))
         self.status_file = str(status_file or "").strip()
+        self.internal_suffixes = INTERNAL_SUFFIXES if internal_suffixes is None else tuple(internal_suffixes)
         self.verbose = bool(verbose)
         self.logger = logger
         self._clock = clock_fn
-        self.cache = TTLCache(max_entries=cache_max)
+        self.cache = TTLCache(max_entries=cache_max, clock_fn=clock_fn)
         self.ssl_ctx = ssl.create_default_context()
         self._pref_lock = threading.Lock()
         self._preferred_idx = 0
@@ -477,7 +663,6 @@ class ProxyAwareDoHResolver:
             os.replace(tmp_path, self.status_file)
             tmp_path = None
         except PermissionError:
-            # Parent dir (e.g. /var/log under _proxy) may forbid temp file creation; fall back to in-place update.
             try:
                 wfd = os.open(self.status_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
                 try:
@@ -586,7 +771,7 @@ class ProxyAwareDoHResolver:
             finally:
                 sock.close()
 
-    def _query_doh_single(self, doh_url, wire_query):
+    def _query_doh_single(self, doh_url, wire_query, timeout=None):
         u = urlsplit(doh_url)
         scheme = (u.scheme or "https").lower()
         target_host = u.hostname
@@ -608,13 +793,14 @@ class ProxyAwareDoHResolver:
             "Connection": "close",
             "Content-Length": str(len(wire_query)),
         }
+        req_timeout = self.timeout if timeout is None else max(0.05, float(timeout))
         conn = None
         try:
             if scheme == "https":
                 conn = http.client.HTTPSConnection(
                     self.proxy_host,
                     self.proxy_port,
-                    timeout=self.timeout,
+                    timeout=req_timeout,
                     context=self.ssl_ctx,
                 )
                 tunnel_hdrs = {}
@@ -626,7 +812,7 @@ class ProxyAwareDoHResolver:
                 conn = http.client.HTTPConnection(
                     self.proxy_host,
                     self.proxy_port,
-                    timeout=self.timeout,
+                    timeout=req_timeout,
                 )
                 if self.proxy_auth_header:
                     headers["Proxy-Authorization"] = self.proxy_auth_header
@@ -636,9 +822,23 @@ class ProxyAwareDoHResolver:
 
             resp = conn.getresponse()
             body = resp.read(65536)
-            if resp.status == 200 and len(body) >= 12:
+            ctype = ""
+            if hasattr(resp, "getheader"):
+                val = resp.getheader("Content-Type")
+                if isinstance(val, str):
+                    ctype = val
+            if not ctype and hasattr(resp, "headers") and resp.headers is not None:
+                val = resp.headers.get("Content-Type")
+                if isinstance(val, str):
+                    ctype = val
+            media_type = ctype.split(";", 1)[0].strip().lower()
+            if resp.status == 200 and media_type == "application/dns-message" and len(body) >= 12:
                 return body
-            self._log("DoH {} returned HTTP {}".format(doh_url, resp.status))
+            self._log(
+                "DoH {} rejected HTTP {} Content-Type={!r} len={}".format(
+                    doh_url, resp.status, media_type or ctype, len(body)
+                )
+            )
             return None
         except Exception as e:
             self._log("DoH {} error: {}".format(doh_url, e))
@@ -655,6 +855,7 @@ class ProxyAwareDoHResolver:
         wire_req = b"\x00\x00" + packet[2:]
         n = len(self.doh_urls)
         now = self._clock()
+        deadline = now + self.total_budget
         with self._pref_lock:
             start = self._preferred_idx % n
             probe_primary = False
@@ -670,12 +871,17 @@ class ProxyAwareDoHResolver:
                 candidates = [(start + off) % n for off in range(n)]
 
         for idx in candidates:
-            resp = self._query_doh_single(self.doh_urls[idx], wire_req)
+            remaining = deadline - self._clock()
+            if remaining <= 0.05:
+                self._log("DoH overall request budget (%.2fs) exhausted" % self.total_budget)
+                break
+            hop_timeout = min(self.timeout, remaining)
+            resp = self._query_doh_single(self.doh_urls[idx], wire_req, timeout=hop_timeout)
             if resp is None:
                 continue
             valid, rcode = validate_doh_response(wire_req, resp)
             if not valid:
-                self._log("DoH upstream[{}] returned invalid DNS header/TXID; failing over".format(idx))
+                self._log("DoH upstream[{}] returned invalid DNS response/question; failing over".format(idx))
                 continue
             if rcode in FAILOVER_RCODES:
                 self._log("DoH upstream[{}] returned RCODE={}; failing over".format(idx, rcode))
@@ -718,25 +924,33 @@ class ProxyAwareDoHResolver:
         if self.disable_type65 and qtype == QTYPE_HTTPS:
             return build_empty_response(packet, q_end, rcode=RCODE_NOERROR)
 
-        # Route single-label names (e.g. `mihomo`) & local domains to Docker embedded DNS.
-        if is_internal_domain(qname):
+        # RFC 6761: Answer `localhost` A queries directly on loopback (zero external or Docker DNS hops).
+        if qname == "localhost" and qtype == QTYPE_A and qclass == 1:
+            return build_localhost_a_response(packet, q_end, ttl=60)
+
+        # Route single-label names (e.g. `mihomo`) & authorized internal domains to Docker embedded DNS.
+        if is_internal_domain(qname, internal_suffixes=self.internal_suffixes):
             resp = self.forward_docker_dns(packet, use_tcp=use_tcp)
             if resp is not None:
                 return patch_txid(resp, txid)
             return build_empty_response(packet, q_end, rcode=RCODE_SERVFAIL)
 
-        # Public FQDN: check bounded TTL cache first.
-        cache_key = (qname, qtype, qclass)
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return patch_txid(cached, txid)
+        # Public FQDN: query-flag-aware bounded decrementing-TTL cache (never share RD=0 with RD=1).
+        cache_key = (qname, qtype, qclass, q["rd"], q["cd"], q["do"])
+        cacheable_query = q["rd"] == 1
+        if cacheable_query:
+            cached = self.cache.get(cache_key, txid=txid)
+            if cached is not None:
+                return cached
 
         resp = self.query_doh(packet)
         if resp is None:
             return build_empty_response(packet, q_end, rcode=RCODE_SERVFAIL)
 
-        ttl = extract_min_ttl(resp)
-        self.cache.put(cache_key, resp, ttl)
+        if cacheable_query:
+            ttl = extract_min_ttl(resp)
+            if ttl > 0:
+                self.cache.put(cache_key, resp, ttl)
         return patch_txid(resp, txid)
 
 
@@ -750,11 +964,131 @@ def _recv_exact(sock, count):
     return bytes(buf)
 
 
-class _BoundedPoolMixin:
-    """Dispatches requests onto a fixed-size ThreadPoolExecutor with a bounded inflight cap."""
+class _FixedWorkerPool:
+    """
+    Pre-started fixed worker pool backed by a strictly bounded `queue.Queue(maxsize=max_inflight)`.
+    - Starts all `max_workers` threads and verifies readiness before returning from `start()`.
+    - If ANY worker thread fails to start, immediately revokes already-started threads and raises.
+    - `submit_nowait()` never blocks and never exceeds `max_inflight` (running + queued).
+    - `shutdown(timeout)` drains unstarted tasks, sends sentinels, and joins within bounded timeout.
+    """
 
-    executor = None
-    inflight_sem = None
+    def __init__(self, max_workers=DEFAULT_MAX_WORKERS, max_inflight=48, thread_name_prefix="dns-w"):
+        self.max_workers = max(1, int(max_workers))
+        self.max_inflight = max(1, int(max_inflight))
+        self.thread_name_prefix = str(thread_name_prefix)
+        self._queue = queue.Queue(maxsize=self.max_inflight)
+        self._lock = threading.Lock()
+        self._inflight = 0
+        self._closing = False
+        self._threads = []
+
+    def _worker_loop(self, started_ev):
+        started_ev.set()
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fn, args, _on_drop = item
+            try:
+                fn(*args)
+            finally:
+                with self._lock:
+                    self._inflight = max(0, self._inflight - 1)
+
+    def start(self, startup_timeout=5.0):
+        started_threads = []
+        started_events = []
+        self._closing = False
+        try:
+            for i in range(self.max_workers):
+                ev = threading.Event()
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    args=(ev,),
+                    name="{}-{}".format(self.thread_name_prefix, i),
+                    daemon=True,
+                )
+                t.start()
+                started_threads.append(t)
+                started_events.append(ev)
+
+            deadline = time.monotonic() + float(startup_timeout)
+            for ev in started_events:
+                rem = max(0.01, deadline - time.monotonic())
+                if not ev.wait(timeout=rem):
+                    raise RuntimeError("worker thread failed startup confirmation handshake")
+        except Exception:
+            self._threads = started_threads
+            self.shutdown(timeout=2.0)
+            raise
+        self._threads = started_threads
+        return len(self._threads)
+
+    def submit_nowait(self, fn, args=(), on_drop=None):
+        with self._lock:
+            if self._closing or self._inflight >= self.max_inflight:
+                return False
+            self._inflight += 1
+        try:
+            self._queue.put_nowait((fn, args, on_drop))
+            return True
+        except queue.Full:
+            with self._lock:
+                self._inflight = max(0, self._inflight - 1)
+            return False
+
+    @property
+    def qsize(self):
+        return self._queue.qsize()
+
+    @property
+    def inflight(self):
+        with self._lock:
+            return self._inflight
+
+    def shutdown(self, timeout=2.0):
+        with self._lock:
+            self._closing = True
+        # Drop any unstarted tasks immediately so pending sockets close cleanly.
+        dropped = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                dropped.append(item)
+                with self._lock:
+                    self._inflight = max(0, self._inflight - 1)
+        for _fn, _args, on_drop in dropped:
+            if on_drop is not None:
+                try:
+                    on_drop()
+                except Exception:
+                    pass
+
+        threads = list(self._threads)
+        for _ in threads:
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                try:
+                    self._queue.put(None, timeout=0.05)
+                except queue.Full:
+                    pass
+
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        for t in threads:
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+        self._threads = []
+
+
+class _BoundedPoolMixin:
+    """Dispatches requests onto a pre-started `_FixedWorkerPool` with strict bounded inflight cap."""
+
+    worker_pool = None
     logger = None
     overload_drops = 0
     _drop_lock = None
@@ -780,21 +1114,21 @@ class _BoundedPoolMixin:
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(request)
-            if self.inflight_sem is not None:
-                self.inflight_sem.release()
 
     def process_request(self, request, client_address):
-        sem = self.inflight_sem
-        if sem is not None and not sem.acquire(blocking=False):
+        pool = self.worker_pool
+        if pool is None:
             self._record_overload_drop()
             self._on_overload(request, client_address)
             return
-        try:
-            self.executor.submit(self._run_pooled, request, client_address)
-        except Exception:
-            if sem is not None:
-                sem.release()
-            self.shutdown_request(request)
+        accepted = pool.submit_nowait(
+            self._run_pooled,
+            args=(request, client_address),
+            on_drop=lambda r=request, c=client_address: self._on_overload(r, c),
+        )
+        if not accepted:
+            self._record_overload_drop()
+            self._on_overload(request, client_address)
 
 
 class _DNSUDPServer(_BoundedPoolMixin, socketserver.UDPServer):
@@ -816,6 +1150,25 @@ class _DNSUDPServer(_BoundedPoolMixin, socketserver.UDPServer):
 
 class _DNSTCPServer(_BoundedPoolMixin, socketserver.TCPServer):
     allow_reuse_address = True
+
+    def _on_overload(self, request, client_address):
+        # Best-effort non-blocking SERVFAIL if query is already buffered; never block accept loop.
+        try:
+            request.setblocking(False)
+            hdr = request.recv(2)
+            if hdr and len(hdr) == 2:
+                msg_len = struct.unpack("!H", hdr)[0]
+                if 12 <= msg_len <= 4096:
+                    data = request.recv(msg_len)
+                    if data and len(data) >= 12:
+                        q = parse_dns_question(data)
+                        q_end = q["q_end"] if q is not None else 12
+                        resp = build_empty_response(data, q_end, rcode=RCODE_SERVFAIL)
+                        if resp:
+                            request.sendall(struct.pack("!H", len(resp)) + resp)
+        except OSError:
+            pass
+        self.shutdown_request(request)
 
 
 def _make_udp_handler(resolver):
@@ -859,7 +1212,7 @@ def _make_tcp_handler(resolver):
 
 
 class LocalDoHDNSServer:
-    """Manages paired UDP + TCP DNS listeners backed by a fixed-size bounded thread pool."""
+    """Manages paired UDP + TCP DNS listeners backed by a pre-started bounded worker pool."""
 
     def __init__(
         self,
@@ -875,21 +1228,25 @@ class LocalDoHDNSServer:
         self.resolver = resolver
         self.max_workers = max(1, int(max_workers))
         self.max_queue = max(0, int(max_queue))
+        self.max_inflight = self.max_workers + self.max_queue
         self.logger = logger
         self.udp_server = None
         self.tcp_server = None
         self.bound_port = None
         self._threads = []
-        self._executor = None
-        self._inflight_sem = None
+        self._pool = None
         self._drop_lock = threading.Lock()
 
     def start(self):
-        self._executor = concurrent.futures.ThreadPoolExecutor(
+        # P1-03: Pre-start ALL fixed worker threads BEFORE binding sockets or publishing ready.
+        pool = _FixedWorkerPool(
             max_workers=self.max_workers,
+            max_inflight=self.max_inflight,
             thread_name_prefix="dns-w",
         )
-        self._inflight_sem = threading.BoundedSemaphore(self.max_workers + self.max_queue)
+        pool.start()
+        self._pool = pool
+
         last_err = None
         attempts = 5 if self.listen_port == 0 else 1
         for _ in range(attempts):
@@ -900,8 +1257,7 @@ class LocalDoHDNSServer:
                 port = udp.server_address[1]
                 tcp = _DNSTCPServer((self.listen_host, port), _make_tcp_handler(self.resolver))
                 for srv in (udp, tcp):
-                    srv.executor = self._executor
-                    srv.inflight_sem = self._inflight_sem
+                    srv.worker_pool = self._pool
                     srv.logger = self.logger
                     srv._drop_lock = self._drop_lock
                 self.udp_server = udp
@@ -915,8 +1271,8 @@ class LocalDoHDNSServer:
                 if tcp is not None:
                     tcp.server_close()
         if self.udp_server is None or self.tcp_server is None:
-            self._executor.shutdown(wait=False)
-            self._executor = None
+            self._pool.shutdown(timeout=2.0)
+            self._pool = None
             raise last_err or OSError("Failed to bind DNS stub")
 
         for name, srv in (("dns-udp", self.udp_server), ("dns-tcp", self.tcp_server)):
@@ -936,12 +1292,12 @@ class LocalDoHDNSServer:
         for t in self._threads:
             t.join(timeout=2.0)
         self._threads = []
-        if self._executor is not None:
+        if self._pool is not None:
             try:
-                self._executor.shutdown(wait=True)
+                self._pool.shutdown(timeout=2.0)
             except Exception:
                 pass
-            self._executor = None
+            self._pool = None
 
 
 def _env_int(name, default):
@@ -988,6 +1344,11 @@ def build_arg_parser():
         default=os.environ.get("LOCAL_DOH_URLS") or ",".join(DEFAULT_DOH_URLS),
         help="Comma-separated numeric-IP DoH URLs",
     )
+    ap.add_argument(
+        "--internal-suffixes",
+        default=os.environ.get("ORCA_DNS_INTERNAL_SUFFIXES", ",".join(DEFAULT_INTERNAL_SUFFIXES)),
+        help="Comma-separated authorized internal suffixes aligned with NO_PROXY (default: .internal,.local)",
+    )
     disable_aaaa_default = os.environ.get("ORCA_DNS_DISABLE_AAAA", "1") != "0"
     ap.add_argument(
         "--disable-aaaa",
@@ -1023,6 +1384,12 @@ def build_arg_parser():
         help="Per-hop upstream DoH request timeout seconds (default: 2.5, env: ORCA_DNS_TIMEOUT)",
     )
     ap.add_argument(
+        "--total-budget",
+        type=float,
+        default=_env_float("ORCA_DNS_TOTAL_BUDGET", DEFAULT_TOTAL_BUDGET),
+        help="Overall per-request DoH deadline across all upstreams (default: 6.0, env: ORCA_DNS_TOTAL_BUDGET)",
+    )
+    ap.add_argument(
         "--primary-retry-sec",
         type=float,
         default=_env_float("ORCA_DNS_PRIMARY_RETRY_SEC", DEFAULT_PRIMARY_RETRY_SEC),
@@ -1038,7 +1405,7 @@ def build_arg_parser():
         "--max-workers",
         type=int,
         default=_env_int("ORCA_DNS_MAX_WORKERS", DEFAULT_MAX_WORKERS),
-        help="Fixed worker thread pool size (default: 16, env: ORCA_DNS_MAX_WORKERS)",
+        help="Pre-started fixed worker thread pool size (default: 16, env: ORCA_DNS_MAX_WORKERS)",
     )
     ap.add_argument(
         "--max-queue",
@@ -1070,6 +1437,7 @@ def build_arg_parser():
 
 def main(argv=None):
     os.umask(0o077)
+    harden_core_dumps(disable_dumpable=True)
     args = build_arg_parser().parse_args(argv)
     logger, log_handler = build_logger(
         log_file=args.log_file,
@@ -1083,6 +1451,7 @@ def main(argv=None):
         docker_dns = detect_docker_dns(args.docker_resolv, DEFAULT_DOCKER_DNS)
 
     doh_urls = [u.strip() for u in (args.doh_urls or "").split(",") if u.strip()]
+    internal_suffixes = parse_internal_suffixes(args.internal_suffixes)
     resolver = ProxyAwareDoHResolver(
         proxy_url=args.proxy,
         doh_urls=doh_urls,
@@ -1090,9 +1459,11 @@ def main(argv=None):
         disable_aaaa=args.disable_aaaa,
         disable_type65=args.disable_type65,
         timeout=args.timeout,
+        total_budget=args.total_budget,
         primary_retry_sec=args.primary_retry_sec,
         cache_max=args.cache_max,
         status_file=args.status_file,
+        internal_suffixes=internal_suffixes,
         verbose=args.verbose,
         logger=logger,
     )
@@ -1113,18 +1484,19 @@ def main(argv=None):
         os.replace(tmp, args.ready_file)
 
     logger.info(
-        "listening on %s:%d (UDP+TCP) | proxy=%s | docker_dns=%s:%d | timeout=%.1fs | primary_retry=%ds | disable_aaaa=%s | disable_type65=%s | max_workers=%d | max_queue=%d",
+        "listening on %s:%d (UDP+TCP) | proxy=%s | docker_dns=%s:%d | timeout=%.1fs | budget=%.1fs | primary_retry=%ds | disable_aaaa=%s | disable_type65=%s | max_workers=%d | max_inflight=%d",
         args.listen,
         bound_port,
         args.proxy,
         docker_dns[0],
         docker_dns[1],
         resolver.timeout,
+        resolver.total_budget,
         int(resolver.primary_retry_sec),
         args.disable_aaaa,
         args.disable_type65,
         server.max_workers,
-        server.max_queue,
+        server.max_inflight,
     )
 
     stop_ev = threading.Event()

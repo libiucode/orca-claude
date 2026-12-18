@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# Container runtime entrypoint for isolated Orca + Claude/Codex nodes (v2.6).
+# Container runtime entrypoint for isolated Orca + Claude/Codex nodes (v2.8).
 # Hardening guarantees:
-#   - `umask 077` enforced at line 1 before creating any config, secret, or log file.
-#   - Upstream proxy URL is auto-discovered from `/run/secrets/egress_proxy_url` (or explicit
-#     EGRESS_PROXY_URL_FILE), never left in Config.Env or process argv.
-#   - `gost` and `local-doh-dns.py` run under dedicated unprivileged user `_proxy` (UID != 0,
-#     UID != 1001) with zero capabilities via `setpriv` (retaining minimal `net_bind_service`
-#     only if kernel `ip_unprivileged_port_start > 53`), supervised by `orca-supervisor.py`
-#     with automatic crash recovery (0.5-1s), bounded rotating logs, and graceful shutdown.
-#   - `coder` cannot read `/etc/gost/gost.yaml`, `/run/secrets/egress_proxy_url`, or proxy logs.
-#   - `NODE_OPTIONS` is NOT exported globally by default (Claude Code CLI checks NODE_OPTIONS
-#     as an anti-debugging signal; set ORCA_SUPPRESS_NODE_PROXY_WARNING=1 only on opt-in nodes).
+#   - `umask 077` & root-only system `PATH` enforced before any config, secret, or log file.
+#   - Supervisor runs via `/usr/bin/python3 -I /usr/local/bin/orca-supervisor.py` with pruned caps
+#     and absolute tool paths; `/home/coder/.local/bin` is added ONLY after privilege drop to `coder`.
+#   - Upstream proxy URL is auto-discovered from `/run/secrets/egress_proxy_url` (never in Config.Env/argv).
+#   - `gost` and `local-doh-dns.py` run as `_proxy` with zero capabilities via `/usr/bin/setpriv`,
+#     logs in `_proxy:_proxy 0700` `/var/log/orca-proxy/`, DNS health in `/run/orca-dns/status.json`.
+#   - `/opt/claude-code` is `root:root 0755` (non-writable by `coder`); `NODE_OPTIONS` is opt-in only.
 set -euo pipefail
 umask 077
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # 1. Align container timezone with residential proxy region
 TARGET_TZ="${TZ:-America/Los_Angeles}"
@@ -42,6 +40,15 @@ if [ -f /home/coder/.codex/installation_id ]; then
   chmod 600 /home/coder/.codex/installation_id 2>/dev/null || true
 fi
 
+# v2.8 (P2-05): Keep /opt/claude-code binary root-owned and non-writable by coder (0755)
+if [ -d /opt/claude-code ]; then
+  chown -R root:root /opt/claude-code
+  chmod 755 /opt/claude-code
+  if [ -f /opt/claude-code/claude ]; then
+    chmod 755 /opt/claude-code/claude
+  fi
+fi
+
 # Backward-compatible bridge between neutral RELAY_MOUNT_DIR (default /srv/relay) and legacy /git-relay
 if [ "${RELAY_DIR}" != "/git-relay" ]; then
   if [ -d "${RELAY_DIR}" ] && [ ! -e /git-relay ]; then
@@ -52,33 +59,78 @@ if [ "${RELAY_DIR}" != "/git-relay" ]; then
   fi
 fi
 
-if [ ! -f /home/coder/.bashrc ]; then
-  cp /etc/skel/.bashrc /home/coder/.bashrc 2>/dev/null || touch /home/coder/.bashrc
-  chown coder:coder /home/coder/.bashrc
-fi
-grep -q "ORCA_USER_DATA_PATH" /home/coder/.bashrc || cat >> /home/coder/.bashrc <<'RC_EOF'
+# v2.8 (P2-06): Consistent non-sensitive runtime environment for login, interactive, and tool shells.
+# User-writable /home/coder/.local/bin is appended idempotently ONLY for non-root users (id -u != 0).
+cat > /etc/profile.d/orca-env.sh <<'ENV_EOF'
 umask 077
-export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export NODE_USE_ENV_PROXY=1
-[ -f /etc/profile.d/orca-env.sh ] && source /etc/profile.d/orca-env.sh
-[ -f /etc/profile.d/orca-proxy.sh ] && source /etc/profile.d/orca-proxy.sh
+if [ "$(id -u)" -ne 0 ]; then
+  case ":${PATH}:" in
+    *":/home/coder/.local/bin:"*) ;;
+    *) export PATH="${PATH}:/home/coder/.local/bin" ;;
+  esac
+fi
+[ -f /etc/profile.d/orca-proxy.sh ] && . /etc/profile.d/orca-proxy.sh
+ENV_EOF
+chmod 644 /etc/profile.d/orca-env.sh
+export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
+
+if [ ! -f /home/coder/.bashrc ]; then
+  cp /etc/skel/.bashrc /home/coder/.bashrc 2>/dev/null || touch /home/coder/.bashrc
+  chown coder:coder /home/coder/.bashrc
+fi
+# Upgrade legacy non-idempotent PATH prepend in persistent /home/coder/.bashrc volumes (v2.8 / P2-06)
+if grep -Fq 'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"' /home/coder/.bashrc 2>/dev/null; then
+  /usr/bin/python3 -I - /home/coder/.bashrc <<'PY'
+import os, sys, tempfile
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8", errors="replace") as f:
+    lines = f.readlines()
+out = [ln for ln in lines if ln.strip() != 'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"']
+fd, tmp = tempfile.mkstemp(prefix=".bashrc.", dir=os.path.dirname(p))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, p)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+fi
+grep -q "ORCA_USER_DATA_PATH" /home/coder/.bashrc || cat >> /home/coder/.bashrc <<'RC_EOF'
+umask 077
+export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
+[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
 RC_EOF
 chown coder:coder /home/coder/.bashrc
 
-# Always disable Claude Code background auto-updater, enable Node 22 env proxy, and enforce umask 077
-cat > /etc/profile.d/orca-env.sh <<'ENV_EOF'
-umask 077
-export DISABLE_AUTOUPDATER=1
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-export NODE_USE_ENV_PROXY=1
-ENV_EOF
-chmod 644 /etc/profile.d/orca-env.sh
-export DISABLE_AUTOUPDATER=1
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-export NODE_USE_ENV_PROXY=1
+# Ensure /home/coder/.profile exists and loads /etc/profile.d/orca-env.sh without duplicating PATH
+if [ ! -f /home/coder/.profile ]; then
+  cat > /home/coder/.profile <<'PROF_EOF'
+# ~/.profile: executed by login shells for coder (managed by orca-claude v2.8)
+[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
+if [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi
+PROF_EOF
+  chown coder:coder /home/coder/.profile
+  chmod 644 /home/coder/.profile
+elif ! grep -q "orca-env.sh" /home/coder/.profile 2>/dev/null; then
+  cat >> /home/coder/.profile <<'PROF_EOF'
+[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
+PROF_EOF
+  chown coder:coder /home/coder/.profile
+fi
 
 # 3. Per-container egress proxy bridge (hides upstream credentials from coder env, argv, and /proc)
 # Preferred (v2.6): mount secret file directly at /run/secrets/egress_proxy_url (root:root 0600)
@@ -117,13 +169,13 @@ if [ -n "${PROXY_RAW}" ]; then
     exit 1
   fi
 
-  install -d -m 700 -o _proxy -g _proxy /etc/gost /run/orca-proxy
+  install -d -m 700 -o _proxy -g _proxy /etc/gost /run/orca-proxy /var/log/orca-proxy
   GOST_CFG=/etc/gost/gost.yaml
   # Render config with python (urllib) so user/pass are parsed and YAML-quoted safely.
   # The URL is passed via the environment of this one child only, never via argv.
   (
     umask 077
-    GOST_UPSTREAM="${PROXY_RAW}" GOST_LOG_LEVEL="${GOST_LOG_LEVEL}" python3 -I - >"${GOST_CFG}" <<'PY'
+    GOST_UPSTREAM="${PROXY_RAW}" GOST_LOG_LEVEL="${GOST_LOG_LEVEL}" /usr/bin/python3 -I - >"${GOST_CFG}" <<'PY'
 import os, json, sys
 from urllib.parse import urlsplit, unquote
 u = urlsplit(os.environ["GOST_UPSTREAM"])
@@ -167,7 +219,7 @@ print("\n".join([
 "log:",
 "  level: " + os.environ["GOST_LOG_LEVEL"],
 "  format: json",
-"  output: /var/log/gost-proxy.log",
+"  output: /var/log/orca-proxy/gost-proxy.log",
 "  rotation:",
 "    maxSize: 10",
 "    maxBackups: 2",
@@ -180,19 +232,24 @@ PY
   chmod 600 "${GOST_CFG}"
 
   # Fail fast on a config gost cannot parse (run as _proxy with capabilities dropped).
-  if ! timeout 5 setpriv --reuid=_proxy --regid=_proxy --clear-groups \
+  if ! /usr/bin/timeout 5 /usr/bin/setpriv --reuid=_proxy --regid=_proxy --clear-groups \
       --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
       -- /usr/local/bin/gost -C "${GOST_CFG}" -O yaml >/dev/null 2>&1; then
     echo "[ERROR] gost config rejected; refusing to start without egress bridge" >&2
     exit 1
   fi
 
-  # Proxy & DNS logs carry upstream host:port / error details: strictly _proxy:_proxy 0600.
-  for _plog in /var/log/gost-proxy.log /var/log/gost-proxy.stderr /var/log/local-doh-dns.log; do
+  # v2.8 (P2-01): _proxy self-rotated logs live in _proxy:_proxy 0700 /var/log/orca-proxy
+  # so RotatingFileHandler / lumberjack can rename backups (.1/.2) cleanly; coder gets EACCES.
+  for _plog in /var/log/orca-proxy/gost-proxy.log /var/log/orca-proxy/local-doh-dns.log; do
     touch "${_plog}"
     chown _proxy:_proxy "${_plog}"
     chmod 600 "${_plog}"
   done
+  # gost-proxy.stderr is written and rotated by root-owned orca-supervisor.py (0600 root:root).
+  touch /var/log/gost-proxy.stderr
+  chown root:root /var/log/gost-proxy.stderr
+  chmod 600 /var/log/gost-proxy.stderr
 
   cat > /etc/profile.d/orca-proxy.sh <<'PROXY_EOF'
 umask 077
@@ -224,8 +281,9 @@ PROXY_EOF
       chmod 644 /etc/resolv.conf.docker
     fi
     # Sanitized DNS health status file (index/counters only, zero proxy URLs/creds/IPs):
-    # owned by _proxy:_proxy with 0644 so coder can read-only inspect DNS health.
-    export ORCA_DNS_STATUS_FILE="${ORCA_DNS_STATUS_FILE:-/var/log/local-doh-dns.status}"
+    # dedicated _proxy:_proxy 0755 dir + 0644 file enables atomic rename by _proxy and read-only inspection by coder.
+    install -d -m 755 -o _proxy -g _proxy /run/orca-dns
+    export ORCA_DNS_STATUS_FILE="${ORCA_DNS_STATUS_FILE:-/run/orca-dns/status.json}"
     touch "${ORCA_DNS_STATUS_FILE}"
     chown _proxy:_proxy "${ORCA_DNS_STATUS_FILE}"
     chmod 644 "${ORCA_DNS_STATUS_FILE}"
@@ -270,19 +328,21 @@ unset INSTANCE_PREFIX CONTAINER_WORKSPACE_DIR RELAY_MOUNT_DIR
 export HOME=/home/coder
 export USER=coder
 export LOGNAME=coder
-export PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Keep privileged root/supervisor PATH strictly system-only (P0-01); /home/coder/.local/bin is
+# injected ONLY after privilege drop to coder via /usr/bin/env below.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export NODE_USE_ENV_PROXY=1
 
-# v2.5: Ensure neutral Git author identity if /home/coder/.gitconfig lacks user.name/user.email
-if command -v git >/dev/null 2>&1; then
-  if [ -z "$(HOME=/home/coder gosu coder git config --global --get user.name 2>/dev/null || true)" ]; then
-    HOME=/home/coder gosu coder git config --global user.name "${ORCA_GIT_USER_NAME:-Developer}" 2>/dev/null || true
+# v2.5/v2.8: Ensure neutral Git author identity if /home/coder/.gitconfig lacks user.name/user.email
+if [ -x /usr/bin/git ]; then
+  if [ -z "$(HOME=/home/coder /usr/bin/setpriv --reuid=coder --regid=coder --init-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/bin/git config --global --get user.name 2>/dev/null || true)" ]; then
+    HOME=/home/coder /usr/bin/setpriv --reuid=coder --regid=coder --init-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/bin/git config --global user.name "${ORCA_GIT_USER_NAME:-Developer}" 2>/dev/null || true
   fi
-  if [ -z "$(HOME=/home/coder gosu coder git config --global --get user.email 2>/dev/null || true)" ]; then
-    HOME=/home/coder gosu coder git config --global user.email "${ORCA_GIT_USER_EMAIL:-dev@localhost.localdomain}" 2>/dev/null || true
+  if [ -z "$(HOME=/home/coder /usr/bin/setpriv --reuid=coder --regid=coder --init-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/bin/git config --global --get user.email 2>/dev/null || true)" ]; then
+    HOME=/home/coder /usr/bin/setpriv --reuid=coder --regid=coder --init-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- /usr/bin/git config --global user.email "${ORCA_GIT_USER_EMAIL:-dev@localhost.localdomain}" 2>/dev/null || true
   fi
 fi
 
@@ -300,9 +360,18 @@ fi
 PORT="${ORCA_PORT:-16768}"
 
 cd "${WS_DIR}"
-exec python3 /usr/local/bin/orca-supervisor.py \
+# Prune unnecessary capabilities from supervisor itself when supported, preserving setpriv/supervision caps
+# (cap_setuid, cap_setgid, cap_setpcap, cap_chown, cap_dac_override, cap_fowner, cap_kill, cap_net_bind_service).
+SUP_CAP_WRAPPER=()
+if /usr/bin/setpriv --bounding-set=-net_raw,-mknod,-sys_chroot,-audit_write,-setfcap,-fsetid -- /usr/bin/true >/dev/null 2>&1; then
+  SUP_CAP_WRAPPER=(/usr/bin/setpriv --bounding-set=-net_raw,-mknod,-sys_chroot,-audit_write,-setfcap,-fsetid --)
+fi
+exec "${SUP_CAP_WRAPPER[@]}" /usr/bin/python3 -I /usr/local/bin/orca-supervisor.py \
   "${SUPERVISOR_ARGS[@]}" \
-  -- gosu coder /opt/orca-server/bin/orca-ide serve \
-    --bind 0.0.0.0 \
-    --port "${PORT}" \
-    --pairing-address 127.0.0.1
+  -- /usr/bin/setpriv --reuid=coder --regid=coder --init-groups \
+     --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+     -- /usr/bin/env PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+     /opt/orca-server/bin/orca-ide serve \
+       --bind 0.0.0.0 \
+       --port "${PORT}" \
+       --pairing-address 127.0.0.1

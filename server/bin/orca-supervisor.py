@@ -1,29 +1,36 @@
 #!/usr/bin/env python3
 """
-orca-supervisor.py — Zero-dependency lightweight container process supervisor (Python 3.8+ stdlib).
+orca-supervisor.py — Zero-dependency lightweight container process supervisor (Python 3.8+ stdlib, v2.8).
 
 Manages the container runtime stack after entrypoint.sh finishes one-time setup:
-  1. Truncates oversized daemon logs (>20 MiB -> tail 1 MiB, preserving owner & 0600).
-  2. Launches `gost` as dedicated unprivileged user `_proxy` with capabilities dropped via
-     `setpriv`, capturing its stderr into a rotating 0600 log (5 MiB x 2), and waits until
-     127.0.0.1:18080 accepts connections.
-  3. Launches `local-doh-dns.py` as `_proxy` with capabilities dropped (keeping only minimal
-     `net_bind_service` when kernel `ip_unprivileged_port_start > port`), waits for readiness,
-     and switches `/etc/resolv.conf` in-place to `127.0.0.1` (preserving `/etc/resolv.conf.docker`).
-  4. Launches the main workload (`orcad` / `orca-ide` as `coder`) and supervises sidecars:
-     - Auto-restarts crashed `gost` or `local-doh-dns.py` within 0.5-1.0s (with bounded backoff).
-     - Propagates main process exit code after stopping sidecars cleanly.
-     - Handles SIGTERM/SIGINT gracefully with ordered shutdown.
+  1. Hardens core dumps (RLIMIT_CORE=0 + PR_SET_DUMPABLE=0 on Linux unless ORCA_ALLOW_CORE_DUMP=1).
+  2. Truncates oversized daemon logs (>20 MiB -> tail 1 MiB, preserving owner & 0600).
+  3. Launches `gost` as dedicated unprivileged user `_proxy` with capabilities dropped via
+     `/usr/bin/setpriv`, capturing its stderr via a fault-tolerant binary chunk reader into a
+     rotating 0600 log (5 MiB x 2), and waits until 127.0.0.1:18080 accepts connections.
+  4. Launches `/usr/bin/python3 -I /usr/local/bin/local-doh-dns.py` as `_proxy` with capabilities
+     dropped (keeping only minimal `net_bind_service` when kernel `ip_unprivileged_port_start > port`),
+     waits for readiness, and switches `/etc/resolv.conf` in-place to `127.0.0.1` (propagating
+     `on_ready()` failure so false-ready never occurs).
+  5. Launches the main workload (`orcad` / `orca-ide` as `coder`) and supervises sidecars:
+     - Auto-restarts crashed or livelocked sidecars using overflow-safe bounded backoff.
+     - Periodic loopback-only functional health checks (20s interval, 3 failures -> force restart)
+       that never send external network traffic.
+     - Separated graceful stop budgets (40s main / 8s sidecar) and immediate startup abort on
+       SIGTERM/SIGINT without launching the main process.
 """
 
 import argparse
+import ctypes
+import io
 import logging
 import logging.handlers
 import os
 import pwd
-import shutil
+import resource
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +39,9 @@ import time
 
 
 DEFAULT_PROXY_USER = "_proxy"
+DEFAULT_SETPRIV_BIN = "/usr/bin/setpriv"
+DEFAULT_PYTHON_BIN = "/usr/bin/python3"
+DEFAULT_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DEFAULT_GOST_BIN = "/usr/local/bin/gost"
 DEFAULT_GOST_CONFIG = "/etc/gost/gost.yaml"
 DEFAULT_GOST_ADDR = "127.0.0.1:18080"
@@ -39,8 +49,9 @@ DEFAULT_GOST_STDERR_LOG = "/var/log/gost-proxy.stderr"
 DEFAULT_DNS_SCRIPT = "/usr/local/bin/local-doh-dns.py"
 DEFAULT_DNS_LISTEN = "127.0.0.1"
 DEFAULT_DNS_PORT = 53
-DEFAULT_DNS_LOG = "/var/log/local-doh-dns.log"
+DEFAULT_DNS_LOG = "/var/log/orca-proxy/local-doh-dns.log"
 DEFAULT_DNS_READY_FILE = "/run/orca-proxy/local-doh-dns.ready"
+DEFAULT_DNS_STATUS_FILE = "/run/orca-dns/status.json"
 DEFAULT_RESOLV_CONF = "/etc/resolv.conf"
 DEFAULT_DOCKER_RESOLV = "/etc/resolv.conf.docker"
 DEFAULT_SUPERVISOR_LOG = "/var/log/orca-supervisor.log"
@@ -49,6 +60,32 @@ DEFAULT_DAEMON_LOG_MAX_BYTES = 20 * 1024 * 1024
 DEFAULT_DAEMON_LOG_KEEP_BYTES = 1 * 1024 * 1024
 DEFAULT_ROTATE_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_ROTATE_BACKUPS = 2
+DEFAULT_MAIN_STOP_TIMEOUT = 40.0
+DEFAULT_SIDECAR_STOP_TIMEOUT = 8.0
+DEFAULT_HEALTH_INTERVAL = 20.0
+DEFAULT_HEALTH_FAIL_THRESHOLD = 3
+DEFAULT_PIPE_MAX_LINE_BYTES = 16384
+
+
+def harden_core_dumps(disable_dumpable=True):
+    """Best-effort RLIMIT_CORE=0 and Linux PR_SET_DUMPABLE=0 (opt-out via ORCA_ALLOW_CORE_DUMP=1)."""
+    if os.environ.get("ORCA_ALLOW_CORE_DUMP") == "1":
+        return False
+    applied = False
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        applied = True
+    except (ValueError, OSError):
+        pass
+    if disable_dumpable and sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL(None)
+            # PR_SET_DUMPABLE = 4
+            if libc.prctl(4, 0, 0, 0, 0) == 0:
+                applied = True
+        except Exception:
+            pass
+    return applied
 
 
 def parse_host_port(spec, default_port):
@@ -86,12 +123,13 @@ def build_setpriv_cmd(
     user=DEFAULT_PROXY_USER,
     bind_port=None,
     unpriv_port_start=None,
-    setpriv_bin="setpriv",
+    setpriv_bin=DEFAULT_SETPRIV_BIN,
     uid_gid=None,
 ):
     """
-    Wrap `cmd` with `setpriv` dropping privileges to `user` and clearing all capabilities.
-    Only retains minimal `net_bind_service` if `bind_port` is below kernel `ip_unprivileged_port_start`.
+    Wrap `cmd` with fixed-path `/usr/bin/setpriv` dropping privileges to `user` and clearing all
+    capabilities. Only retains minimal `net_bind_service` if `bind_port` is below kernel
+    `ip_unprivileged_port_start`.
     """
     if uid_gid is not None:
         uid, gid = uid_gid
@@ -119,7 +157,7 @@ def build_setpriv_cmd(
 
     return (
         [
-            setpriv_bin,
+            setpriv_bin or DEFAULT_SETPRIV_BIN,
             "--reuid={}".format(reuid),
             "--regid={}".format(regid),
             "--clear-groups",
@@ -187,10 +225,11 @@ class RotatingPipeSink:
 
     def __init__(self, path, max_bytes=DEFAULT_ROTATE_MAX_BYTES, backups=DEFAULT_ROTATE_BACKUPS, owner_uid=None, owner_gid=None):
         self.path = path
+        self.max_bytes = max(1024, int(max_bytes))
         self._lock = threading.Lock()
         self._handler = _OwnedRotatingFileHandler(
             path,
-            maxBytes=max_bytes,
+            maxBytes=self.max_bytes,
             backupCount=backups,
             owner_uid=owner_uid,
             owner_gid=owner_gid,
@@ -281,6 +320,34 @@ def tcp_ready(host, port, timeout=0.3):
         sock.close()
 
 
+def dns_loopback_probe(host, port, timeout=1.0):
+    """
+    Pure local loopback functional probe for local-doh-dns.py.
+    Queries `localhost` (A, IN) over UDP and checks for a valid RFC 1035 response with
+    matching TXID, QR=1, and non-SERVFAIL RCODE. Never triggers external network traffic.
+    """
+    txid = 0x4F43
+    # Header: TXID, RD=1 (0x0100), QDCOUNT=1, AN/NS/AR=0; Question: \x09localhost\x00 QTYPE=A(1) QCLASS=IN(1)
+    query = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + b"\x09localhost\x00" + struct.pack("!HH", 1, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(float(timeout))
+        sock.sendto(query, (host, int(port)))
+        resp, _ = sock.recvfrom(4096)
+        if not resp or len(resp) < 12:
+            return False
+        if resp[:2] != query[:2]:
+            return False
+        if (resp[2] & 0x80) == 0:
+            return False
+        rcode = resp[3] & 0x0F
+        return rcode in (0, 3)
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def backup_docker_resolv(resolv_conf, docker_resolv):
     """Idempotently copy original non-127.0.0.1 /etc/resolv.conf to /etc/resolv.conf.docker (0644)."""
     if not resolv_conf or not docker_resolv or not os.path.isfile(resolv_conf):
@@ -326,10 +393,11 @@ def switch_resolv_to_local(resolv_conf, listen_host="127.0.0.1", docker_resolv=D
 
 
 def build_sidecar_env(base_env=None, include_dns_vars=False):
-    """Minimal clean environment for `_proxy` sidecars (never leaks proxy env loops)."""
+    """Minimal clean environment for `_proxy` sidecars (system-only PATH, never leaks proxy loops)."""
     src = base_env if base_env is not None else os.environ
-    keep_keys = {"PATH", "TZ", "LANG", "LC_ALL"}
+    keep_keys = {"TZ", "LANG", "LC_ALL"}
     out = {k: v for k, v in src.items() if k in keep_keys}
+    out["PATH"] = DEFAULT_SYSTEM_PATH
     if include_dns_vars:
         for k, v in src.items():
             if k.startswith("ORCA_DNS_") or k.startswith("LOCAL_DOH_"):
@@ -338,7 +406,7 @@ def build_sidecar_env(base_env=None, include_dns_vars=False):
 
 
 class ManagedSidecar:
-    """Supervises one background helper process with crash detection and bounded backoff."""
+    """Supervises one background helper process with crash detection, health probes, and bounded backoff."""
 
     def __init__(
         self,
@@ -353,6 +421,11 @@ class ManagedSidecar:
         restart_delay=0.5,
         restart_max_delay=5.0,
         healthy_reset_sec=10.0,
+        health_check=None,
+        health_interval=DEFAULT_HEALTH_INTERVAL,
+        health_fail_threshold=DEFAULT_HEALTH_FAIL_THRESHOLD,
+        max_line_bytes=DEFAULT_PIPE_MAX_LINE_BYTES,
+        logger=None,
     ):
         self.name = name
         self.cmd = list(cmd)
@@ -362,26 +435,93 @@ class ManagedSidecar:
         self.ready_timeout = float(ready_timeout)
         self.pre_start = pre_start
         self.on_ready = on_ready
-        self.restart_delay = float(restart_delay)
-        self.restart_max_delay = float(restart_max_delay)
+        self.restart_delay = max(0.01, float(restart_delay))
+        self.restart_max_delay = max(self.restart_delay, float(restart_max_delay))
         self.healthy_reset_sec = float(healthy_reset_sec)
+        self.health_check = health_check
+        self.health_interval = float(health_interval)
+        self.health_fail_threshold = max(1, int(health_fail_threshold))
+        self.max_line_bytes = max(64, int(max_line_bytes))
+        self.logger = logger
 
         self.proc = None
         self.started_at = 0.0
         self.next_restart_at = 0.0
         self.consecutive_fast_crashes = 0
+        self._next_delay = self.restart_delay
         self.restart_count = 0
+        self.consecutive_health_failures = 0
+        self.last_health_check_at = 0.0
+        self.pipe_errors = 0
+        self.pipe_truncated_lines = 0
+        self._last_pipe_err_log = 0.0
         self._reader_thread = None
 
-    def _drain_pipe(self, pipe):
+    def _record_pipe_error(self, err):
+        self.pipe_errors += 1
+        now = time.monotonic()
+        if self.pipe_errors == 1 or (now - self._last_pipe_err_log) >= 30.0:
+            self._last_pipe_err_log = now
+            if self.logger is not None:
+                self.logger.warning(
+                    "%s pipe reader error (count=%d): %s",
+                    self.name,
+                    self.pipe_errors,
+                    err,
+                )
+
+    def _emit_pipe_line(self, raw_bytes, truncated=False):
+        if self.pipe_sink is None:
+            return
+        text = raw_bytes.rstrip(b"\r").decode("utf-8", errors="replace")
+        if truncated:
+            text = text + "...[truncated]"
         try:
-            for line in iter(pipe.readline, ""):
-                if not line:
+            self.pipe_sink.write_line(text)
+        except Exception as e:
+            self._record_pipe_error(e)
+
+    def _effective_line_cap(self):
+        cap = self.max_line_bytes
+        sink_max = getattr(self.pipe_sink, "max_bytes", None)
+        if isinstance(sink_max, (int, float)) and sink_max > 0:
+            cap = min(cap, max(64, int(sink_max) // 2))
+        return max(64, int(cap))
+
+    def _drain_pipe(self, pipe):
+        stream = pipe
+        if isinstance(pipe, io.TextIOBase) and hasattr(pipe, "buffer") and pipe.buffer is not None:
+            stream = pipe.buffer
+        read_fn = getattr(stream, "read1", None) or stream.read
+        line_cap = self._effective_line_cap()
+        buf = bytearray()
+        try:
+            while True:
+                try:
+                    chunk = read_fn(4096)
+                except Exception as e:
+                    self._record_pipe_error(e)
                     break
-                if self.pipe_sink is not None:
-                    self.pipe_sink.write_line(line)
-        except Exception:
-            pass
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl != -1 and nl <= line_cap:
+                        raw_line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        self._emit_pipe_line(raw_line, truncated=False)
+                    elif len(buf) > line_cap:
+                        raw_line = bytes(buf[:line_cap])
+                        del buf[:line_cap]
+                        self.pipe_truncated_lines += 1
+                        self._emit_pipe_line(raw_line, truncated=True)
+                    else:
+                        break
+            if buf:
+                self._emit_pipe_line(bytes(buf), truncated=False)
         finally:
             try:
                 pipe.close()
@@ -399,12 +539,14 @@ class ManagedSidecar:
             stdout=stdout_target,
             stderr=stderr_target,
             env=self.env,
-            text=True if self.pipe_sink is not None else False,
-            bufsize=1 if self.pipe_sink is not None else -1,
+            text=False,
+            bufsize=0 if self.pipe_sink is not None else -1,
             close_fds=True,
         )
         self.started_at = time.monotonic()
         self.next_restart_at = 0.0
+        self.consecutive_health_failures = 0
+        self.last_health_check_at = self.started_at
         if self.pipe_sink is not None and self.proc.stdout is not None:
             t = threading.Thread(
                 target=self._drain_pipe,
@@ -416,30 +558,56 @@ class ManagedSidecar:
             self._reader_thread = t
         return self.proc.pid
 
-    def wait_ready(self):
+    def _invoke_on_ready(self):
+        if self.on_ready is None:
+            return True
+        try:
+            res = self.on_ready()
+        except Exception:
+            return False
+        if res is False:
+            return False
+        return True
+
+    def wait_ready(self, stop_check=None):
+        if stop_check is not None and stop_check():
+            return False
         if self.ready_check is None:
-            return self.proc is not None and self.proc.poll() is None
+            alive = self.proc is not None and self.proc.poll() is None
+            if not alive:
+                return False
+            return self._invoke_on_ready()
         deadline = time.monotonic() + self.ready_timeout
         while time.monotonic() < deadline:
+            if stop_check is not None and stop_check():
+                return False
             if self.proc is None or self.proc.poll() is not None:
                 return False
-            if self.ready_check():
-                if self.on_ready is not None:
-                    self.on_ready()
+            try:
+                ready = bool(self.ready_check())
+            except Exception:
+                ready = False
+            if ready:
+                if not self._invoke_on_ready():
+                    return False
+                self.last_health_check_at = time.monotonic()
+                self.consecutive_health_failures = 0
                 return True
             time.sleep(0.08)
         return False
 
     def schedule_restart(self, now):
-        lived = max(0.0, now - self.started_at)
+        lived = max(0.0, float(now) - self.started_at)
         if lived >= self.healthy_reset_sec:
             self.consecutive_fast_crashes = 0
-        delay = min(self.restart_max_delay, self.restart_delay * (2 ** self.consecutive_fast_crashes))
+            self._next_delay = self.restart_delay
+        delay = min(self.restart_max_delay, self._next_delay)
+        self._next_delay = min(delay * 2.0, self.restart_max_delay)
         self.consecutive_fast_crashes += 1
-        self.next_restart_at = now + delay
+        self.next_restart_at = float(now) + delay
         return delay
 
-    def stop(self, timeout=5.0):
+    def stop(self, timeout=DEFAULT_SIDECAR_STOP_TIMEOUT):
         proc = self.proc
         if proc is None:
             return
@@ -468,14 +636,33 @@ class ManagedSidecar:
 class OrcaSupervisor:
     """Supervises gost, local-doh-dns.py, and the main orcad workload."""
 
-    def __init__(self, sidecars, main_cmd, logger, stop_timeout=5.0, poll_interval=0.15):
+    def __init__(
+        self,
+        sidecars,
+        main_cmd,
+        logger,
+        stop_timeout=None,
+        main_stop_timeout=None,
+        sidecar_stop_timeout=DEFAULT_SIDECAR_STOP_TIMEOUT,
+        poll_interval=0.15,
+    ):
         self.sidecars = list(sidecars)
         self.main_cmd = list(main_cmd)
         self.logger = logger
-        self.stop_timeout = float(stop_timeout)
+        if main_stop_timeout is not None:
+            self.main_stop_timeout = float(main_stop_timeout)
+        elif stop_timeout is not None:
+            self.main_stop_timeout = float(stop_timeout)
+        else:
+            self.main_stop_timeout = DEFAULT_MAIN_STOP_TIMEOUT
+        self.sidecar_stop_timeout = float(sidecar_stop_timeout)
+        self.stop_timeout = self.main_stop_timeout
         self.poll_interval = float(poll_interval)
         self.main_proc = None
         self._stop_signal = None
+
+    def _is_stopping(self):
+        return self._stop_signal is not None
 
     def _log(self, level, msg, *args):
         if self.logger is not None:
@@ -487,6 +674,10 @@ class OrcaSupervisor:
         except OSError:
             pass
 
+    def start_main(self):
+        self.main_proc = subprocess.Popen(self.main_cmd, close_fds=True)
+        return self.main_proc.pid
+
     def _stop_main(self):
         proc = self.main_proc
         if proc is None or proc.poll() is not None:
@@ -495,7 +686,7 @@ class OrcaSupervisor:
             proc.terminate()
         except OSError:
             return
-        deadline = time.monotonic() + self.stop_timeout
+        deadline = time.monotonic() + self.main_stop_timeout
         while proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         if proc.poll() is None:
@@ -510,7 +701,7 @@ class OrcaSupervisor:
 
     def _stop_all_sidecars(self):
         for sc in reversed(self.sidecars):
-            sc.stop(timeout=self.stop_timeout)
+            sc.stop(timeout=self.sidecar_stop_timeout)
 
     def run(self):
         def _on_signal(signum, _frame):
@@ -520,24 +711,52 @@ class OrcaSupervisor:
         prev_int = signal.signal(signal.SIGINT, _on_signal)
 
         try:
-            # 1. Ordered sidecar startup + readiness verification
+            # 1. Ordered sidecar startup + readiness verification (aborts immediately on signal)
             for sc in self.sidecars:
+                if self._is_stopping():
+                    self._log(
+                        logging.INFO,
+                        "received signal %d during startup before %s; aborting without starting main",
+                        self._stop_signal,
+                        sc.name,
+                    )
+                    self._stop_all_sidecars()
+                    return 128 + self._stop_signal
+
                 pid = sc.start()
                 self._log(logging.INFO, "started %s (pid=%d)", sc.name, pid)
-                if not sc.wait_ready():
+                if not sc.wait_ready(stop_check=self._is_stopping):
+                    if self._is_stopping():
+                        self._log(
+                            logging.INFO,
+                            "received signal %d while waiting for %s; aborting without starting main",
+                            self._stop_signal,
+                            sc.name,
+                        )
+                        self._stop_all_sidecars()
+                        return 128 + self._stop_signal
                     rc = sc.proc.poll() if sc.proc is not None else None
                     self._log(logging.ERROR, "%s failed readiness check (rc=%s); aborting fail-closed", sc.name, rc)
                     self._stop_all_sidecars()
                     return 1
                 self._log(logging.INFO, "%s is ready", sc.name)
 
+            if self._is_stopping():
+                self._log(
+                    logging.INFO,
+                    "received signal %d before main launch; stopping sidecars",
+                    self._stop_signal,
+                )
+                self._stop_all_sidecars()
+                return 128 + self._stop_signal
+
             # 2. Launch main workload
-            self.main_proc = subprocess.Popen(self.main_cmd, close_fds=True)
-            self._log(logging.INFO, "started main process (pid=%d)", self.main_proc.pid)
+            main_pid = self.start_main()
+            self._log(logging.INFO, "started main process (pid=%d)", main_pid)
 
             # 3. Supervise loop
             while True:
-                if self._stop_signal is not None:
+                if self._is_stopping():
                     self._log(logging.INFO, "received signal %d; stopping main and sidecars", self._stop_signal)
                     self._stop_main()
                     self._stop_all_sidecars()
@@ -556,6 +775,8 @@ class OrcaSupervisor:
 
                 now = time.monotonic()
                 for sc in self.sidecars:
+                    if self._is_stopping():
+                        break
                     rc = sc.proc.poll() if sc.proc is not None else 0
                     if rc is not None:
                         if sc.next_restart_at == 0.0:
@@ -577,10 +798,57 @@ class OrcaSupervisor:
                                 pid,
                                 sc.restart_count,
                             )
-                            if sc.wait_ready():
+                            if sc.wait_ready(stop_check=self._is_stopping):
                                 self._log(logging.INFO, "%s recovered and ready", sc.name)
+                            elif not self._is_stopping():
+                                self._log(
+                                    logging.WARNING,
+                                    "%s did not become ready after restart; terminating and scheduling retry",
+                                    sc.name,
+                                )
+                                if sc.proc is not None and sc.proc.poll() is None:
+                                    sc.stop(timeout=min(self.sidecar_stop_timeout, 2.0))
+                                delay = sc.schedule_restart(time.monotonic())
+                                self._log(
+                                    logging.WARNING,
+                                    "%s retry scheduled in %.2fs",
+                                    sc.name,
+                                    delay,
+                                )
+                    elif sc.health_check is not None and sc.health_interval > 0:
+                        if (now - sc.last_health_check_at) >= sc.health_interval:
+                            sc.last_health_check_at = now
+                            try:
+                                healthy = bool(sc.health_check())
+                            except Exception:
+                                healthy = False
+                            if healthy:
+                                sc.consecutive_health_failures = 0
                             else:
-                                self._log(logging.WARNING, "%s did not become ready after restart", sc.name)
+                                sc.consecutive_health_failures += 1
+                                self._log(
+                                    logging.WARNING,
+                                    "%s loopback health probe failed (%d/%d)",
+                                    sc.name,
+                                    sc.consecutive_health_failures,
+                                    sc.health_fail_threshold,
+                                )
+                                if sc.consecutive_health_failures >= sc.health_fail_threshold:
+                                    self._log(
+                                        logging.ERROR,
+                                        "%s failed %d consecutive health probes; forcing restart",
+                                        sc.name,
+                                        sc.consecutive_health_failures,
+                                    )
+                                    sc.stop(timeout=min(self.sidecar_stop_timeout, 2.0))
+                                    sc.consecutive_health_failures = 0
+                                    delay = sc.schedule_restart(time.monotonic())
+                                    self._log(
+                                        logging.WARNING,
+                                        "%s stopped after health failure; restarting in %.2fs",
+                                        sc.name,
+                                        delay,
+                                    )
 
                 time.sleep(self.poll_interval)
         finally:
@@ -594,6 +862,8 @@ def build_arg_parser():
     )
     ap.add_argument("--proxy-user", default=DEFAULT_PROXY_USER, help="Unprivileged user for gost and DNS stub (default: _proxy)")
     ap.add_argument("--no-priv-drop", action="store_true", help="Do not wrap sidecars with setpriv (for non-root tests)")
+    ap.add_argument("--setpriv-bin", default=DEFAULT_SETPRIV_BIN, help="Absolute path to setpriv binary (default: /usr/bin/setpriv)")
+    ap.add_argument("--python-bin", default="", help="Optional explicit python3 binary for DNS stub (default: /usr/bin/python3 under root)")
     ap.add_argument("--log-file", default=DEFAULT_SUPERVISOR_LOG, help="Supervisor rotating log file (0600)")
     ap.add_argument("--log-max-bytes", type=int, default=DEFAULT_ROTATE_MAX_BYTES)
     ap.add_argument("--log-backups", type=int, default=DEFAULT_ROTATE_BACKUPS)
@@ -617,16 +887,20 @@ def build_arg_parser():
     ap.add_argument("--dns-proxy", default="http://127.0.0.1:18080")
     ap.add_argument("--dns-log", default=DEFAULT_DNS_LOG)
     ap.add_argument("--dns-ready-file", default=DEFAULT_DNS_READY_FILE)
-    ap.add_argument("--dns-status-file", default=os.environ.get("ORCA_DNS_STATUS_FILE", ""))
+    ap.add_argument("--dns-status-file", default=os.environ.get("ORCA_DNS_STATUS_FILE", DEFAULT_DNS_STATUS_FILE))
     ap.add_argument("--dns-ready-timeout", type=float, default=5.0)
     ap.add_argument("--dns-max-workers", type=int, default=0, help="Override ORCA_DNS_MAX_WORKERS when > 0")
     ap.add_argument("--resolv-conf", default=DEFAULT_RESOLV_CONF)
     ap.add_argument("--docker-resolv", default=DEFAULT_DOCKER_RESOLV)
 
-    # restart & stop timings
+    # restart, health probe & stop timings
     ap.add_argument("--restart-delay", type=float, default=0.5)
     ap.add_argument("--restart-max-delay", type=float, default=5.0)
-    ap.add_argument("--stop-timeout", type=float, default=5.0)
+    ap.add_argument("--health-interval", type=float, default=DEFAULT_HEALTH_INTERVAL)
+    ap.add_argument("--health-fail-threshold", type=int, default=DEFAULT_HEALTH_FAIL_THRESHOLD)
+    ap.add_argument("--main-stop-timeout", type=float, default=None, help="Graceful stop budget for main workload (default: 40.0s)")
+    ap.add_argument("--sidecar-stop-timeout", type=float, default=DEFAULT_SIDECAR_STOP_TIMEOUT, help="Graceful stop budget per sidecar (default: 8.0s)")
+    ap.add_argument("--stop-timeout", type=float, default=None, help="Backward-compatible alias for --main-stop-timeout")
     ap.add_argument("--poll-interval", type=float, default=0.15)
     ap.add_argument("main_cmd", nargs=argparse.REMAINDER, help="Main command after '--'")
     return ap
@@ -652,6 +926,7 @@ def _make_logger(log_file, max_bytes, backups):
 
 def main(argv=None):
     os.umask(0o077)
+    harden_core_dumps(disable_dumpable=True)
     args = build_arg_parser().parse_args(argv)
     main_cmd = list(args.main_cmd or [])
     if main_cmd and main_cmd[0] == "--":
@@ -674,7 +949,13 @@ def main(argv=None):
             sys.stderr.write("[orca-supervisor] ERROR: proxy user '{}' does not exist\n".format(args.proxy_user))
             return 1
 
-        setpriv_bin = shutil.which("setpriv") or "/usr/bin/setpriv"
+        setpriv_bin = args.setpriv_bin or DEFAULT_SETPRIV_BIN
+        if args.python_bin:
+            dns_python_bin = args.python_bin
+        elif use_priv_drop:
+            dns_python_bin = DEFAULT_PYTHON_BIN
+        else:
+            dns_python_bin = sys.executable or DEFAULT_PYTHON_BIN
         sidecars = []
 
         # 2. Configure gost sidecar
@@ -689,12 +970,11 @@ def main(argv=None):
                     setpriv_bin=setpriv_bin,
                     uid_gid=(proxy_uid, proxy_gid),
                 )
+            # gost-proxy.stderr is written and rotated by supervisor (root 0600 in prod)
             gost_sink = RotatingPipeSink(
                 args.gost_stderr_log,
                 max_bytes=args.log_max_bytes,
                 backups=args.log_backups,
-                owner_uid=proxy_uid,
-                owner_gid=proxy_gid,
             )
             sinks.append(gost_sink)
             sidecars.append(
@@ -707,6 +987,10 @@ def main(argv=None):
                     ready_timeout=args.gost_ready_timeout,
                     restart_delay=args.restart_delay,
                     restart_max_delay=args.restart_max_delay,
+                    health_check=lambda h=gost_host, p=gost_port: tcp_ready(h, p, timeout=1.0),
+                    health_interval=args.health_interval,
+                    health_fail_threshold=args.health_fail_threshold,
+                    logger=logger,
                 )
             )
 
@@ -723,9 +1007,20 @@ def main(argv=None):
                             os.chmod(ready_dir, 0o700)
                         except OSError:
                             pass
+            if args.dns_log:
+                dns_log_dir = os.path.dirname(os.path.abspath(args.dns_log))
+                if dns_log_dir and dns_log_dir != "/var/log":
+                    os.makedirs(dns_log_dir, mode=0o700, exist_ok=True)
+                    if proxy_uid is not None:
+                        try:
+                            os.chown(dns_log_dir, proxy_uid, proxy_gid)
+                            os.chmod(dns_log_dir, 0o700)
+                        except OSError:
+                            pass
 
             dns_cmd = [
-                sys.executable or "python3",
+                dns_python_bin,
+                "-I",
                 args.dns_script,
                 "--listen", args.dns_listen,
                 "--port", str(args.dns_port),
@@ -738,6 +1033,15 @@ def main(argv=None):
             if args.dns_ready_file:
                 dns_cmd.extend(["--ready-file", args.dns_ready_file])
             if args.dns_status_file:
+                status_dir = os.path.dirname(os.path.abspath(args.dns_status_file))
+                if status_dir and use_priv_drop and status_dir not in ("/var/log", "/tmp", "/run"):
+                    try:
+                        os.makedirs(status_dir, mode=0o755, exist_ok=True)
+                        if proxy_uid is not None:
+                            os.chown(status_dir, proxy_uid, proxy_gid)
+                            os.chmod(status_dir, 0o755)
+                    except OSError:
+                        pass
                 dns_cmd.extend(["--status-file", args.dns_status_file])
             if args.dns_max_workers > 0:
                 dns_cmd.extend(["--max-workers", str(args.dns_max_workers)])
@@ -763,7 +1067,7 @@ def main(argv=None):
                 return tcp_ready(h, p, timeout=0.25)
 
             def _on_dns_ready(rc=args.resolv_conf, h=args.dns_listen, dr=args.docker_resolv):
-                switch_resolv_to_local(rc, listen_host=h, docker_resolv=dr)
+                return bool(switch_resolv_to_local(rc, listen_host=h, docker_resolv=dr))
 
             sidecars.append(
                 ManagedSidecar(
@@ -777,6 +1081,10 @@ def main(argv=None):
                     on_ready=_on_dns_ready,
                     restart_delay=args.restart_delay,
                     restart_max_delay=args.restart_max_delay,
+                    health_check=lambda h=args.dns_listen, p=args.dns_port: dns_loopback_probe(h, p, timeout=1.0),
+                    health_interval=args.health_interval,
+                    health_fail_threshold=args.health_fail_threshold,
+                    logger=logger,
                 )
             )
 
@@ -785,6 +1093,8 @@ def main(argv=None):
             main_cmd=main_cmd,
             logger=logger,
             stop_timeout=args.stop_timeout,
+            main_stop_timeout=args.main_stop_timeout,
+            sidecar_stop_timeout=args.sidecar_stop_timeout,
             poll_interval=args.poll_interval,
         )
         return sup.run()

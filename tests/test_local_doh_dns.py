@@ -316,6 +316,7 @@ class TestLocalDoHDNS(unittest.TestCase):
 
         max_workers = 8
         max_queue = 8
+        base_worker_threads = sum(1 for t in threading.enumerate() if t.name.startswith("dns-w"))
         srv = self.mod.LocalDoHDNSServer(
             "127.0.0.1",
             0,
@@ -340,17 +341,17 @@ class TestLocalDoHDNS(unittest.TestCase):
             peak_worker_threads = 0
             with concurrent.futures.ThreadPoolExecutor(max_workers=100) as client_pool:
                 futs = [client_pool.submit(_send, i) for i in range(100)]
-                # Sample live dns-w worker thread count during the burst
+                # Sample live dns-w worker thread count added by `srv` during the burst
                 for _ in range(15):
-                    w_cnt = sum(1 for t in threading.enumerate() if t.name.startswith("dns-w"))
+                    w_cnt = sum(1 for t in threading.enumerate() if t.name.startswith("dns-w")) - base_worker_threads
                     if w_cnt > peak_worker_threads:
                         peak_worker_threads = w_cnt
                     time.sleep(0.01)
                 gate.set()
                 rcodes = [f.result(timeout=5.0) for f in futs]
 
-            # Strict thread ceiling: never exceeds max_workers
-            self.assertLessEqual(peak_worker_threads, max_workers)
+            # Strict thread ceiling: never exceeds max_workers (pre-started fixed pool)
+            self.assertEqual(peak_worker_threads, max_workers)
             self.assertLessEqual(active_peak["max"], max_workers)
             # Excess burst above max_workers+max_queue fast-failed with SERVFAIL (2)
             self.assertIn(0, rcodes)

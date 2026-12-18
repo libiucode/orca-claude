@@ -177,7 +177,7 @@ class TestV24CapabilitiesAndProtocol(unittest.TestCase):
         self.assertEqual(p.returncode, 0, msg=p.stderr)
         d = json.loads(p.stdout)
         self.assertEqual(d["protocolVersion"], "1.0")
-        self.assertEqual(d["version"], "2.7.0")
+        self.assertEqual(d["version"], "2.8.0")
         self.assertIn(d["platform"], ("darwin", "linux", "wsl", "windows"))
         self.assertEqual(d["modes"], ["single", "docker-fleet"])
         for op in ("capabilities", "doctor", "status", "board", "work", "run", "dispatch", "pair", "egress-check", "fanout", "pick", "push", "pull"):

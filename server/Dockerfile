@@ -7,8 +7,12 @@ ENV LC_ALL=en_US.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget git jq ripgrep openssh-client \
     python3 python3-pip python3-venv build-essential \
+    python3-dev libssl-dev zlib1g-dev libsqlite3-dev \
+    libffi-dev libbz2-dev liblzma-dev \
+    cmake ninja-build pkg-config \
+    lsof strace file zip tree rsync git-lfs zstd \
     gh fd-find sqlite3 \
-    tmux tzdata iproute2 dnsutils procps unzip sudo gosu locales vim-tiny less \
+    tmux tzdata tzdata-legacy iproute2 dnsutils procps unzip sudo gosu locales vim-tiny less \
   && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
   && locale-gen en_US.UTF-8 \
   && rm -rf /var/lib/apt/lists/*
@@ -56,18 +60,32 @@ RUN groupadd --system _proxy \
      else rm -f /etc/sudoers.d/coder; fi
 
 # Install official native Claude Code CLI into /opt/claude-code (never shadowed by /home/coder volume)
+# Hardened (v2.8 / P2-05): /opt/claude-code and its binary are root:root 0755 (executable, non-writable by coder).
 RUN mkdir -p /tmp/claude-install-home /opt/claude-code \
-  && chown -R coder:coder /tmp/claude-install-home /opt/claude-code \
+  && chown -R coder:coder /tmp/claude-install-home \
   && su - coder -c "HOME=/tmp/claude-install-home curl -fsSL https://claude.ai/install.sh | HOME=/tmp/claude-install-home bash" \
   && CLAUDE_BIN="$(readlink -f /tmp/claude-install-home/.local/bin/claude)" \
   && cp -a "${CLAUDE_BIN}" /opt/claude-code/claude \
-  && chmod 755 /opt/claude-code/claude \
+  && chown -R root:root /opt/claude-code \
+  && chmod 755 /opt/claude-code /opt/claude-code/claude \
   && ln -sf /opt/claude-code/claude /usr/local/bin/claude \
   && rm -rf /tmp/claude-install-home \
   && su - coder -c "claude --version && node -v && (command -v orca-ide >/dev/null 2>&1 && orca-ide --version || echo 'orca-ide: deferred to runtime cache')"
 
+# Ensure login shells for coder consistently load /etc/profile.d/orca-env.sh without duplicating PATH (v2.8 / P2-06)
+RUN printf '%s\n' \
+    '# ~/.profile: executed by login shells for coder (managed by orca-claude v2.8)' \
+    '[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh' \
+    'if [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ]; then' \
+    '  . "$HOME/.bashrc"' \
+    'fi' \
+    > /home/coder/.profile \
+  && chown coder:coder /home/coder/.profile \
+  && chmod 644 /home/coder/.profile
+
 # Disable Claude Code background auto-updater and non-essential telemetry across all shells,
-# and enable Node 22 native fetch() HTTP_PROXY/HTTPS_PROXY support globally (v2.5).
+# align ORCA_USER_DATA_PATH, and enable Node 22 native fetch() HTTP_PROXY/HTTPS_PROXY support globally (v2.5/v2.8).
+ENV ORCA_USER_DATA_PATH=/home/coder/.orca-data
 ENV DISABLE_AUTOUPDATER=1
 ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 ENV NODE_USE_ENV_PROXY=1

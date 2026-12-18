@@ -108,7 +108,7 @@ def main():
     assert "OrcaFleetMode" in cli and "single-status.sh" in cli and "single-run.sh" in cli
     for v24_sym in (
         "protocolVersion",
-        "2.7.0",
+        "2.8.0",
         "preflightChecks",
         "usageHubSupported",
         "installBundleScripts",

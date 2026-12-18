@@ -369,14 +369,14 @@ class TestV26HardeningContracts(unittest.TestCase):
             "/home/coder/.claude /home/coder/.codex /home/coder/.orca-data /home/coder/.npm",
             "/home/coder/.codex/installation_id",
             'DEFAULT_PROXY_SECRET_FILE="/run/secrets/egress_proxy_url"',
-            "install -d -m 700 -o _proxy -g _proxy /etc/gost /run/orca-proxy",
+            "install -d -m 700 -o _proxy -g _proxy /etc/gost /run/orca-proxy /var/log/orca-proxy",
             "chown _proxy:_proxy",
-            "setpriv --reuid=_proxy --regid=_proxy --clear-groups",
+            "/usr/bin/setpriv --reuid=_proxy --regid=_proxy --clear-groups",
             "--inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs",
             'export NO_PROXY="127.0.0.1,localhost,::1,mihomo,.internal,.local"',
             'export no_proxy="127.0.0.1,localhost,::1,mihomo,.internal,.local"',
             "ORCA_SUPPRESS_NODE_PROXY_WARNING",
-            "exec python3 /usr/local/bin/orca-supervisor.py",
+            "/usr/bin/python3 -I /usr/local/bin/orca-supervisor.py",
         ):
             self.assertIn(needle, ep, msg="Missing in server/entrypoint.sh: " + needle)
 
@@ -419,10 +419,10 @@ class TestV26HardeningContracts(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, timeout=5,
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
-        self.assertEqual(json.loads(p.stdout)["version"], "2.7.0")
+        self.assertEqual(json.loads(p.stdout)["version"], "2.8.0")
 
         ps = (ROOT / "client" / "windows" / "orca-claude.ps1").read_text(encoding="utf-8")
-        self.assertIn('"2.7.0"', ps)
+        self.assertIn('"2.8.0"', ps)
 
     def test_docs_cover_v26_supervisor_proxy_user_node_options_and_nolocal(self):
         arch = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")

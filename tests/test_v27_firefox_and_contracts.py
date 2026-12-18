@@ -160,11 +160,11 @@ class TestV27FirefoxProfileAndContracts(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
         d = json.loads(p.stdout)
-        self.assertEqual(d["version"], "2.7.0")
+        self.assertEqual(d["version"], "2.8.0")
         self.assertEqual(d["protocolVersion"], "1.0")
 
         ps_cli = (ROOT / "client" / "windows" / "orca-claude.ps1").read_text(encoding="utf-8")
-        self.assertIn('"2.7.0"', ps_cli)
+        self.assertIn('"2.8.0"', ps_cli)
 
         signin = (ROOT / "docs" / "SIGNIN_CHECKLIST.md").read_text(encoding="utf-8")
         for needle in (
@@ -187,7 +187,7 @@ class TestV27FirefoxProfileAndContracts(unittest.TestCase):
             self.assertIn(needle, readme, msg="Missing in README.md: " + needle)
 
         agent_md = (ROOT / "AGENT_INSTALL.md").read_text(encoding="utf-8")
-        self.assertIn("2.7.0", agent_md)
+        self.assertIn("2.8.0", agent_md)
         self.assertIn("Firefox ESR", agent_md)
 
 

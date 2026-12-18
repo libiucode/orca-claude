@@ -1,6 +1,6 @@
 # orca-claude
 
-> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；v2.7 新增 **纯净原版 Firefox ESR 隔离上号 Profile 初始化脚本（macOS/Linux/Windows 双端，防 WebRTC/QUIC/TRR 泄露、零调试端口）**、**`local-doh-dns.py` 2.5s 快速切备 / RCODE 校验 / 5 分钟主节点回探 / Type 65 (`HTTPS`/`SVCB`) 屏蔽 / 脱敏健康状态文件** 以及 **`platform.claude.com` 多域分流预检**，并延续 v2.6 的 **零依赖容器自愈 Supervisor（`orca-supervisor.py`）**、**独立 `_proxy` 零能力隔离（`setpriv` `CapEff=0`）**、**全局 `NODE_USE_ENV_PROXY=1`**、**AI Agent 一键自安装协议**与**标准隔离浏览器上号清单**。
+> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；v2.8 进一步完成特权启动链收紧（系统只读 `PATH` + `/usr/bin/python3 -I` + 固定 `/usr/bin/setpriv` + `/opt/claude-code` `root:root 0755`）、Supervisor 异常状态机重构（定界退避防溢出、20s 纯回环探活自愈、40s/8s 停机预算分离、二进制容错 `stderr` 管道与 `/var/log/orca-proxy` `0700` 日志目录）、DNS 预建固定线程池与有界队列 / 真正递减 TTL / 零 TTL 不缓存 / `Content-Type` 与 Question 强校验 / 6s 总预算、以及 `tzdata-legacy` / 全 Shell 环境自洽 / 重度开发头文件工具链；并完整延续 v2.7 的 **纯净原版 Firefox ESR 隔离上号 Profile 初始化脚本**（`init-firefox-signin-profile.sh` / `.ps1`）、**`platform.claude.com` 多域分流预检**、**独立 `_proxy` 零能力隔离**、**全局 `NODE_USE_ENV_PROXY=1`** 与 **AI Agent 一键自安装协议**。
 
 ---
 
