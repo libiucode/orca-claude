@@ -108,7 +108,7 @@ def main():
     assert "OrcaFleetMode" in cli and "single-status.sh" in cli and "single-run.sh" in cli
     for v24_sym in (
         "protocolVersion",
-        "2.6.0",
+        "2.7.0",
         "preflightChecks",
         "usageHubSupported",
         "installBundleScripts",
@@ -122,7 +122,10 @@ def main():
         assert v24_sym in cli, f"Missing v2.4 symbol '{v24_sym}' in orca-claude.ps1"
     cmd = (WIN_DIR / "orca-claude.cmd").read_text(encoding="utf-8")
     assert "orca-claude.ps1" in cmd
-    print("ok   - Windows CLI, bundle installer & tunnel semantic checks passed")
+    ff = (WIN_DIR / "init-firefox-signin-profile.ps1").read_text(encoding="utf-8")
+    assert "icacls.exe" in ff and "network.proxy.socks_remote_dns" in ff and "firefox --no-remote --profile" in ff
+    assert "--remote-debugging-port" not in ff
+    print("ok   - Windows CLI, bundle installer, Firefox profile & tunnel semantic checks passed")
 
 
 if __name__ == "__main__":

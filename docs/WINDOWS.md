@@ -109,7 +109,7 @@ orca-claude pair            # single 模式自动配对单节点；多节点传 
 orca-claude run --stream "Reply only OK"
 ```
 
-> 也可直接把 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 交给你的 AI 助手自动完成 Windows 安装与验收；上号前请对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 核对出口与隔离浏览器设置。
+> 也可直接把 **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** 交给你的 AI 助手自动完成 Windows 安装与验收；上号前请对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 核对出口，推荐运行 `powershell -ExecutionPolicy Bypass -File .\client\windows\init-firefox-signin-profile.ps1 -SocksPort 1080` 初始化纯净原版 Firefox ESR 独立 Profile（自动 `icacls` 锁定当前用户权限、无调试端口）后再由本人完成登录。
 
 手动启停后台隧道：
 

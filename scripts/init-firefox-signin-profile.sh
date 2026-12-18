@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# init-firefox-signin-profile.sh — Create a clean, isolated Firefox ESR profile
+# with privacy/anti-leak user.js for manual user-operated OAuth sign-in.
+#
+# Compatibility: macOS stock Bash 3.2+ and Linux Bash. Zero external dependencies.
+# Compliance:
+#   - Never automates sign-in, never attaches debugging/BiDi/Marionette ports,
+#     never installs custom extensions, and never spoofs User-Agent.
+#   - Only initializes a 0700 profile directory with a 0600 user.js and prints
+#     a single vanilla Firefox launch command for the account owner to run.
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'EOF'
+Usage: init-firefox-signin-profile.sh [options]
+
+Initialize a clean, isolated Firefox ESR profile for manual sign-in.
+
+Options:
+  --dir <profile_dir>    Target profile directory (default: new isolated dir under ~/.orca-claude/firefox-profiles/)
+  --socks-port <port>    Optional local SOCKS5 proxy port (1-65535, e.g. 1080)
+  --socks-host <host>    SOCKS5 proxy host (default: 127.0.0.1)
+  --lang <locale>        Preferred locale tag (default: en-US -> emits paired "en-US,en")
+  --force                Overwrite an existing user.js in --dir
+  -h, --help             Show this help message
+EOF
+}
+
+PROFILE_DIR=""
+SOCKS_PORT=""
+SOCKS_HOST="127.0.0.1"
+LANG_INPUT="en-US"
+FORCE=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dir)
+      [ "$#" -ge 2 ] || { echo "ERROR: --dir requires a value" >&2; exit 2; }
+      PROFILE_DIR="$2"
+      shift 2
+      ;;
+    --dir=*)
+      PROFILE_DIR="${1#--dir=}"
+      shift
+      ;;
+    --socks-port)
+      [ "$#" -ge 2 ] || { echo "ERROR: --socks-port requires a value" >&2; exit 2; }
+      SOCKS_PORT="$2"
+      shift 2
+      ;;
+    --socks-port=*)
+      SOCKS_PORT="${1#--socks-port=}"
+      shift
+      ;;
+    --socks-host)
+      [ "$#" -ge 2 ] || { echo "ERROR: --socks-host requires a value" >&2; exit 2; }
+      SOCKS_HOST="$2"
+      shift 2
+      ;;
+    --socks-host=*)
+      SOCKS_HOST="${1#--socks-host=}"
+      shift
+      ;;
+    --lang)
+      [ "$#" -ge 2 ] || { echo "ERROR: --lang requires a value" >&2; exit 2; }
+      LANG_INPUT="$2"
+      shift 2
+      ;;
+    --lang=*)
+      LANG_INPUT="${1#--lang=}"
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Validate --socks-host (no quotes, backslashes, whitespace, or control chars)
+if [ -z "${SOCKS_HOST}" ]; then
+  echo "ERROR: --socks-host cannot be empty" >&2
+  exit 2
+fi
+case "${SOCKS_HOST}" in
+  *[!A-Za-z0-9._:-]*)
+    echo "ERROR: invalid --socks-host (only hostname/IP characters allowed): ${SOCKS_HOST}" >&2
+    exit 2
+    ;;
+esac
+
+# Validate --socks-port when provided
+if [ -n "${SOCKS_PORT}" ]; then
+  case "${SOCKS_PORT}" in
+    *[!0-9]*)
+      echo "ERROR: --socks-port must be an integer between 1 and 65535" >&2
+      exit 2
+      ;;
+  esac
+  if [ "${SOCKS_PORT}" -lt 1 ] || [ "${SOCKS_PORT}" -gt 65535 ]; then
+    echo "ERROR: --socks-port must be between 1 and 65535" >&2
+    exit 2
+  fi
+fi
+
+# Normalize and validate --lang (Bash 3.2 safe, no ${var,,})
+LANG_CLEAN="$(printf '%s' "${LANG_INPUT}" | tr '_' '-' | tr -d '[:space:]')"
+if [ -z "${LANG_CLEAN}" ]; then
+  echo "ERROR: --lang cannot be empty" >&2
+  exit 2
+fi
+case "${LANG_CLEAN}" in
+  *[!A-Za-z0-9,-]*)
+    echo "ERROR: invalid --lang value: ${LANG_INPUT}" >&2
+    exit 2
+    ;;
+esac
+
+# Build paired Accept-Language value ("<lang>,<base>") and primary locale tag
+PRIMARY_LOCALE="${LANG_CLEAN%%,*}"
+if [ -z "${PRIMARY_LOCALE}" ]; then
+  echo "ERROR: invalid --lang value: ${LANG_INPUT}" >&2
+  exit 2
+fi
+case "${LANG_CLEAN}" in
+  *,*)
+    ACCEPT_LANGUAGES="${LANG_CLEAN}"
+    ;;
+  *-*)
+    BASE_LANG="${PRIMARY_LOCALE%%-*}"
+    ACCEPT_LANGUAGES="${PRIMARY_LOCALE},${BASE_LANG}"
+    ;;
+  *)
+    ACCEPT_LANGUAGES="${PRIMARY_LOCALE}"
+    ;;
+esac
+
+# Determine isolated default profile directory if --dir was omitted
+if [ -z "${PROFILE_DIR}" ]; then
+  BASE_PROFILES_DIR="${ORCA_CLAUDE_HOME:-${HOME}/.orca-claude}/firefox-profiles"
+  STAMP="$(date +%Y%m%d-%H%M%S)"
+  PROFILE_DIR="${BASE_PROFILES_DIR}/signin-${STAMP}-$$"
+fi
+
+if [ -L "${PROFILE_DIR}" ]; then
+  echo "ERROR: refusing to use symlink profile directory: ${PROFILE_DIR}" >&2
+  exit 1
+fi
+
+mkdir -p "${PROFILE_DIR}"
+chmod 700 "${PROFILE_DIR}"
+
+USER_JS="${PROFILE_DIR}/user.js"
+if [ -L "${USER_JS}" ]; then
+  echo "ERROR: refusing to write symlink: ${USER_JS}" >&2
+  exit 1
+fi
+if [ -e "${USER_JS}" ] && [ "${FORCE}" -ne 1 ]; then
+  echo "ERROR: ${USER_JS} already exists (re-run with --force to overwrite)" >&2
+  exit 1
+fi
+
+# Write user.js atomically with 0600 permissions (umask 077 active)
+TMP_JS="${PROFILE_DIR}/.user.js.tmp.$$"
+trap 'rm -f "${TMP_JS}"' EXIT
+
+{
+  printf '// Clean isolated Firefox ESR sign-in profile generated by orca-claude\n'
+  printf '// Manual sign-in only: no debugging ports, no automation extensions, no UA spoofing.\n'
+  printf 'user_pref("intl.accept_languages", "%s");\n' "${ACCEPT_LANGUAGES}"
+  printf 'user_pref("intl.locale.requested", "%s");\n' "${PRIMARY_LOCALE}"
+  printf 'user_pref("media.peerconnection.enabled", false);\n'
+  printf 'user_pref("network.http.http3.enable", false);\n'
+  printf 'user_pref("network.trr.mode", 5);\n'
+  printf 'user_pref("signon.rememberSignons", false);\n'
+  printf 'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+  if [ -n "${SOCKS_PORT}" ]; then
+    printf 'user_pref("network.proxy.type", 1);\n'
+    printf 'user_pref("network.proxy.socks", "%s");\n' "${SOCKS_HOST}"
+    printf 'user_pref("network.proxy.socks_port", %s);\n' "${SOCKS_PORT}"
+    printf 'user_pref("network.proxy.socks_version", 5);\n'
+    printf 'user_pref("network.proxy.socks_remote_dns", true);\n'
+    printf 'user_pref("network.proxy.no_proxies_on", "");\n'
+    printf 'user_pref("network.proxy.failover_direct", false);\n'
+    printf 'user_pref("network.dns.disablePrefetch", true);\n'
+  fi
+} > "${TMP_JS}"
+
+chmod 600 "${TMP_JS}"
+mv -f "${TMP_JS}" "${USER_JS}"
+chmod 600 "${USER_JS}"
+trap - EXIT
+
+echo "PROFILE_DIR=${PROFILE_DIR}"
+echo "USER_JS=${USER_JS}"
+echo "ACCEPT_LANGUAGES=${ACCEPT_LANGUAGES}"
+if [ -n "${SOCKS_PORT}" ]; then
+  echo "SOCKS5_PROXY=${SOCKS_HOST}:${SOCKS_PORT} (remote_dns=true, failover_direct=false)"
+fi
+echo ""
+echo "Launch vanilla Firefox ESR manually (account owner completes sign-in directly):"
+printf 'firefox --no-remote --profile "%s"\n' "${PROFILE_DIR}"

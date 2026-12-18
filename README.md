@@ -1,6 +1,6 @@
 # orca-claude
 
-> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；v2.6 新增 **零依赖容器自愈 Supervisor（`orca-supervisor.py`）**、**独立 `_proxy` 零能力隔离（`setpriv` `CapEff=0`）**、**有界线程池 DoH/DNS Stub 与轮转日志**、**内网 `NO_PROXY` / `.npm` 权限收敛 / 精简 `Config.Env` 指纹 / `git clone --no-local` 防 `EXDEV`**，并延续 v2.5 的 **全局 `NODE_USE_ENV_PROXY=1`**、**非重试快速熔断与 429 防挂死看门狗**、**AI Agent 一键自安装协议**与**标准隔离浏览器上号清单**。
+> 双模式 **Orca + Claude Code** 远程编排与一键交钥匙部署方案：**默认免 Docker 单账号极速版（2C2G VPS 3 分钟跑起）**，按需升级 **Docker 多账号物理隔离集群（1 账号 1 容器 1 独立出口 IP + Kill-Switch + 5H/7D 自动跨号接力）**；v2.7 新增 **纯净原版 Firefox ESR 隔离上号 Profile 初始化脚本（macOS/Linux/Windows 双端，防 WebRTC/QUIC/TRR 泄露、零调试端口）**、**`local-doh-dns.py` 2.5s 快速切备 / RCODE 校验 / 5 分钟主节点回探 / Type 65 (`HTTPS`/`SVCB`) 屏蔽 / 脱敏健康状态文件** 以及 **`platform.claude.com` 多域分流预检**，并延续 v2.6 的 **零依赖容器自愈 Supervisor（`orca-supervisor.py`）**、**独立 `_proxy` 零能力隔离（`setpriv` `CapEff=0`）**、**全局 `NODE_USE_ENV_PROXY=1`**、**AI Agent 一键自安装协议**与**标准隔离浏览器上号清单**。
 
 ---
 
@@ -81,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File .\orca-client-my-laptop\install-bundle.
 
 #### 第 3 步：由使用者本人完成一次账号授权
 
-本工具**绝不代登或绕过 OAuth 验证**。基础设施与 `orca-claude doctor` 验收全绿后，先对照 **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)** 完成预检与隔离浏览器核对，再由使用者本人在自己的实例上登录一次（或配置自己的 `ANTHROPIC_API_KEY`）：
+本工具**绝不代登或绕过 OAuth 验证**。基础设施与 `orca-claude doctor` 验收全绿后，先对照 **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)** 完成预检与隔离浏览器核对（推荐用 `bash scripts/init-firefox-signin-profile.sh` 或 Windows `client/windows/init-firefox-signin-profile.ps1` 初始化纯净原版 Firefox ESR 独立 Profile），再由使用者本人在自己的实例上登录一次（或配置自己的 `ANTHROPIC_API_KEY`）：
 
 ```bash
 # 如配置了代理，上号前必跑 DoH + SNI 分流组合预检
@@ -213,14 +213,14 @@ orca-claude egress-check --check-split --node claude-1
 - **绝不暴露公网端口**：无论 `single` 还是 `docker-fleet` 模式，Orca Server（`16768+`）与 UsageHub（`18790`）一律仅监听 `127.0.0.1`，所有访问均走专用 `ed25519` 密钥 + 固定 `known_hosts` 的 SSH 隧道。
 - **最小权限与零凭据泄密**：非 root `coder` 用户默认无免密 `sudo`；代理配置均存放于 root-only `0600` 文件（绝不出现在进程 `argv`）；客户端打包支持 `no-pty,permitopen="127.0.0.1:16768"` 按机授权与随时单机吊销；全链路固定 `DISABLE_AUTOUPDATER=1`。
 - **绝不代登个人账号**：服务端与客户端全自动完成基建、隧道、配对与 `doctor` 验收，最终账号 OAuth 登录或 API Key 填入一律由使用者本人在自己的实例上完成。
-- **多账号物理隔离、纵深加固与自愈运行态（V2.2 / V2.4 / V2.5 / V2.6）**：1 账号 1 容器 1 独立出口 IP + 内核级 `ORCA-KILLSWITCH`（含禁同网桥容器横向互访与 `enable_icc: "false"`）+ `orca-supervisor.py` 轻量自愈进程守护 + 独立 `_proxy` 零能力隔离（`setpriv` `CapEff=0`/`CapBnd=0`/`Umask=0077`）+ 有界并发 DoH/DNS Stub（`127.0.0.1:53`）+ 内网 `NO_PROXY` + 全局 `NODE_USE_ENV_PROXY=1`（默认不设全局 `NODE_OPTIONS` 规避反调试检查）+ `.claude`/`.codex`/`.orca-data`/`.npm` 权限收敛 + `git clone --no-local` 防跨设备 `EXDEV`；`egress-guard` 出口基准锁、`--check-doh`、`--preflight`、opt-in `--geoip-host-fallback`、30 天 IP 变更频次告警；`fleet-run.py` 非重试快速熔断与 429 静默挂死看门狗。详见 [docs/ANTI-BAN.md](docs/ANTI-BAN.md) 与 [docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)。
+- **多账号物理隔离、纵深加固与自愈运行态（V2.2–V2.7）**：1 账号 1 容器 1 独立出口 IP + 内核级 `ORCA-KILLSWITCH`（含禁同网桥容器横向互访与 `enable_icc: "false"`）+ `orca-supervisor.py` 轻量自愈进程守护 + 独立 `_proxy` 零能力隔离（`setpriv` `CapEff=0`/`CapBnd=0`/`Umask=0077`）+ 有界并发 DoH/DNS Stub（`127.0.0.1:53`，v2.7 升级 2.5s 快速切备 / RCODE 校验 / 5 分钟主节点回探 / Type 65 屏蔽 / 脱敏健康状态暴露）+ 内网 `NO_PROXY` + 全局 `NODE_USE_ENV_PROXY=1`（默认不设全局 `NODE_OPTIONS` 规避反调试检查）+ `.claude`/`.codex`/`.orca-data`/`.npm` 权限收敛 + `git clone --no-local` 防跨设备 `EXDEV`；`egress-guard` 出口基准锁、`--check-doh`、`--preflight`（覆盖 `claude.ai` + `api.anthropic.com` + `platform.claude.com` 多域分流校验）、opt-in `--geoip-host-fallback`、30 天 IP 变更频次告警；`fleet-run.py` 非重试快速熔断与 429 静默挂死看门狗；以及纯净原版 Firefox ESR 独立上号 Profile 初始化脚本。详见 [docs/ANTI-BAN.md](docs/ANTI-BAN.md) 与 [docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)。
 
 ---
 
 ## 文档导航
 
 - **[AGENT_INSTALL.md](AGENT_INSTALL.md)** — AI Agent 一键自安装协议（配合 `orca-claude capabilities --json` 与 `doctor --json`）
-- **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)** — 标准隔离浏览器上号核对清单（`--preflight` + 独立 Profile + 成对语言对齐 + 排障表）
+- **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)** — 标准隔离浏览器上号核对清单（`--preflight` + 纯净 Firefox ESR 独立 Profile 一键脚本 + 成对语言对齐 + 排障表）
 - **[docs/QUICKSTART.md](docs/QUICKSTART.md)** — 小白从零搭建指南（路径 A 免 Docker 3 分钟版 + 路径 B Docker 多账号版）
 - **[docs/DELIVERY.md](docs/DELIVERY.md)** — UU 远程 / 批量交钥匙交付 SOP（清单开服 → 单机打包 → 1 条命令接入 → `doctor` 验收）
 - **[docs/WINDOWS.md](docs/WINDOWS.md)** — Windows 专属保姆教程（1 条命令接入包 + WSL2 路线 + 零 WSL 原生 PowerShell 路线）

@@ -617,6 +617,7 @@ def build_arg_parser():
     ap.add_argument("--dns-proxy", default="http://127.0.0.1:18080")
     ap.add_argument("--dns-log", default=DEFAULT_DNS_LOG)
     ap.add_argument("--dns-ready-file", default=DEFAULT_DNS_READY_FILE)
+    ap.add_argument("--dns-status-file", default=os.environ.get("ORCA_DNS_STATUS_FILE", ""))
     ap.add_argument("--dns-ready-timeout", type=float, default=5.0)
     ap.add_argument("--dns-max-workers", type=int, default=0, help="Override ORCA_DNS_MAX_WORKERS when > 0")
     ap.add_argument("--resolv-conf", default=DEFAULT_RESOLV_CONF)
@@ -736,6 +737,8 @@ def main(argv=None):
             ]
             if args.dns_ready_file:
                 dns_cmd.extend(["--ready-file", args.dns_ready_file])
+            if args.dns_status_file:
+                dns_cmd.extend(["--status-file", args.dns_status_file])
             if args.dns_max_workers > 0:
                 dns_cmd.extend(["--max-workers", str(args.dns_max_workers)])
             if use_priv_drop:

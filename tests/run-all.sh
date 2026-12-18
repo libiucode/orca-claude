@@ -31,6 +31,7 @@ bash -n \
   "${ROOT}"/client/windows/install-wsl.sh \
   "${ROOT}"/scripts/secret-scan.sh \
   "${ROOT}"/scripts/pack-client.sh \
+  "${ROOT}"/scripts/init-firefox-signin-profile.sh \
   "${ROOT}"/tests/test_client_cli.sh \
   "${ROOT}"/tests/test_single_mode_and_delivery.sh
 echo "ok   - all shell scripts passed bash -n"
@@ -50,17 +51,19 @@ python3 -m py_compile \
   "${ROOT}/tests/test_windows_ps_lint.py" \
   "${ROOT}/tests/test_v24_neutralization_and_protocol.py" \
   "${ROOT}/tests/test_v25_hardening.py" \
-  "${ROOT}/tests/test_v26_supervisor_and_hardening.py"
+  "${ROOT}/tests/test_v26_supervisor_and_hardening.py" \
+  "${ROOT}/tests/test_v27_firefox_and_contracts.py"
 echo "ok   - all Python scripts compiled cleanly"
 
-echo "=== 3/7 Fleet probe + egress-guard + local-doh-dns + v2.4/v2.5/v2.6 unit tests ==="
+echo "=== 3/7 Fleet probe + egress-guard + local-doh-dns + v2.4/v2.5/v2.6/v2.7 unit tests ==="
 python3 -m unittest \
   tests/test_fleet_probe_rtt.py \
   tests/test_egress_guard.py \
   tests/test_local_doh_dns.py \
   tests/test_v24_neutralization_and_protocol.py \
   tests/test_v25_hardening.py \
-  tests/test_v26_supervisor_and_hardening.py -v
+  tests/test_v26_supervisor_and_hardening.py \
+  tests/test_v27_firefox_and_contracts.py -v
 
 echo "=== 4/7 Fleet runtime, secrets hygiene & signal cleanup tests ==="
 python3 -W error::ResourceWarning -m unittest tests/test_fleet_run.py

@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 FLEET_ROOT = pathlib.Path(os.environ.get("FLEET_ROOT") or "/opt/orca-fleet")
 STATE_DIR = pathlib.Path(os.environ.get("FLEET_STATE_DIR") or str(FLEET_ROOT / "state"))
@@ -66,6 +67,11 @@ HOST_FALLBACK_GEO_URL_TEMPLATE = os.environ.get(
 )
 CF_TRACE_URL = os.environ.get("EGRESS_GUARD_CF_TRACE_URL", "https://cloudflare.com/cdn-cgi/trace")
 AI_TRACE_URL = os.environ.get("EGRESS_GUARD_AI_TRACE_URL", "https://claude.ai/cdn-cgi/trace")
+DEFAULT_SPLIT_TRACE_URLS = (
+    "https://claude.ai/cdn-cgi/trace",
+    "https://api.anthropic.com/cdn-cgi/trace",
+    "https://platform.claude.com/cdn-cgi/trace",
+)
 IP_CHURN_WINDOW_DAYS = 30
 IP_CHURN_WARN_THRESHOLD = int(os.environ.get("EGRESS_IP_CHURN_WARN", "3"))
 IP_CHURN_HIGH_THRESHOLD = int(os.environ.get("EGRESS_IP_CHURN_HIGH", "5"))
@@ -154,6 +160,47 @@ def get_doh_endpoints(override_csv=""):
         if urls:
             return urls
     return list(DEFAULT_DOH_ENDPOINTS)
+
+
+def get_split_trace_urls(override_urls=None, ai_trace_url=None):
+    """Resolve target domain /cdn-cgi/trace URLs for split-routing verification.
+
+    Precedence (100% backward compatible with --split-urls, --ai-trace-url, and offline mock envs):
+      1. Explicit override_urls (list/tuple or comma-separated string from --split-urls)
+      2. EGRESS_GUARD_SPLIT_URLS environment variable (comma-separated)
+      3. Explicit ai_trace_url arg or EGRESS_GUARD_AI_TRACE_URL environment override
+      4. Default target domains: claude.ai, api.anthropic.com, platform.claude.com
+    """
+    if override_urls:
+        if isinstance(override_urls, (list, tuple)):
+            urls = [str(u).strip() for u in override_urls if str(u).strip()]
+        else:
+            urls = [u.strip() for u in str(override_urls).split(",") if u.strip()]
+        if urls:
+            return urls
+    env_split = (os.environ.get("EGRESS_GUARD_SPLIT_URLS") or "").strip()
+    if env_split:
+        urls = [u.strip() for u in env_split.split(",") if u.strip()]
+        if urls:
+            return urls
+    if ai_trace_url and str(ai_trace_url).strip():
+        return [str(ai_trace_url).strip()]
+    env_ai = (os.environ.get("EGRESS_GUARD_AI_TRACE_URL") or "").strip()
+    if env_ai:
+        return [env_ai]
+    return list(DEFAULT_SPLIT_TRACE_URLS)
+
+
+def _trace_host_label(url):
+    try:
+        u = urlsplit(str(url or ""))
+        if u.hostname:
+            if u.hostname in ("127.0.0.1", "localhost") and u.path and u.path != "/cdn-cgi/trace":
+                return u.path.strip("/")
+            return u.hostname
+    except Exception:
+        pass
+    return str(url or "")
 
 
 def get_restricted_countries():
@@ -803,6 +850,125 @@ def probe_cloudflare_split(inst, expected_ip, expected_country="", curl_fn=exec_
     }
 
 
+def probe_multi_domain_split(
+    inst,
+    expected_ip,
+    expected_country="",
+    curl_fn=exec_curl_in_container,
+    cf_trace_url=None,
+    split_urls=None,
+    ai_trace_url=None,
+    restricted=None,
+):
+    """Verify consistent exit IP/location across general Cloudflare edge and all target AI domains.
+
+    Default target domains include claude.ai, api.anthropic.com, and platform.claude.com
+    (OAuth token refresh domain), while preserving backward compatibility with --split-urls
+    and --ai-trace-url / EGRESS_GUARD_AI_TRACE_URL overrides.
+    """
+    cf_url = cf_trace_url or CF_TRACE_URL
+    target_urls = get_split_trace_urls(override_urls=split_urls, ai_trace_url=ai_trace_url)
+    cf_trace = probe_cloudflare_split(inst, expected_ip, expected_country, curl_fn=curl_fn, trace_url=cf_url)
+
+    targets = []
+    for url in target_urls:
+        host = _trace_host_label(url)
+        tr = probe_cloudflare_split(inst, expected_ip, expected_country, curl_fn=curl_fn, trace_url=url)
+        targets.append({
+            "host": host,
+            "url": url,
+            "ok": bool(tr.get("ok")),
+            "ip": tr.get("cf_ip", ""),
+            "loc": tr.get("cf_loc", ""),
+            "colo": tr.get("cf_colo", ""),
+            "split_routing_detected": bool(tr.get("split_routing_detected")),
+            "loc_mismatch": bool(tr.get("loc_mismatch")),
+            "error": tr.get("error", ""),
+        })
+
+    split_detected = False
+    loc_mismatch = bool(cf_trace.get("loc_mismatch"))
+    reasons = []
+
+    trace_errs = []
+    if not cf_trace.get("ok"):
+        trace_errs.append(cf_trace.get("error", "err"))
+    for t in targets:
+        if not t["ok"]:
+            trace_errs.append(t["error"] or "err")
+
+    total_probes = 1 + len(targets)
+    if trace_errs:
+        if len(trace_errs) == total_probes and len(set(trace_errs)) == 1:
+            reasons.append("trace_failed({})".format(dedupe_probe_errors(trace_errs)))
+        else:
+            if not cf_trace.get("ok"):
+                reasons.append("cf_trace_failed({})".format(cf_trace.get("error", "err")))
+            for t in targets:
+                if not t["ok"]:
+                    reasons.append("target_trace_failed({}:{})".format(t["host"], t["error"] or "err"))
+
+    cf_ip = cf_trace.get("cf_ip", "")
+    cf_loc = cf_trace.get("cf_loc", "")
+    cf_colo = cf_trace.get("cf_colo", "")
+    first_t = targets[0] if targets else {}
+    ai_ip = first_t.get("ip", "")
+    ai_loc = first_t.get("loc", "")
+    ai_colo = first_t.get("colo", "")
+
+    if cf_trace.get("ok") and expected_ip and cf_ip != expected_ip:
+        split_detected = True
+        reasons.append("geo_vs_edge_ip_mismatch")
+
+    ok_targets = [t for t in targets if t["ok"]]
+    for t in ok_targets:
+        if t["loc_mismatch"]:
+            loc_mismatch = True
+        if cf_trace.get("ok") and cf_ip and t["ip"] != cf_ip:
+            split_detected = True
+            reasons.append("sni_split_routing(cf!={})".format(t["host"]))
+        if expected_ip and t["ip"] != expected_ip:
+            split_detected = True
+            if "geo_vs_edge_ip_mismatch" not in reasons:
+                reasons.append("geo_vs_edge_ip_mismatch")
+        if restricted and t["loc"] and t["loc"] in restricted:
+            reasons.append("ai_edge_restricted_region({}:{})".format(t["host"], t["loc"]))
+        elif cf_trace.get("ok") and cf_loc and t["loc"] and t["loc"] != cf_loc:
+            split_detected = True
+            loc_mismatch = True
+            reasons.append("edge_loc_mismatch({}:{}!={})".format(t["host"], cf_loc, t["loc"]))
+
+    if len(ok_targets) >= 2:
+        ref_t = ok_targets[0]
+        for t in ok_targets[1:]:
+            if t["ip"] != ref_t["ip"]:
+                split_detected = True
+                reasons.append("subdomain_split_routing({}!={})".format(ref_t["host"], t["host"]))
+            if ref_t["loc"] and t["loc"] and t["loc"] != ref_t["loc"]:
+                split_detected = True
+                loc_mismatch = True
+                reasons.append("subdomain_loc_mismatch({}:{}!={}:{})".format(
+                    ref_t["host"], ref_t["loc"], t["host"], t["loc"]
+                ))
+
+    all_ok = bool(cf_trace.get("ok")) and all(t["ok"] for t in targets)
+    return {
+        "checked": True,
+        "ok": all_ok,
+        "cf_ip": cf_ip,
+        "cf_loc": cf_loc,
+        "cf_colo": cf_colo,
+        "ai_ip": ai_ip,
+        "ai_loc": ai_loc,
+        "ai_colo": ai_colo,
+        "targets": targets,
+        "split_routing_detected": split_detected,
+        "splitRoutingDetected": split_detected,
+        "loc_mismatch": loc_mismatch,
+        "reasons": reasons,
+    }
+
+
 def check_doh(inst="", endpoints=None, curl_fn=None, proxy_url="", max_time=CURL_MAX_TIME):
     """Verify reachability of primary/fallback numeric-IP DoH endpoints (non-keep-alive, Fail-Closed)."""
     urls = list(endpoints) if endpoints else get_doh_endpoints()
@@ -844,7 +1010,7 @@ def check_doh(inst="", endpoints=None, curl_fn=None, proxy_url="", max_time=CURL
 
 
 def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
-                  cf_trace_url=None, ai_trace_url=None, curl_fn=None, sleep_fn=time.sleep,
+                  cf_trace_url=None, ai_trace_url=None, split_urls=None, curl_fn=None, sleep_fn=time.sleep,
                   geoip_host_fallback=False, host_curl_fn=None, now=None):
     """Comprehensive pre-node/pre-signin preflight:
       1. Egress IP & restricted-region Fail-Closed check
@@ -936,53 +1102,27 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
             "meta": doh_res,
         })
 
-    # 3. Target AI domain vs general Cloudflare /cdn-cgi/trace split-routing consistency check
-    cf_url = cf_trace_url or CF_TRACE_URL
-    ai_url = ai_trace_url or AI_TRACE_URL
-    cf_trace = probe_cloudflare_split(inst, exit_ip, country, curl_fn=curl_fn, trace_url=cf_url)
-    ai_trace = probe_cloudflare_split(inst, exit_ip, country, curl_fn=curl_fn, trace_url=ai_url)
-
-    split_detected = False
-    split_reasons = []
-    trace_errs = []
-    if not cf_trace.get("ok"):
-        trace_errs.append(cf_trace.get("error", "err"))
-    if not ai_trace.get("ok"):
-        trace_errs.append(ai_trace.get("error", "err"))
-    if trace_errs:
-        if len(trace_errs) == 2 and trace_errs[0] == trace_errs[1]:
-            split_reasons.append("trace_failed({})".format(dedupe_probe_errors(trace_errs)))
-        else:
-            if not cf_trace.get("ok"):
-                split_reasons.append("cf_trace_failed({})".format(cf_trace.get("error", "err")))
-            if not ai_trace.get("ok"):
-                split_reasons.append("ai_trace_failed({})".format(ai_trace.get("error", "err")))
-
-    cf_ip = cf_trace.get("cf_ip", "")
-    ai_ip = ai_trace.get("cf_ip", "")
-    cf_loc = cf_trace.get("cf_loc", "")
-    ai_loc = ai_trace.get("cf_loc", "")
-
-    if cf_trace.get("ok") and ai_trace.get("ok"):
-        if cf_ip != ai_ip:
-            split_detected = True
-            split_reasons.append("sni_split_routing(cf!=ai)")
-        if exit_ip and (cf_ip != exit_ip or ai_ip != exit_ip):
-            split_detected = True
-            split_reasons.append("geo_vs_edge_ip_mismatch")
-        if ai_loc and ai_loc in restricted:
-            split_reasons.append("ai_edge_restricted_region({})".format(ai_loc))
-        elif cf_loc and ai_loc and cf_loc != ai_loc:
-            split_detected = True
-            split_reasons.append("edge_loc_mismatch({}!={})".format(cf_loc, ai_loc))
-
+    # 3. Target AI domains (claude.ai, api.anthropic.com, platform.claude.com) vs general Cloudflare split-routing check
+    split_res = probe_multi_domain_split(
+        inst,
+        exit_ip,
+        country,
+        curl_fn=curl_fn,
+        cf_trace_url=cf_trace_url,
+        split_urls=split_urls,
+        ai_trace_url=ai_trace_url,
+        restricted=restricted,
+    )
+    split_detected = bool(split_res["split_routing_detected"])
+    split_reasons = list(split_res["reasons"])
     split_meta = {
-        "cf_ip": cf_ip,
-        "cf_loc": cf_loc,
-        "cf_colo": cf_trace.get("cf_colo", ""),
-        "ai_ip": ai_ip,
-        "ai_loc": ai_loc,
-        "ai_colo": ai_trace.get("cf_colo", ""),
+        "cf_ip": split_res["cf_ip"],
+        "cf_loc": split_res["cf_loc"],
+        "cf_colo": split_res["cf_colo"],
+        "ai_ip": split_res["ai_ip"],
+        "ai_loc": split_res["ai_loc"],
+        "ai_colo": split_res["ai_colo"],
+        "targets": split_res["targets"],
         "splitRoutingDetected": split_detected,
         "reasons": split_reasons,
     }
@@ -994,11 +1134,16 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
             "meta": split_meta,
         })
     else:
+        target_hosts = ",".join(t["host"] for t in split_res["targets"])
         checks.append({
             "id": "split_routing",
             "status": "PASS",
-            "detail": "consistent exit across geo, general Cloudflare ({}/{}), and target AI edge ({}/{})".format(
-                cf_loc or "-", cf_trace.get("cf_colo") or "-", ai_loc or "-", ai_trace.get("cf_colo") or "-"
+            "detail": "consistent exit across geo, general Cloudflare ({}/{}), and target AI domains [{}] ({}/{})".format(
+                split_res["cf_loc"] or "-",
+                split_res["cf_colo"] or "-",
+                target_hosts or "-",
+                split_res["ai_loc"] or "-",
+                split_res["ai_colo"] or "-",
             ),
             "meta": split_meta,
         })
@@ -1107,6 +1252,9 @@ def redact_preflight_for_display(payload, mask=False):
             for key in ("ip", "cf_ip", "ai_ip"):
                 if meta.get(key):
                     meta[key] = mask_ip(meta[key])
+            for t in meta.get("targets") or []:
+                if isinstance(t, dict) and t.get("ip"):
+                    t["ip"] = mask_ip(t["ip"])
     return out
 
 
@@ -1135,7 +1283,8 @@ def format_preflight_text(payload, mask=False):
 
 def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
                   curl_fn=exec_curl_in_container, sleep_fn=time.sleep, now=None,
-                  geoip_host_fallback=False, host_curl_fn=None):
+                  geoip_host_fallback=False, host_curl_fn=None, split_urls=None,
+                  cf_trace_url=None, ai_trace_url=None):
     """Probe and evaluate one node; returns structured result dict and optional baseline update."""
     inst = norm_instance(inst)
     now = int(now if now is not None else time.time())
@@ -1217,7 +1366,16 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
     split_info = None
     warnings = []
     if check_split:
-        split_info = probe_cloudflare_split(inst, sample["ip"], sample["country"], curl_fn=curl_fn)
+        split_info = probe_multi_domain_split(
+            inst,
+            sample["ip"],
+            sample["country"],
+            curl_fn=curl_fn,
+            cf_trace_url=cf_trace_url,
+            split_urls=split_urls,
+            ai_trace_url=ai_trace_url,
+            restricted=get_restricted_countries(),
+        )
         if split_info.get("split_routing_detected"):
             warnings.append("split_routing_detected")
 
@@ -1250,8 +1408,13 @@ def redact_result_for_display(res, mask=False):
     out = json.loads(json.dumps(res))
     if isinstance(out.get("sample"), dict) and out["sample"].get("ip"):
         out["sample"]["ip"] = mask_ip(out["sample"]["ip"])
-    if isinstance(out.get("split_check"), dict) and out["split_check"].get("cf_ip"):
-        out["split_check"]["cf_ip"] = mask_ip(out["split_check"]["cf_ip"])
+    if isinstance(out.get("split_check"), dict):
+        for key in ("cf_ip", "ai_ip"):
+            if out["split_check"].get(key):
+                out["split_check"][key] = mask_ip(out["split_check"][key])
+        for t in out["split_check"].get("targets") or []:
+            if isinstance(t, dict) and t.get("ip"):
+                t["ip"] = mask_ip(t["ip"])
     return out
 
 
@@ -1306,6 +1469,11 @@ def main(argv=None):
     ap.add_argument("--doh-urls", default="", help="Comma-separated DoH endpoint URLs (overrides defaults/EGRESS_GUARD_DOH_URLS)")
     ap.add_argument("--cf-trace-url", default="", help="Override general Cloudflare /cdn-cgi/trace URL")
     ap.add_argument("--ai-trace-url", default="", help="Override target AI domain /cdn-cgi/trace URL")
+    ap.add_argument(
+        "--split-urls",
+        default="",
+        help="Comma-separated target /cdn-cgi/trace URLs for --check-split/--preflight (default: claude.ai, api.anthropic.com, platform.claude.com)",
+    )
     ap.add_argument(
         "--geoip-host-fallback",
         action="store_true",
@@ -1374,6 +1542,7 @@ def main(argv=None):
             doh_urls=doh_urls,
             cf_trace_url=args.cf_trace_url or None,
             ai_trace_url=args.ai_trace_url or None,
+            split_urls=args.split_urls or None,
             geoip_host_fallback=args.geoip_host_fallback,
         )
         save_preflight_summary(res)
@@ -1420,6 +1589,9 @@ def main(argv=None):
             lock_baseline=args.lock_baseline,
             check_split=args.check_split,
             geoip_host_fallback=args.geoip_host_fallback,
+            split_urls=args.split_urls or None,
+            cf_trace_url=args.cf_trace_url or None,
+            ai_trace_url=args.ai_trace_url or None,
         )
         results.append(res)
         if new_base:

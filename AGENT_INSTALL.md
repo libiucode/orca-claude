@@ -1,6 +1,6 @@
-# AGENT_INSTALL.md — AI Agent 一键自安装协议（orca-claude v2.5）
+# AGENT_INSTALL.md — AI Agent 一键自安装协议（orca-claude v2.7）
 
-> **Protocol Version**: `1.0` | **Target Release**: `v2.5.0`
+> **Protocol Version**: `1.0` | **Target Release**: `v2.7.0`
 > **适用助手**：Codex / Antigravity / Cursor / Claude Code / OpenCode / 任意具备终端能力的 AI 编程助手。
 
 本协议规定了 AI Agent 为用户自动安装、配置并验收 `orca-claude` 时的标准步骤、停止条件与安全红线。请严格按 **Step 0 → Step 4** 顺序执行，不得跳步，不得突破安全护栏。
@@ -162,7 +162,7 @@ orca-claude doctor --json
      ssh <USER@VPS_IP> "docker exec -it -u coder <INSTANCE_PREFIX>-claude-1 bash -lc 'claude auth login'"
      ```
 2. **上号前核对清单提醒**：
-   - 请务必先阅读并对照 **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)** 完成独立浏览器 Profile、固定同出口代理、以及成对语言环境（`intl.accept_languages` + `intl.selected_languages` 设为 `en-US,en`）核对后再点击授权；
+   - 请务必先阅读并对照 **[docs/SIGNIN_CHECKLIST.md](docs/SIGNIN_CHECKLIST.md)**：推荐优先使用 `bash scripts/init-firefox-signin-profile.sh`（macOS/Linux）或 `client/windows/init-firefox-signin-profile.ps1`（Windows）初始化**纯净原版 Firefox ESR 独立 Profile**（零调试端口、无自动化扩展、不改 UA），完成固定同出口代理及成对语言环境（`intl.accept_languages` / `intl.locale.requested` 设为 `en-US,en` / `en-US`）核对后再由本人点击授权；
    - 授权完成后，运行 `orca-claude doctor` 与 `orca-claude run --stream "Reply only OK"` 完成最终冒烟验收。
 
 ---
@@ -171,7 +171,7 @@ orca-claude doctor --json
 
 | 能力 | 命令 | 期望返回 |
 |---|---|---|
-| 能力探测 | `orca-claude capabilities --json` | `protocolVersion == "1.0"`, `version == "2.5.0"`, 零 SSH/外网耗时 |
-| 出口预检 | `orca-claude egress-check --preflight --json` | `ok == true`, `dohReachable == true`, `splitRoutingDetected == false` |
+| 能力探测 | `orca-claude capabilities --json` | `protocolVersion == "1.0"`, `version == "2.7.0"`, 零 SSH/外网耗时 |
+| 出口预检 | `orca-claude egress-check --preflight --json` | `ok == true`, `dohReachable == true`, `splitRoutingDetected == false`（含 `claude.ai` / `api.anthropic.com` / `platform.claude.com`） |
 | DoH 单检 | `orca-claude egress-check --check-doh --json` | `ok == true`, `dohReachable == true` |
 | 端到端验收 | `orca-claude doctor --json` | `ok == true`, `fail == 0` |

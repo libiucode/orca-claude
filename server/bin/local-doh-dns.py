@@ -12,8 +12,14 @@ Listens strictly on 127.0.0.1:53 (UDP + TCP) using Python 3.8+ standard library 
      local HTTP proxy bridge (`http://127.0.0.1:18080`) to numeric-IP DoH upstreams
      (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`) with a bounded TTL in-memory cache.
   3. Under IPv6-disabled containers (`--disable-aaaa`, enabled by default), `AAAA`
-     queries immediately return a clean `NOERROR` empty answer so clients never stall.
-  4. Never sends raw UDP/TCP port-53 packets to any public IP (preserves ORCA-KILLSWITCH).
+     queries immediately return a clean `NOERROR` empty answer so clients never stall;
+     similarly `--disable-type65` (enabled by default) suppresses Type 65 (`HTTPS`/`SVCB`)
+     records to avoid QUIC/IPv6/ECH hints conflicting with the IPv4 TCP proxy chain.
+  4. Fast 2.5s per-hop DoH failover fits within glibc's 5s UDP timeout window, validates
+     RFC 1035 RCODE (`SERVFAIL`/`REFUSED`/`FORMERR` immediately fail over without caching),
+     re-probes the primary upstream every 300s, and optionally publishes a sanitized
+     sequence-ordered health status file (`--status-file`).
+  5. Never sends raw UDP/TCP port-53 packets to any public IP (preserves ORCA-KILLSWITCH).
 """
 
 import argparse
@@ -22,6 +28,7 @@ from collections import OrderedDict
 import concurrent.futures
 import http.client
 import ipaddress
+import json
 import logging
 import logging.handlers
 import os
@@ -32,6 +39,7 @@ import socketserver
 import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import unquote, urlsplit
@@ -42,6 +50,8 @@ DEFAULT_PORT = 53
 DEFAULT_PROXY = "http://127.0.0.1:18080"
 DEFAULT_DOCKER_DNS = "127.0.0.11:53"
 DEFAULT_DOCKER_RESOLV = "/etc/resolv.conf.docker"
+DEFAULT_TIMEOUT = 2.5
+DEFAULT_PRIMARY_RETRY_SEC = 300.0
 DEFAULT_MAX_WORKERS = 16
 DEFAULT_MAX_QUEUE = 32
 DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -55,9 +65,13 @@ DEFAULT_DOH_URLS = (
 QTYPE_A = 1
 QTYPE_AAAA = 28
 QTYPE_OPT = 41
+QTYPE_HTTPS = 65
 RCODE_NOERROR = 0
 RCODE_FORMERR = 1
 RCODE_SERVFAIL = 2
+RCODE_NXDOMAIN = 3
+RCODE_REFUSED = 5
+FAILOVER_RCODES = frozenset((RCODE_FORMERR, RCODE_SERVFAIL, RCODE_REFUSED))
 
 INTERNAL_SUFFIXES = (
     ".internal",
@@ -243,6 +257,16 @@ def patch_txid(response, txid):
     return struct.pack("!H", txid & 0xFFFF) + response[2:]
 
 
+def validate_doh_response(wire_req, response):
+    """Validate RFC 1035 DNS header (length >= 12, matching TXID) and extract RCODE (byte 3 low 4 bits)."""
+    if not response or not isinstance(response, (bytes, bytearray)) or len(response) < 12:
+        return False, None
+    if not wire_req or len(wire_req) < 2 or response[:2] != wire_req[:2]:
+        return False, None
+    rcode = response[3] & 0x0F
+    return True, rcode
+
+
 def extract_min_ttl(response, min_ttl=10, max_ttl=300, neg_ttl=15):
     """Extract minimum RR TTL from a DNS response wire packet (bounds-checked)."""
     if not response or len(response) < 12:
@@ -384,10 +408,14 @@ class ProxyAwareDoHResolver:
         doh_urls=DEFAULT_DOH_URLS,
         docker_dns=("127.0.0.11", 53),
         disable_aaaa=True,
-        timeout=4.0,
+        disable_type65=True,
+        timeout=DEFAULT_TIMEOUT,
+        primary_retry_sec=DEFAULT_PRIMARY_RETRY_SEC,
         cache_max=1024,
+        status_file="",
         verbose=False,
         logger=None,
+        clock_fn=time.monotonic,
     ):
         self.proxy_url = proxy_url or DEFAULT_PROXY
         pu = urlsplit(self.proxy_url)
@@ -406,13 +434,112 @@ class ProxyAwareDoHResolver:
 
         self.docker_dns = (str(docker_dns[0]), int(docker_dns[1]))
         self.disable_aaaa = bool(disable_aaaa)
-        self.timeout = float(timeout)
+        self.disable_type65 = bool(disable_type65)
+        self.timeout = max(0.1, float(timeout))
+        self.primary_retry_sec = max(0.0, float(primary_retry_sec))
+        self.status_file = str(status_file or "").strip()
         self.verbose = bool(verbose)
         self.logger = logger
+        self._clock = clock_fn
         self.cache = TTLCache(max_entries=cache_max)
         self.ssl_ctx = ssl.create_default_context()
         self._pref_lock = threading.Lock()
         self._preferred_idx = 0
+        self._failover_since = None
+        self._last_primary_probe = None
+
+        self._status_lock = threading.Lock()
+        self._status_seq = 0
+        self._last_updated_ms = 0
+        self._consecutive_failures = 0
+        self._health_status = "ok"
+        self._last_health_snapshot = None
+        if self.status_file:
+            self._record_health(ok=True, preferred_idx=0)
+
+    def _write_status_file_locked(self, payload):
+        if not self.status_file:
+            return
+        raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        parent = os.path.dirname(os.path.abspath(self.status_file))
+        tmp_path = None
+        fd = -1
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".doh-status.", suffix=".tmp", dir=parent)
+            try:
+                os.fchmod(fd, 0o644)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(raw)
+                f.flush()
+            os.replace(tmp_path, self.status_file)
+            tmp_path = None
+        except PermissionError:
+            # Parent dir (e.g. /var/log under _proxy) may forbid temp file creation; fall back to in-place update.
+            try:
+                wfd = os.open(self.status_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                try:
+                    os.fchmod(wfd, 0o644)
+                except OSError:
+                    pass
+                with os.fdopen(wfd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+            except OSError as e:
+                self._log("status file write failed: {}".format(e))
+        except OSError as e:
+            self._log("status file write failed: {}".format(e))
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _record_health(self, ok, preferred_idx):
+        with self._status_lock:
+            if ok:
+                self._consecutive_failures = 0
+                self._health_status = "ok"
+            else:
+                self._consecutive_failures += 1
+                self._health_status = "dns_unavailable"
+            self._status_seq += 1
+            now_ms = int(time.time() * 1000)
+            if now_ms < self._last_updated_ms:
+                now_ms = self._last_updated_ms
+            self._last_updated_ms = now_ms
+            # Strictly sanitized payload: index & counters only (never proxy URLs, credentials, or IPs).
+            payload = {
+                "status": self._health_status,
+                "preferred_upstream_index": int(preferred_idx),
+                "consecutive_failures": int(self._consecutive_failures),
+                "seq": int(self._status_seq),
+                "updated_at_ms": int(now_ms),
+            }
+            self._last_health_snapshot = dict(payload)
+            if self.status_file:
+                self._write_status_file_locked(payload)
+            return dict(payload)
+
+    def get_health_status(self):
+        with self._status_lock:
+            if self._last_health_snapshot is not None:
+                return dict(self._last_health_snapshot)
+            return {
+                "status": self._health_status,
+                "preferred_upstream_index": int(self._preferred_idx),
+                "consecutive_failures": int(self._consecutive_failures),
+                "seq": int(self._status_seq),
+                "updated_at_ms": int(self._last_updated_ms),
+            }
 
     def _log(self, msg):
         if self.logger is not None:
@@ -526,16 +653,48 @@ class ProxyAwareDoHResolver:
     def query_doh(self, packet):
         # RFC 8484 Section 4.1: zero out query ID before sending over DoH.
         wire_req = b"\x00\x00" + packet[2:]
-        with self._pref_lock:
-            start = self._preferred_idx
         n = len(self.doh_urls)
-        for offset in range(n):
-            idx = (start + offset) % n
+        now = self._clock()
+        with self._pref_lock:
+            start = self._preferred_idx % n
+            probe_primary = False
+            if start != 0 and n > 1 and self.primary_retry_sec > 0:
+                ref_ts = self._last_primary_probe if self._last_primary_probe is not None else self._failover_since
+                if ref_ts is not None and (now - ref_ts) >= self.primary_retry_sec:
+                    probe_primary = True
+                    # Update probe timestamp under lock so concurrent callers do not herd-probe primary.
+                    self._last_primary_probe = now
+            if probe_primary:
+                candidates = [0] + [(start + off) % n for off in range(n) if (start + off) % n != 0]
+            else:
+                candidates = [(start + off) % n for off in range(n)]
+
+        for idx in candidates:
             resp = self._query_doh_single(self.doh_urls[idx], wire_req)
-            if resp is not None:
-                with self._pref_lock:
-                    self._preferred_idx = idx
-                return resp
+            if resp is None:
+                continue
+            valid, rcode = validate_doh_response(wire_req, resp)
+            if not valid:
+                self._log("DoH upstream[{}] returned invalid DNS header/TXID; failing over".format(idx))
+                continue
+            if rcode in FAILOVER_RCODES:
+                self._log("DoH upstream[{}] returned RCODE={}; failing over".format(idx, rcode))
+                continue
+            done_ts = self._clock()
+            with self._pref_lock:
+                self._preferred_idx = idx
+                if idx == 0:
+                    self._failover_since = None
+                    self._last_primary_probe = None
+                elif self._failover_since is None:
+                    self._failover_since = done_ts
+                    self._last_primary_probe = done_ts
+            self._record_health(ok=True, preferred_idx=idx)
+            return resp
+
+        with self._pref_lock:
+            cur_idx = self._preferred_idx
+        self._record_health(ok=False, preferred_idx=cur_idx)
         return None
 
     def resolve(self, packet, use_tcp=False):
@@ -553,6 +712,10 @@ class ProxyAwareDoHResolver:
 
         # Under IPv6-disabled containers, reply immediately with clean NOERROR empty for AAAA.
         if self.disable_aaaa and qtype == QTYPE_AAAA:
+            return build_empty_response(packet, q_end, rcode=RCODE_NOERROR)
+
+        # Suppress Type 65 (HTTPS/SVCB) records so clients do not chase QUIC/IPv6/ECH hints over IPv4 TCP proxy.
+        if self.disable_type65 and qtype == QTYPE_HTTPS:
             return build_empty_response(packet, q_end, rcode=RCODE_NOERROR)
 
         # Route single-label names (e.g. `mihomo`) & local domains to Docker embedded DNS.
@@ -791,6 +954,16 @@ def _env_int(name, default):
         return default
 
 
+def _env_float(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return float(str(raw).strip())
+    except ValueError:
+        return default
+
+
 def build_arg_parser():
     ap = argparse.ArgumentParser(description="Local proxy-aware DoH/DNS stub (127.0.0.1:53 UDP+TCP)")
     ap.add_argument("--listen", default=DEFAULT_LISTEN, help="Listen address (default: 127.0.0.1)")
@@ -829,7 +1002,37 @@ def build_arg_parser():
         action="store_false",
         help="Forward AAAA queries normally via DoH",
     )
-    ap.add_argument("--timeout", type=float, default=4.0, help="Upstream request timeout seconds (default: 4.0)")
+    disable_type65_default = os.environ.get("ORCA_DNS_DISABLE_TYPE65", "1") != "0"
+    ap.add_argument(
+        "--disable-type65",
+        dest="disable_type65",
+        action="store_true",
+        default=disable_type65_default,
+        help="Return clean NOERROR empty answer for Type 65 (HTTPS/SVCB) queries (default: on, env: ORCA_DNS_DISABLE_TYPE65)",
+    )
+    ap.add_argument(
+        "--enable-type65",
+        dest="disable_type65",
+        action="store_false",
+        help="Forward Type 65 (HTTPS/SVCB) queries normally via DoH",
+    )
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=_env_float("ORCA_DNS_TIMEOUT", DEFAULT_TIMEOUT),
+        help="Per-hop upstream DoH request timeout seconds (default: 2.5, env: ORCA_DNS_TIMEOUT)",
+    )
+    ap.add_argument(
+        "--primary-retry-sec",
+        type=float,
+        default=_env_float("ORCA_DNS_PRIMARY_RETRY_SEC", DEFAULT_PRIMARY_RETRY_SEC),
+        help="Seconds after failover before re-probing primary DoH upstream (default: 300, env: ORCA_DNS_PRIMARY_RETRY_SEC)",
+    )
+    ap.add_argument(
+        "--status-file",
+        default=os.environ.get("ORCA_DNS_STATUS_FILE", ""),
+        help="Optional sanitized JSON health status file path (env: ORCA_DNS_STATUS_FILE)",
+    )
     ap.add_argument("--cache-max", type=int, default=1024, help="Max bounded cache entries (default: 1024)")
     ap.add_argument(
         "--max-workers",
@@ -885,8 +1088,11 @@ def main(argv=None):
         doh_urls=doh_urls,
         docker_dns=docker_dns,
         disable_aaaa=args.disable_aaaa,
+        disable_type65=args.disable_type65,
         timeout=args.timeout,
+        primary_retry_sec=args.primary_retry_sec,
         cache_max=args.cache_max,
+        status_file=args.status_file,
         verbose=args.verbose,
         logger=logger,
     )
@@ -907,13 +1113,16 @@ def main(argv=None):
         os.replace(tmp, args.ready_file)
 
     logger.info(
-        "listening on %s:%d (UDP+TCP) | proxy=%s | docker_dns=%s:%d | disable_aaaa=%s | max_workers=%d | max_queue=%d",
+        "listening on %s:%d (UDP+TCP) | proxy=%s | docker_dns=%s:%d | timeout=%.1fs | primary_retry=%ds | disable_aaaa=%s | disable_type65=%s | max_workers=%d | max_queue=%d",
         args.listen,
         bound_port,
         args.proxy,
         docker_dns[0],
         docker_dns[1],
+        resolver.timeout,
+        int(resolver.primary_retry_sec),
         args.disable_aaaa,
+        args.disable_type65,
         server.max_workers,
         server.max_queue,
     )

@@ -24,7 +24,7 @@ $ConfigFile  = if ($env:ORCA_CLAUDE_CONFIG) { $env:ORCA_CLAUDE_CONFIG } else { J
 $JournalDir  = Join-Path $env:USERPROFILE ".orca-claude"
 $JournalFile = Join-Path $JournalDir "journal.tsv"
 
-$script:OrcaClaudeVersion   = "2.6.0"
+$script:OrcaClaudeVersion   = "2.7.0"
 $script:OrcaFleetMode       = if ($env:ORCA_FLEET_MODE) { $env:ORCA_FLEET_MODE } else { "docker-fleet" }
 $script:OrcaFleetHost       = $env:ORCA_FLEET_HOST
 $script:OrcaFleetSshKey     = Join-Path $ConfigDir "id_ed25519"

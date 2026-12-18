@@ -3,6 +3,7 @@
 import concurrent.futures
 import http.server
 import importlib.util
+import json
 import os
 import pathlib
 import shutil
@@ -76,6 +77,8 @@ class TestLocalDoHDNS(unittest.TestCase):
         self.doh_calls = []
         self.docker_calls = []
         self.doh_fail_first_url = False
+        self.doh_fail_all = False
+        self.doh_rcode_override = {}
 
         test_ref = self
         mod_ref = self.mod
@@ -93,15 +96,34 @@ class TestLocalDoHDNS(unittest.TestCase):
                 qname = q["qname"] if q else ""
                 qtype = q["qtype"] if q else 0
                 test_ref.doh_calls.append((self.path, ctype, qname, qtype))
+                if test_ref.doh_fail_all:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
                 if test_ref.doh_fail_first_url and "/doh1" in self.path:
                     self.send_response(503)
                     self.end_headers()
                     return
+                for key, rc_val in test_ref.doh_rcode_override.items():
+                    if key in self.path:
+                        if rc_val == "bad_txid":
+                            raw = mod_ref.build_empty_response(body, q["q_end"], rcode=0)
+                            resp = b"\xbe\xef" + raw[2:]
+                        else:
+                            resp = mod_ref.build_empty_response(body, q["q_end"], rcode=rc_val)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/dns-message")
+                        self.send_header("Content-Length", str(len(resp)))
+                        self.end_headers()
+                        self.wfile.write(resp)
+                        return
                 if qname == "api.example.com" and qtype == 1:
                     resp = build_a_response(body, "198.51.100.42", ttl=90)
-                elif qname == "api.example.com" and qtype == 28:
-                    # Return a synthetic NOERROR empty or AAAA test response
+                elif qname == "api.example.com" and qtype in (28, 65):
+                    # Return a synthetic NOERROR empty response
                     resp = mod_ref.build_empty_response(body, q["q_end"], rcode=0)
+                elif "/doh1" in self.path:
+                    resp = build_a_response(body, "198.51.100.11", ttl=60)
                 else:
                     resp = build_a_response(body, "203.0.113.7", ttl=60)
                 self.send_response(200)
@@ -364,6 +386,186 @@ class TestLocalDoHDNS(unittest.TestCase):
         for p in (log_path, rot1, rot2):
             self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
             self.assertLessEqual(p.stat().st_size, 4096)
+
+    def test_v27_default_timeout_is_2_5s_and_env_configurable(self):
+        self.assertAlmostEqual(self.mod.DEFAULT_TIMEOUT, 2.5)
+        ap = self.mod.build_arg_parser()
+        args = ap.parse_args([])
+        self.assertAlmostEqual(args.timeout, 2.5)
+        self.assertAlmostEqual(args.primary_retry_sec, 300.0)
+        self.assertTrue(args.disable_type65)
+
+        r_def = self.mod.ProxyAwareDoHResolver(proxy_url="http://127.0.0.1:{}".format(self.proxy_port))
+        self.assertAlmostEqual(r_def.timeout, 2.5)
+        self.assertAlmostEqual(r_def.primary_retry_sec, 300.0)
+        self.assertTrue(r_def.disable_type65)
+
+    def test_v27_rcode_failover_servfail_refused_formerr_vs_nxdomain(self):
+        # 1. SERVFAIL (2), REFUSED (5), FORMERR (1), and mismatched TXID must fail over to /doh2 and never cache failure
+        for label, rc_val in (("servfail", 2), ("refused", 5), ("formerr", 1), ("badtxid", "bad_txid")):
+            self.doh_calls.clear()
+            self.doh_rcode_override = {"/doh1": rc_val}
+            # Reset preferred back to primary 0 for each case
+            self.resolver._preferred_idx = 0
+            self.resolver._failover_since = None
+            self.resolver._last_primary_probe = None
+
+            qname = "rc-{}.example.com".format(label)
+            r = self._udp_query(qname, qtype=1, txid=0x6100)
+            _tx, flags = struct.unpack("!HH", r[:4])
+            self.assertEqual(flags & 0x0F, 0, msg="Expected NOERROR after failover for {}".format(label))
+            self.assertEqual(extract_a_ips(r), ["203.0.113.7"])
+            paths = [c[0] for c in self.doh_calls]
+            self.assertEqual(len(paths), 2)
+            self.assertIn("/doh1", paths[0])
+            self.assertIn("/doh2", paths[1])
+
+        # 2. NXDOMAIN (3) is an authoritative result: return directly without failover and cache it
+        self.doh_calls.clear()
+        self.doh_rcode_override = {"/doh1": 3}
+        self.resolver._preferred_idx = 0
+        self.resolver._failover_since = None
+        self.resolver._last_primary_probe = None
+
+        r_nx1 = self._udp_query("nonexistent.example.com", qtype=1, txid=0x6201)
+        _tx, flags1 = struct.unpack("!HH", r_nx1[:4])
+        self.assertEqual(flags1 & 0x0F, 3)  # NXDOMAIN
+        self.assertEqual(len(self.doh_calls), 1)
+        self.assertIn("/doh1", self.doh_calls[0][0])
+
+        # Second query hits cache (no extra DoH call)
+        r_nx2 = self._udp_query("nonexistent.example.com", qtype=1, txid=0x6202)
+        tx2, flags2 = struct.unpack("!HH", r_nx2[:4])
+        self.assertEqual(tx2, 0x6202)
+        self.assertEqual(flags2 & 0x0F, 3)
+        self.assertEqual(len(self.doh_calls), 1)
+
+    def test_v27_primary_reprobe_switches_back_after_interval(self):
+        resolver = self.mod.ProxyAwareDoHResolver(
+            proxy_url="http://127.0.0.1:{}".format(self.proxy_port),
+            doh_urls=[
+                "http://198.51.100.1/doh1",
+                "http://198.51.100.2/doh2",
+            ],
+            docker_dns=("127.0.0.1", self.docker_port),
+            primary_retry_sec=0.2,
+            timeout=2.5,
+        )
+        # Step 1: Primary fails -> switches to backup (/doh2, idx=1)
+        self.doh_fail_first_url = True
+        self.doh_calls.clear()
+        r1 = resolver.resolve(self.mod.build_dns_query("reprobe-1.example.com", qtype=1, txid=0x7001))
+        self.assertEqual(extract_a_ips(r1), ["203.0.113.7"])
+        self.assertEqual(resolver._preferred_idx, 1)
+
+        # Step 2: Primary recovers, but query before primary_retry_sec stays on backup (/doh2)
+        self.doh_fail_first_url = False
+        self.doh_calls.clear()
+        r2 = resolver.resolve(self.mod.build_dns_query("reprobe-2.example.com", qtype=1, txid=0x7002))
+        self.assertEqual(extract_a_ips(r2), ["203.0.113.7"])
+        self.assertEqual(len(self.doh_calls), 1)
+        self.assertIn("/doh2", self.doh_calls[0][0])
+        self.assertEqual(resolver._preferred_idx, 1)
+
+        # Step 3: Wait past primary_retry_sec -> probes primary (/doh1) and switches back to idx=0
+        time.sleep(0.25)
+        self.doh_calls.clear()
+        r3 = resolver.resolve(self.mod.build_dns_query("reprobe-3.example.com", qtype=1, txid=0x7003))
+        self.assertEqual(extract_a_ips(r3), ["198.51.100.11"])
+        self.assertEqual(len(self.doh_calls), 1)
+        self.assertIn("/doh1", self.doh_calls[0][0])
+        self.assertEqual(resolver._preferred_idx, 0)
+
+    def test_v27_disable_type65_returns_fast_noerror_empty_without_doh(self):
+        self.doh_calls.clear()
+        r = self._udp_query("api.example.com", qtype=65, txid=0x6501)
+        txid, flags, qd, an, ns, ar = struct.unpack("!HHHHHH", r[:12])
+        self.assertEqual(txid, 0x6501)
+        self.assertEqual(flags & 0x0F, 0)  # NOERROR
+        self.assertEqual((qd, an, ns, ar), (1, 0, 0, 0))
+        self.assertEqual(self.doh_calls, [])
+
+        # When disable_type65 is False, Type 65 forwards to DoH normally
+        self.resolver.disable_type65 = False
+        r2 = self._udp_query("api.example.com", qtype=65, txid=0x6502)
+        self.assertEqual(struct.unpack("!H", r2[:2])[0], 0x6502)
+        self.assertEqual(len(self.doh_calls), 1)
+        self.assertEqual(self.doh_calls[0][3], 65)
+
+    def test_v27_health_status_file_transitions_monotonic_seq_and_sanitized_schema(self):
+        status_path = self.tmp / "local-doh-dns.status"
+        resolver = self.mod.ProxyAwareDoHResolver(
+            proxy_url="http://user:pass@127.0.0.1:{}".format(self.proxy_port),
+            doh_urls=[
+                "http://198.51.100.1/doh1",
+                "http://198.51.100.2/doh2",
+            ],
+            docker_dns=("127.0.0.1", self.docker_port),
+            status_file=str(status_path),
+            timeout=2.5,
+        )
+        expected_keys = {"status", "preferred_upstream_index", "consecutive_failures", "seq", "updated_at_ms"}
+
+        def read_st():
+            raw = status_path.read_text(encoding="utf-8")
+            # Strictly zero proxy URLs, credentials, or upstream IPs leaked into status file
+            self.assertNotIn("http://", raw)
+            self.assertNotIn("user:pass", raw)
+            self.assertNotIn("198.51.100.1", raw)
+            data = json.loads(raw)
+            self.assertEqual(set(data.keys()), expected_keys)
+            return data
+
+        # 1. Initial ok
+        st0 = read_st()
+        self.assertEqual(st0["status"], "ok")
+        self.assertEqual(st0["preferred_upstream_index"], 0)
+        self.assertEqual(st0["consecutive_failures"], 0)
+        self.assertEqual(st0["seq"], 1)
+
+        # 2. All upstreams fail -> dns_unavailable, consecutive_failures increments, seq advances
+        self.doh_fail_all = True
+        r_fail1 = resolver.resolve(self.mod.build_dns_query("down-1.example.com", qtype=1, txid=0x8001))
+        self.assertEqual(struct.unpack("!HH", r_fail1[:4])[1] & 0x0F, 2)  # SERVFAIL
+        st1 = read_st()
+        self.assertEqual(st1["status"], "dns_unavailable")
+        self.assertEqual(st1["consecutive_failures"], 1)
+        self.assertGreater(st1["seq"], st0["seq"])
+
+        r_fail2 = resolver.resolve(self.mod.build_dns_query("down-2.example.com", qtype=1, txid=0x8002))
+        self.assertEqual(struct.unpack("!HH", r_fail2[:4])[1] & 0x0F, 2)
+        st2 = read_st()
+        self.assertEqual(st2["status"], "dns_unavailable")
+        self.assertEqual(st2["consecutive_failures"], 2)
+        self.assertGreater(st2["seq"], st1["seq"])
+
+        # 3. Backup upstream recovers -> ok, consecutive_failures resets to 0, seq advances
+        self.doh_fail_all = False
+        self.doh_fail_first_url = True
+        r_ok = resolver.resolve(self.mod.build_dns_query("recover.example.com", qtype=1, txid=0x8003))
+        self.assertEqual(extract_a_ips(r_ok), ["203.0.113.7"])
+        st3 = read_st()
+        self.assertEqual(st3["status"], "ok")
+        self.assertEqual(st3["preferred_upstream_index"], 1)
+        self.assertEqual(st3["consecutive_failures"], 0)
+        self.assertGreater(st3["seq"], st2["seq"])
+        self.assertGreaterEqual(st3["updated_at_ms"], st2["updated_at_ms"])
+
+        # 4. Concurrent queries preserve strictly monotonic seq with zero corruption
+        self.doh_fail_first_url = False
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [
+                pool.submit(
+                    resolver.resolve,
+                    self.mod.build_dns_query("conc-{}.example.com".format(i), qtype=1, txid=0x8100 + i),
+                )
+                for i in range(16)
+            ]
+            for f in futs:
+                self.assertEqual(struct.unpack("!HH", f.result(timeout=5.0)[:4])[1] & 0x0F, 0)
+        st4 = read_st()
+        self.assertEqual(st4["status"], "ok")
+        self.assertEqual(st4["seq"], st3["seq"] + 16)
 
 
 if __name__ == "__main__":

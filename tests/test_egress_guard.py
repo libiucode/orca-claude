@@ -458,6 +458,101 @@ class TestEgressGuardV24MockHttp(unittest.TestCase):
         self.assertEqual(c5["level"], "high")
         self.assertIn("ip_churn_high", c5["warning"])
 
+    def test_v27_platform_claude_com_default_split_domains_and_subdomain_divergence(self):
+        old_ai = os.environ.pop("EGRESS_GUARD_AI_TRACE_URL", None)
+        old_sp = os.environ.pop("EGRESS_GUARD_SPLIT_URLS", None)
+        try:
+            g = load_guard(self.tmp)
+            defaults = g.get_split_trace_urls()
+            self.assertEqual(
+                defaults,
+                [
+                    "https://claude.ai/cdn-cgi/trace",
+                    "https://api.anthropic.com/cdn-cgi/trace",
+                    "https://platform.claude.com/cdn-cgi/trace",
+                ],
+            )
+
+            # 1. All three default domains + cloudflare.com agree -> PASS
+            seen_urls = []
+            def consistent_curl(inst, url, mt):
+                seen_urls.append(url)
+                if "cdn-cgi/trace" in url:
+                    return (0, "fl=1\nip=198.51.100.40\nloc=US\ncolo=SJC\n", "", 200)
+                if "dns-query" in url:
+                    return (0, "ok", "", 200)
+                return (
+                    0,
+                    json.dumps({
+                        "status": "success",
+                        "query": "198.51.100.40",
+                        "country": "United States",
+                        "countryCode": "US",
+                        "timezone": "America/Los_Angeles",
+                        "as": "AS64501 Example ISP",
+                        "org": "Example ISP",
+                    }),
+                    "",
+                    200,
+                )
+
+            pf_ok = g.run_preflight(inst="claude-1", expected_tz="America/Los_Angeles", curl_fn=consistent_curl)
+            self.assertTrue(pf_ok["ok"])
+            self.assertFalse(pf_ok["splitRoutingDetected"])
+            self.assertIn("https://claude.ai/cdn-cgi/trace", seen_urls)
+            self.assertIn("https://api.anthropic.com/cdn-cgi/trace", seen_urls)
+            self.assertIn("https://platform.claude.com/cdn-cgi/trace", seen_urls)
+            split_chk = [c for c in pf_ok["checks"] if c["id"] == "split_routing"][0]
+            self.assertEqual(split_chk["status"], "PASS")
+            hosts = [t["host"] for t in split_chk["meta"]["targets"]]
+            self.assertEqual(hosts, ["claude.ai", "api.anthropic.com", "platform.claude.com"])
+
+            # 2. Only platform.claude.com diverges -> Fail-Closed splitRoutingDetected=True
+            def platform_diverged_curl(inst, url, mt):
+                if "platform.claude.com" in url:
+                    return (0, "fl=9\nip=203.0.113.88\nloc=DE\ncolo=FRA\n", "", 200)
+                return consistent_curl(inst, url, mt)
+
+            pf_bad = g.run_preflight(inst="claude-1", expected_tz="America/Los_Angeles", curl_fn=platform_diverged_curl)
+            self.assertFalse(pf_bad["ok"])
+            self.assertTrue(pf_bad["splitRoutingDetected"])
+            bad_chk = [c for c in pf_bad["checks"] if c["id"] == "split_routing"][0]
+            self.assertEqual(bad_chk["status"], "FAIL")
+            self.assertIn("platform.claude.com", bad_chk["detail"])
+
+            # Redaction masks target IPs as well
+            masked = g.redact_preflight_for_display(pf_bad, mask=True)
+            m_chk = [c for c in masked["checks"] if c["id"] == "split_routing"][0]
+            self.assertEqual(m_chk["meta"]["targets"][2]["ip"], "203.0.*.*")
+
+            # 3. evaluate_node(--check-split) also detects platform.claude.com split routing
+            base = {"claude-1": {"ip": "198.51.100.40", "country": "US", "asn": "AS64501", "org": "ISP", "locked_at": "2026-01-01T00:00:00Z"}}
+            ev, _ = g.evaluate_node("claude-1", base, check_split=True, curl_fn=platform_diverged_curl)
+            self.assertIn("split_routing_detected", ev["warning"])
+            self.assertTrue(ev["split_check"]["split_routing_detected"])
+            self.assertEqual(len(ev["split_check"]["targets"]), 3)
+            self.assertEqual(ev["split_check"]["targets"][2]["host"], "platform.claude.com")
+        finally:
+            if old_ai is not None:
+                os.environ["EGRESS_GUARD_AI_TRACE_URL"] = old_ai
+            if old_sp is not None:
+                os.environ["EGRESS_GUARD_SPLIT_URLS"] = old_sp
+
+    def test_v27_cli_split_urls_override_with_mock_http(self):
+        self._set_healthy_routes(ip="198.51.100.10", cc="US", tz="America/Los_Angeles")
+        self.routes["/claude-trace"] = (200, "text/plain", "fl=1\nip=198.51.100.10\nloc=US\ncolo=SJC\n")
+        self.routes["/api-trace"] = (200, "text/plain", "fl=2\nip=198.51.100.10\nloc=US\ncolo=SJC\n")
+        self.routes["/platform-trace"] = (200, "text/plain", "fl=3\nip=203.0.113.99\nloc=DE\ncolo=FRA\n")
+        split_csv = "{0}/claude-trace,{0}/api-trace,{0}/platform-trace".format(self.base)
+        rc, out, err = self._run_cli(["--preflight", "--split-urls", split_csv, "--json"])
+        self.assertEqual(rc, 2, msg=err)
+        d = json.loads(out)
+        self.assertFalse(d["ok"])
+        self.assertTrue(d["splitRoutingDetected"])
+        chk = [c for c in d["checks"] if c["id"] == "split_routing"][0]
+        self.assertEqual(len(chk["meta"]["targets"]), 3)
+        self.assertIn("platform-trace", chk["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

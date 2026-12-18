@@ -215,7 +215,7 @@ PROXY_EOF
   SUPERVISOR_ARGS+=(--enable-bridge)
   echo "[orca-node] Egress proxy bridge configured on 127.0.0.1:18080 (user=_proxy, TZ=${TZ}, gost log=${GOST_LOG_LEVEL})"
 
-  # v2.5/v2.6: Local proxy-aware DoH/DNS stub on 127.0.0.1:53 (UDP+TCP), supervised as _proxy.
+  # v2.5/v2.6/v2.7: Local proxy-aware DoH/DNS stub on 127.0.0.1:53 (UDP+TCP), supervised as _proxy.
   # Preserves Docker embedded DNS in /etc/resolv.conf.docker and switches /etc/resolv.conf
   # in-place to `nameserver 127.0.0.1` once ready.
   if [ "${ORCA_LOCAL_DNS_STUB:-1}" != "0" ] && [ -x /usr/local/bin/local-doh-dns.py ]; then
@@ -223,6 +223,12 @@ PROXY_EOF
       cp /etc/resolv.conf /etc/resolv.conf.docker
       chmod 644 /etc/resolv.conf.docker
     fi
+    # Sanitized DNS health status file (index/counters only, zero proxy URLs/creds/IPs):
+    # owned by _proxy:_proxy with 0644 so coder can read-only inspect DNS health.
+    export ORCA_DNS_STATUS_FILE="${ORCA_DNS_STATUS_FILE:-/var/log/local-doh-dns.status}"
+    touch "${ORCA_DNS_STATUS_FILE}"
+    chown _proxy:_proxy "${ORCA_DNS_STATUS_FILE}"
+    chmod 644 "${ORCA_DNS_STATUS_FILE}"
     SUPERVISOR_ARGS+=(--enable-dns)
     echo "[orca-node] Local proxy-aware DoH DNS stub configured on 127.0.0.1:53 (user=_proxy, docker backup: /etc/resolv.conf.docker)"
   fi

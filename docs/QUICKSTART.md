@@ -73,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File .\orca-client-my-laptop\install-bundle.
 
 ### A.4 由本人完成一次 Claude 账号登录并跑通第一条命令
 
-> 上号前请先核对 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)**（干净独立浏览器 Profile、固定同出口代理、成对语言对齐 `en-US,en`）。
+> 上号前请先核对 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)**（v2.7 推荐运行 `bash scripts/init-firefox-signin-profile.sh --socks-port 1080` 或 Windows `client/windows/init-firefox-signin-profile.ps1` 初始化纯净原版 Firefox ESR 独立 Profile，确保固定同出口代理与成对语言 `en-US,en`）。
 
 ```bash
 # 0. 若配置了代理，先执行一次性出口 + DoH + SNI 分流预检
@@ -141,7 +141,7 @@ printf '%s\n' 'http://mihomo:10012' | /opt/orca-fleet/bin/add-instance.sh --neut
 # 3. 锁定出口基准（防代理漂移熔断）
 /opt/orca-fleet/bin/egress-guard.sh --lock-baseline
 
-# 4. 对照 docs/SIGNIN_CHECKLIST.md 后，在每个容器内由账号持有人本人登录一次 Claude
+# 4. 对照 docs/SIGNIN_CHECKLIST.md（推荐用 scripts/init-firefox-signin-profile.sh 准备纯净 Firefox ESR Profile），在每个容器内由账号持有人本人登录一次 Claude
 docker exec -it -u coder dev-claude-1 bash -lc 'claude auth login'
 
 # 5. 检查服务端总览

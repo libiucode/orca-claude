@@ -23,14 +23,53 @@ orca-claude doctor
 必须全部确认以下 4 项均正常后再打开浏览器：
 - [ ] **无受限地区**：`egress_geo` 为 `PASS`，出口国家/地区为官方支持地区；
 - [ ] **DoH 加密 DNS 畅通**：`dohReachable=True`（至少 1 个数字 IP DoH 端点 `1.1.1.1` / `8.8.8.8` / `9.9.9.9` 可达）；
-- [ ] **无 SNI / 域名暗中分流**：`splitRoutingDetected=False`（常规出口 IP、通用 Cloudflare `/cdn-cgi/trace` 与目标 AI 域名 `/cdn-cgi/trace` 出口 IP 三者完全一致）；
+- [ ] **无 SNI / 域名暗中分流**：`splitRoutingDetected=False`（常规出口 IP、通用 Cloudflare `/cdn-cgi/trace` 与目标 AI 域名 `claude.ai` / `api.anthropic.com` / `platform.claude.com` `/cdn-cgi/trace` 出口 IP 全部一致，确保 OAuth 令牌刷新域不走分流）；
 - [ ] **时区与出口一致**：容器/系统 `TZ` 与 `recommendedTz` 一致（例如美西出口设为 `America/Los_Angeles`，美东设为 `America/New_York`）。
 
 > 若任何一项为 `FAIL`，**不要强行尝试登录**，请先按第 4 步排障表修复代理/DNS/分流规则并重跑 `--preflight` 直至通过。
 
 ---
 
-## 第 2 步：使用干净独立浏览器 Profile + 同一固定出口代理
+## 首选方案：纯净原版 Firefox ESR 独立 Profile 登录（v2.7 推荐）
+
+> **实测背景**：近期 Chromium 156+ 在 OAuth / 第三方账号登录流程中频繁出现 **`Couldn't complete sign-in`** 或 **`We couldn't verify your browser`** 校验拦截（尤其在独立干净 Profile 或代理环境下）。优先使用**纯净原版 Firefox ESR** 搭配最小防泄露 `user.js` 独立 Profile 完成人工登录，可显著提高一次通过率并规避 WebRTC / QUIC / TRR 旁路泄露。
+
+### 一键初始化干净 Firefox ESR Profile（生成 `user.js`，绝不代登）
+
+```bash
+# macOS / Linux（可选指定本地 SOCKS5 代理端口，如 1080）
+bash scripts/init-firefox-signin-profile.sh --socks-port 1080
+
+# 如需指定固定目录、代理主机或覆盖已有 user.js：
+bash scripts/init-firefox-signin-profile.sh \
+  --dir ~/.orca-claude/firefox-profiles/claude-1 \
+  --socks-host 127.0.0.1 \
+  --socks-port 1080 \
+  --lang en-US \
+  --force
+```
+
+```powershell
+# Windows PowerShell 5.1 / 7+（自动通过 icacls 收紧为当前用户专属权限）
+powershell -ExecutionPolicy Bypass -File .\client\windows\init-firefox-signin-profile.ps1 -SocksPort 1080
+```
+
+脚本仅创建 `0700` 隔离目录与 `0600` 的 `user.js`（写入成对语言 `intl.accept_languages = "en-US,en"`、`intl.locale.requested = "en-US"`、禁用 WebRTC `media.peerconnection.enabled = false`、禁用 HTTP/3 `network.http.http3.enable = false`、禁用内置 TRR `network.trr.mode = 5`、以及 SOCKS5 远端解析 `network.proxy.socks_remote_dns = true` 与禁直连回退 `network.proxy.failover_direct = false`），随后只打印一条纯净原版启动命令：
+
+```bash
+firefox --no-remote --profile "<profile_dir>"
+```
+
+### 纯净原版 Firefox ESR 上号核对项
+
+- [ ] **无控制端口**：启动命令绝不附加 `--remote-debugging-port`、Marionette、BiDi 或任何远程调试端口；
+- [ ] **无自动化扩展**：Profile 内不安装任何自动化插件、Header 篡改扩展或脚本注入器；
+- [ ] **不改 UA**：保持原版 Firefox ESR 自然 User-Agent，绝不伪造浏览器指纹；
+- [ ] **由本人完成操作**：在弹出的原版浏览器窗口中直接粘贴官方登录链接，由账号持有人本人完成验证与授权。
+
+---
+
+## 第 2 步：使用干净独立浏览器 Profile + 同一固定出口代理（通用 / Chromium 备选核对）
 
 - [ ] **新建独立浏览器 Profile**（或独立无痕/隔离 Profile 目录，1 个账号固定对应 1 个干净 Profile）；
 - [ ] **绝不混用日常浏览器**：不要在已登录大量国内站点、装满无关插件、或登录过其他 Claude 账号的日常浏览器里完成授权；
@@ -88,6 +127,7 @@ orca-claude run --stream "Reply only OK"
 
 | 现象 / 报错 | 最常见根因 | 排查与修复动作 |
 |---|---|---|
+| Chromium 156+ 报 `Couldn't complete sign-in` / `We couldn't verify your browser` | Chromium 近期对独立/代理环境的 OAuth 浏览器完整性校验收紧 | 优先改用上方 **纯净原版 Firefox ESR 独立 Profile**（运行 `scripts/init-firefox-signin-profile.sh` 或 `client/windows/init-firefox-signin-profile.ps1` 生成干净 `user.js` 后，以无调试端口的 `firefox --no-remote --profile "<dir>"` 由本人手动登录） |
 | 邮箱验证或回调直接报 `HTTP 403 sign_in_not_permitted` | (1) 浏览器叠加了 `--disable-blink-features=AutomationControlled` / `--no-first-run` / `--no-default-browser-check` 或在 `en_US` 环境过度覆写 `Preferences`/`--lang=en-US`；(2) 使用了单出口 VPS/机房 IP 或高风险共享出口 | 移除上述启动旗标、改用自然默认干净 Profile；确认出口为纯净住宅/ISP IP 后重跑 `orca-claude egress-check --preflight` |
 | 绑卡/升级订阅被 Stripe 直接拒付 | 出口 IP 属于机房/VPS 段、代理地区与发卡行风控不匹配、或短时间内频繁切换多个出口 IP | 切换至长期稳定的住宅/ISP 固定出口并避免 30 天内高频换 IP（观察 `egress-guard` 的 30 天 `ip_churn_30d` 告警） |
 | 提示 `account is on hold` / `claude.ai/restricted` | 账号已被上游人工/风控受限（非重试类错误） | 切勿反复重试；`fleet-run.py` 会自动熔断隔离该节点（24h 冷却），请账号持有人亲自通过官方支持渠道申诉核查 |

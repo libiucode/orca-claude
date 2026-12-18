@@ -121,7 +121,7 @@ class TestV25HardeningAndBaseline(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
         d = json.loads(p.stdout)
-        self.assertEqual(d["version"], "2.6.0")
+        self.assertEqual(d["version"], "2.7.0")
 
 
 if __name__ == "__main__":
