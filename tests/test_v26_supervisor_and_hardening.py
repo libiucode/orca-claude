@@ -53,7 +53,7 @@ def wait_for(predicate, timeout=5.0, interval=0.05):
 class TestV26Supervisor(unittest.TestCase):
     def setUp(self):
         self.mod = load_supervisor()
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="v26-sup-"))
+        self.tmp = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="v26-sup-")))
 
     def tearDown(self):
         shutil.rmtree(str(self.tmp), ignore_errors=True)
@@ -419,10 +419,10 @@ class TestV26HardeningContracts(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, timeout=5,
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
-        self.assertEqual(json.loads(p.stdout)["version"], "2.8.0")
+        self.assertEqual(json.loads(p.stdout)["version"], "2.8.1")
 
         ps = (ROOT / "client" / "windows" / "orca-claude.ps1").read_text(encoding="utf-8")
-        self.assertIn('"2.8.0"', ps)
+        self.assertIn('"2.8.1"', ps)
 
     def test_docs_cover_v26_supervisor_proxy_user_node_options_and_nolocal(self):
         arch = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")

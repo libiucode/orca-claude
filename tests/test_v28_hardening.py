@@ -785,10 +785,10 @@ class TestV28ContractsAndHardening(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
-        self.assertEqual(json.loads(p.stdout)["version"], "2.8.0")
+        self.assertEqual(json.loads(p.stdout)["version"], "2.8.1")
 
         ps = (ROOT / "client" / "windows" / "orca-claude.ps1").read_text(encoding="utf-8")
-        self.assertIn('"2.8.0"', ps)
+        self.assertIn('"2.8.1"', ps)
 
         arch = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
         ab = (ROOT / "docs" / "ANTI-BAN.md").read_text(encoding="utf-8")
@@ -798,7 +798,7 @@ class TestV28ContractsAndHardening(unittest.TestCase):
             for needle in ("/var/log/orca-proxy", "/run/orca-dns/status.json", "Apport", "tzdata-legacy", "v2.8"):
                 self.assertIn(needle, txt, msg="Missing '{}' in docs/{}".format(needle, doc_name))
         self.assertIn("v2.8", readme)
-        self.assertIn("2.8.0", agent_md)
+        self.assertIn("2.8.1", agent_md)
 
 
 if __name__ == "__main__":

@@ -517,7 +517,9 @@ class TestLocalDoHDNS(unittest.TestCase):
             self.assertEqual(set(data.keys()), expected_keys)
             return data
 
-        # 1. Initial ok
+        # 1. Status file is NOT prematurely written in __init__; published once server starts
+        self.assertFalse(status_path.exists())
+        resolver.publish_initial_health()
         st0 = read_st()
         self.assertEqual(st0["status"], "ok")
         self.assertEqual(st0["preferred_upstream_index"], 0)

@@ -38,7 +38,7 @@ class TestV25HardeningAndBaseline(unittest.TestCase):
             "umask 077",
             "/home/coder/.claude /home/coder/.codex /home/coder/.orca-data",
             "chmod 700",
-            "chmod -R go-rwx",
+            "chmod go-rwx",
             "ORCA_LOCAL_DNS_STUB",
             "/usr/local/bin/local-doh-dns.py",
             "/etc/resolv.conf.docker",
@@ -121,7 +121,7 @@ class TestV25HardeningAndBaseline(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
         d = json.loads(p.stdout)
-        self.assertEqual(d["version"], "2.8.0")
+        self.assertEqual(d["version"], "2.8.1")
 
 
 if __name__ == "__main__":

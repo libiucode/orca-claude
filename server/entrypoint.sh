@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Container runtime entrypoint for isolated Orca + Claude/Codex nodes (v2.8).
+# Container runtime entrypoint for isolated Orca + Claude/Codex nodes (v2.8.1).
 # Hardening guarantees:
 #   - `umask 077` & root-only system `PATH` enforced before any config, secret, or log file.
 #   - Supervisor runs via `/usr/bin/python3 -I /usr/local/bin/orca-supervisor.py` with pruned caps
@@ -21,24 +21,48 @@ if [ -f "/usr/share/zoneinfo/${TARGET_TZ}" ]; then
 fi
 export TZ="${TARGET_TZ}"
 
-# 2. Ensure isolated coder home, neutral workspace & relay paths exist (v2.4/v2.5/v2.6)
+# 2. Ensure isolated coder home, neutral workspace & relay paths exist (v2.4/v2.5/v2.6/v2.8.1)
 WS_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
 RELAY_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
-mkdir -p "${WS_DIR}" /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local/bin
-chown coder:coder /home/coder "${WS_DIR}" /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local /home/coder/.local/bin
-
-# v2.5/v2.6: Tighten permissions on sensitive auth/session/cache directories (0700, non-world-readable)
-for _sdir in /home/coder/.claude /home/coder/.codex /home/coder/.orca-data /home/coder/.npm; do
-  if [ -d "${_sdir}" ]; then
-    chown coder:coder "${_sdir}"
-    chmod 700 "${_sdir}"
-    chmod -R go-rwx "${_sdir}" 2>/dev/null || true
+# v2.8.1 (P1-01): Root only ensures top-level mount points exist as non-symlinks and adjusts ownership
+# with `chown -h`. All operations inside user-writable /home/coder execute dropped to `coder`.
+for _topdir in /home/coder "${WS_DIR}"; do
+  if [ -L "${_topdir}" ]; then
+    echo "[ERROR] refusing symlink at mount point: ${_topdir}" >&2
+    exit 1
+  fi
+  if [ ! -d "${_topdir}" ]; then
+    mkdir -p "${_topdir}"
+  fi
+  if [ ! -L "${_topdir}" ] && [ -d "${_topdir}" ]; then
+    chown -h coder:coder "${_topdir}"
   fi
 done
-if [ -f /home/coder/.codex/installation_id ]; then
-  chown coder:coder /home/coder/.codex/installation_id 2>/dev/null || true
-  chmod 600 /home/coder/.codex/installation_id 2>/dev/null || true
-fi
+
+# Drop to unprivileged `coder` (zero caps, no-new-privs) for all /home/coder directory creation
+# and sensitive directory permission tightening (skipping symlinks; regular files/dirs only).
+/usr/bin/setpriv --reuid=coder --regid=coder --clear-groups \
+  --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+  -- /usr/bin/env HOME=/home/coder USER=coder LOGNAME=coder \
+     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  /bin/bash -euo pipefail -c '
+    umask 077
+    for _d in /home/coder/workspaces /home/coder/.orca-data /home/coder/.claude /home/coder/.local /home/coder/.local/bin; do
+      if [ ! -L "${_d}" ] && [ ! -d "${_d}" ]; then
+        mkdir -p "${_d}"
+      fi
+    done
+    # Tighten permissions on sensitive auth/session/cache directories (0700, skip symlinks)
+    for _sdir in /home/coder/.claude /home/coder/.codex /home/coder/.orca-data /home/coder/.npm; do
+      if [ ! -L "${_sdir}" ] && [ -d "${_sdir}" ]; then
+        chmod 700 "${_sdir}" 2>/dev/null || true
+        /usr/bin/find -P "${_sdir}" -xdev \( -type d -o -type f \) -exec chmod go-rwx {} + 2>/dev/null || true
+      fi
+    done
+    if [ ! -L /home/coder/.codex ] && [ -d /home/coder/.codex ] && [ ! -L /home/coder/.codex/installation_id ] && [ -f /home/coder/.codex/installation_id ]; then
+      chmod 600 /home/coder/.codex/installation_id 2>/dev/null || true
+    fi
+  '
 
 # v2.8 (P2-05): Keep /opt/claude-code binary root-owned and non-writable by coder (0755)
 if [ -d /opt/claude-code ]; then
@@ -81,56 +105,109 @@ export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export NODE_USE_ENV_PROXY=1
 
-if [ ! -f /home/coder/.bashrc ]; then
-  cp /etc/skel/.bashrc /home/coder/.bashrc 2>/dev/null || touch /home/coder/.bashrc
-  chown coder:coder /home/coder/.bashrc
-fi
-# Upgrade legacy non-idempotent PATH prepend in persistent /home/coder/.bashrc volumes (v2.8 / P2-06)
-if grep -Fq 'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"' /home/coder/.bashrc 2>/dev/null; then
-  /usr/bin/python3 -I - /home/coder/.bashrc <<'PY'
-import os, sys, tempfile
-p = sys.argv[1]
-with open(p, "r", encoding="utf-8", errors="replace") as f:
-    lines = f.readlines()
-out = [ln for ln in lines if ln.strip() != 'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"']
-fd, tmp = tempfile.mkstemp(prefix=".bashrc.", dir=os.path.dirname(p))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.writelines(out)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, p)
-except Exception:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
-PY
-fi
-grep -q "ORCA_USER_DATA_PATH" /home/coder/.bashrc || cat >> /home/coder/.bashrc <<'RC_EOF'
-umask 077
-export ORCA_USER_DATA_PATH="/home/coder/.orca-data"
-[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
-RC_EOF
-chown coder:coder /home/coder/.bashrc
+# v2.8.1 (P1-01): Maintain /home/coder/.bashrc and /home/coder/.profile strictly as unprivileged `coder`
+# with O_NOFOLLOW + regular-file verification (zero root path operations on persistent user volume).
+/usr/bin/setpriv --reuid=coder --regid=coder --clear-groups \
+  --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+  -- /usr/bin/env HOME=/home/coder USER=coder LOGNAME=coder \
+     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  /usr/bin/python3 -I - <<'PY'
+import errno, os, stat, tempfile
 
-# Ensure /home/coder/.profile exists and loads /etc/profile.d/orca-env.sh without duplicating PATH
-if [ ! -f /home/coder/.profile ]; then
-  cat > /home/coder/.profile <<'PROF_EOF'
-# ~/.profile: executed by login shells for coder (managed by orca-claude v2.8)
-[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
-if [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ]; then
-  . "$HOME/.bashrc"
-fi
-PROF_EOF
-  chown coder:coder /home/coder/.profile
-  chmod 644 /home/coder/.profile
-elif ! grep -q "orca-env.sh" /home/coder/.profile 2>/dev/null; then
-  cat >> /home/coder/.profile <<'PROF_EOF'
-[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
-PROF_EOF
-  chown coder:coder /home/coder/.profile
-fi
+HOME = "/home/coder"
+LEGACY_PATH_LINE = 'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"'
+BASHRC_SNIPPET = (
+    'umask 077\n'
+    'export ORCA_USER_DATA_PATH="/home/coder/.orca-data"\n'
+    '[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh\n'
+)
+PROFILE_DEFAULT = (
+    '# ~/.profile: executed by login shells for coder (managed by orca-claude v2.8.1)\n'
+    '[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh\n'
+    'if [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ]; then\n'
+    '  . "$HOME/.bashrc"\n'
+    'fi\n'
+)
+PROFILE_SNIPPET = '[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh\n'
+
+def read_reg_nofollow(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return "missing", "", 0o644
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            return "skip", "", 0o644
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "skip", "", 0o644
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            fd = -1
+            return "ok", f.read(), stat.S_IMODE(st.st_mode) or 0o644
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+def atomic_write_reg(path, content, mode=0o644):
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return
+    except FileNotFoundError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=".rc.", dir=HOME)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(content)
+            f.flush()
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+# 1. Maintain ~/.bashrc (seed from /etc/skel/.bashrc if absent, drop legacy PATH prepend, ensure orca-env.sh)
+bashrc = os.path.join(HOME, ".bashrc")
+st_kind, text, mode = read_reg_nofollow(bashrc)
+if st_kind != "skip":
+    changed = False
+    if st_kind == "missing":
+        skel_kind, skel_text, _ = read_reg_nofollow("/etc/skel/.bashrc")
+        text = skel_text if skel_kind == "ok" else ""
+        changed = True
+    if LEGACY_PATH_LINE in text:
+        lines = text.splitlines(keepends=True)
+        text = "".join(ln for ln in lines if ln.strip() != LEGACY_PATH_LINE)
+        changed = True
+    if "ORCA_USER_DATA_PATH" not in text:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += BASHRC_SNIPPET
+        changed = True
+    if changed:
+        atomic_write_reg(bashrc, text, mode=mode)
+
+# 2. Maintain ~/.profile (ensure login shells source /etc/profile.d/orca-env.sh without duplicating PATH)
+profile = os.path.join(HOME, ".profile")
+p_kind, p_text, p_mode = read_reg_nofollow(profile)
+if p_kind == "missing":
+    atomic_write_reg(profile, PROFILE_DEFAULT, mode=0o644)
+elif p_kind == "ok" and "orca-env.sh" not in p_text:
+    if p_text and not p_text.endswith("\n"):
+        p_text += "\n"
+    p_text += PROFILE_SNIPPET
+    atomic_write_reg(profile, p_text, mode=p_mode)
+PY
 
 # 3. Per-container egress proxy bridge (hides upstream credentials from coder env, argv, and /proc)
 # Preferred (v2.6): mount secret file directly at /run/secrets/egress_proxy_url (root:root 0600)
@@ -371,6 +448,7 @@ exec "${SUP_CAP_WRAPPER[@]}" /usr/bin/python3 -I /usr/local/bin/orca-supervisor.
   -- /usr/bin/setpriv --reuid=coder --regid=coder --init-groups \
      --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
      -- /usr/bin/env PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        SHELL=/bin/bash \
      /opt/orca-server/bin/orca-ide serve \
        --bind 0.0.0.0 \
        --port "${PORT}" \

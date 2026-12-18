@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-orca-supervisor.py — Zero-dependency lightweight container process supervisor (Python 3.8+ stdlib, v2.8).
+orca-supervisor.py — Zero-dependency lightweight container process supervisor (Python 3.8+ stdlib, v2.8.1).
 
 Manages the container runtime stack after entrypoint.sh finishes one-time setup:
   1. Hardens core dumps (RLIMIT_CORE=0 + PR_SET_DUMPABLE=0 on Linux unless ORCA_ALLOW_CORE_DUMP=1).
@@ -22,6 +22,7 @@ Manages the container runtime stack after entrypoint.sh finishes one-time setup:
 
 import argparse
 import ctypes
+import errno
 import io
 import logging
 import logging.handlers
@@ -30,6 +31,7 @@ import pwd
 import resource
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -177,39 +179,65 @@ class _OwnedRotatingFileHandler(logging.handlers.RotatingFileHandler):
         super().__init__(filename, mode="a", maxBytes=max(1024, int(maxBytes)), backupCount=max(0, int(backupCount)), encoding="utf-8")
 
     def _apply_perms(self, path):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            os.chmod(path, 0o600)
+            fd = os.open(path, flags)
         except OSError:
-            pass
-        if self._owner_uid is not None or self._owner_gid is not None:
+            return
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return
             try:
-                os.chown(
-                    path,
-                    -1 if self._owner_uid is None else self._owner_uid,
-                    -1 if self._owner_gid is None else self._owner_gid,
-                )
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            if self._owner_uid is not None or self._owner_gid is not None:
+                try:
+                    os.fchown(
+                        fd,
+                        -1 if self._owner_uid is None else self._owner_uid,
+                        -1 if self._owner_gid is None else self._owner_gid,
+                    )
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
             except OSError:
                 pass
 
     def _open(self):
         flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
         if hasattr(os, "O_CLOEXEC"):
             flags |= os.O_CLOEXEC
         fd = os.open(self.baseFilename, flags, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        if self._owner_uid is not None or self._owner_gid is not None:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "Refusing non-regular log file", self.baseFilename)
             try:
-                os.fchown(
-                    fd,
-                    -1 if self._owner_uid is None else self._owner_uid,
-                    -1 if self._owner_gid is None else self._owner_gid,
-                )
+                os.fchmod(fd, 0o600)
             except OSError:
                 pass
-        return os.fdopen(fd, self.mode, encoding=self.encoding or "utf-8")
+            if self._owner_uid is not None or self._owner_gid is not None:
+                try:
+                    os.fchown(
+                        fd,
+                        -1 if self._owner_uid is None else self._owner_uid,
+                        -1 if self._owner_gid is None else self._owner_gid,
+                    )
+                except OSError:
+                    pass
+            return os.fdopen(fd, self.mode, encoding=self.encoding or "utf-8")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
 
     def doRollover(self):
         super().doRollover()
@@ -254,58 +282,200 @@ class RotatingPipeSink:
                 pass
 
 
-def truncate_log_tail(path, max_bytes=DEFAULT_DAEMON_LOG_MAX_BYTES, keep_bytes=DEFAULT_DAEMON_LOG_KEEP_BYTES):
+def _open_dir_nofollow(dir_path):
+    """
+    Walk `dir_path` component-by-component from `/` using O_RDONLY | O_DIRECTORY | O_NOFOLLOW.
+    Returns an open directory file descriptor, or -1 if any component is missing, a symlink,
+    or not a directory (eliminating symlink/TOCTOU path traversal).
+    """
+    if not dir_path or "\x00" in dir_path:
+        return -1
+    raw_parts = dir_path.split("/")
+    if ".." in raw_parts:
+        return -1
+    abs_path = dir_path if os.path.isabs(dir_path) else os.path.join(os.getcwd(), dir_path)
+    parts = [p for p in abs_path.split("/") if p and p != "."]
+    if ".." in parts:
+        return -1
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        cur_fd = os.open("/", dir_flags)
+    except OSError:
+        return -1
+    try:
+        for part in parts:
+            nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except OSError:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        return -1
+
+
+def _ensure_owned_dir_nofollow(dir_path, mode, uid=None, gid=None):
+    """
+    Create `dir_path` if absent (refusing symlinks) and apply fchown/fchmod only on a
+    component-pinned O_NOFOLLOW directory descriptor.
+    """
+    if not dir_path or os.path.islink(dir_path):
+        return False
+    try:
+        os.makedirs(dir_path, mode=mode, exist_ok=True)
+    except OSError:
+        return False
+    dfd = _open_dir_nofollow(dir_path)
+    if dfd < 0:
+        return False
+    try:
+        if uid is not None or gid is not None:
+            os.fchown(dfd, -1 if uid is None else uid, -1 if gid is None else gid)
+        os.fchmod(dfd, mode)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
+
+
+def truncate_log_tail(
+    path,
+    max_bytes=DEFAULT_DAEMON_LOG_MAX_BYTES,
+    keep_bytes=DEFAULT_DAEMON_LOG_KEEP_BYTES,
+    expected_uid=None,
+):
     """
     If `path` is a regular non-symlink file larger than `max_bytes`, atomically replace it
     with only its trailing `keep_bytes`, preserving uid/gid ownership and enforcing 0600 mode.
-    Returns True if truncated, False otherwise.
+    Walks every path component from `/` with O_DIRECTORY | O_NOFOLLOW and performs open, fstat,
+    temp-file creation (O_CREAT|O_EXCL|O_NOFOLLOW), and os.replace strictly relative to the
+    pinned parent directory FD (zero TOCTOU). Returns True if truncated, False otherwise.
     """
-    if not path:
+    if not path or "\x00" in path:
         return False
-    try:
-        st = os.lstat(path)
-    except OSError:
+    if ".." in path.split("/"):
         return False
-    if not os.path.isfile(path) or os.path.islink(path):
+    abs_path = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    parts = [p for p in abs_path.split("/") if p and p != "."]
+    if not parts or ".." in parts:
         return False
-    if st.st_size <= max_bytes:
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    parent_path = "/" + "/".join(parts[:-1])
+    base_name = parts[-1]
+
+    parent_fd = _open_dir_nofollow(parent_path)
+    if parent_fd < 0:
         return False
 
-    keep = max(1, min(int(keep_bytes), st.st_size))
-    parent = os.path.dirname(os.path.abspath(path))
-    fd, tmp_path = tempfile.mkstemp(prefix=".trunc.", suffix=".tmp", dir=parent)
+    src_fd = -1
+    tmp_fd = -1
+    tmp_name = None
     try:
-        os.fchmod(fd, 0o600)
+        parent_st = os.fstat(parent_fd)
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
-            os.fchown(fd, st.st_uid, st.st_gid)
+            src_fd = os.open(base_name, file_flags, dir_fd=parent_fd)
+        except OSError:
+            return False
+
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_nlink > 1:
+            return False
+        if expected_uid is not None and st.st_uid != expected_uid:
+            return False
+        # Refuse truncating a file whose owner does not match its non-root parent directory (hardlink guard)
+        if parent_st.st_uid != 0 and st.st_uid != parent_st.st_uid:
+            return False
+
+        if st.st_size <= max_bytes:
+            try:
+                os.fchmod(src_fd, 0o600)
+            except OSError:
+                pass
+            return False
+
+        keep = max(1, min(int(keep_bytes), st.st_size))
+        os.lseek(src_fd, st.st_size - keep, os.SEEK_SET)
+        chunks = []
+        rem = keep
+        while rem > 0:
+            chunk = os.read(src_fd, min(65536, rem))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            rem -= len(chunk)
+        tail = b"".join(chunks)
+
+        tmp_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        for _ in range(16):
+            cand = ".trunc.{}.{}.tmp".format(os.getpid(), os.urandom(6).hex())
+            try:
+                tmp_fd = os.open(cand, tmp_flags, 0o600, dir_fd=parent_fd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0 or tmp_name is None:
+            return False
+
+        os.fchmod(tmp_fd, 0o600)
+        try:
+            os.fchown(tmp_fd, st.st_uid, st.st_gid)
         except OSError:
             pass
-        with open(path, "rb") as src:
-            src.seek(-keep, os.SEEK_END)
-            tail = src.read(keep)
-        with os.fdopen(fd, "wb") as dst:
-            fd = -1
+        with os.fdopen(tmp_fd, "wb") as dst:
+            tmp_fd = -1
             dst.write(tail)
             dst.flush()
             os.fsync(dst.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
+        os.replace(tmp_name, base_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        tmp_name = None
         return True
+    except OSError:
+        return False
     finally:
-        if fd >= 0:
+        if src_fd >= 0:
             try:
-                os.close(fd)
+                os.close(src_fd)
             except OSError:
                 pass
-        if tmp_path:
+        if tmp_fd >= 0:
             try:
-                os.unlink(tmp_path)
+                os.close(tmp_fd)
             except OSError:
                 pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
 
 
 def tcp_ready(host, port, timeout=0.3):
@@ -324,7 +494,8 @@ def dns_loopback_probe(host, port, timeout=1.0):
     """
     Pure local loopback functional probe for local-doh-dns.py.
     Queries `localhost` (A, IN) over UDP and checks for a valid RFC 1035 response with
-    matching TXID, QR=1, and non-SERVFAIL RCODE. Never triggers external network traffic.
+    matching TXID, QR=1, RCODE=0 (NOERROR), ANCOUNT>=1, and non-empty body. Never triggers
+    external network traffic.
     """
     txid = 0x4F43
     # Header: TXID, RD=1 (0x0100), QDCOUNT=1, AN/NS/AR=0; Question: \x09localhost\x00 QTYPE=A(1) QCLASS=IN(1)
@@ -334,14 +505,19 @@ def dns_loopback_probe(host, port, timeout=1.0):
         sock.settimeout(float(timeout))
         sock.sendto(query, (host, int(port)))
         resp, _ = sock.recvfrom(4096)
-        if not resp or len(resp) < 12:
+        if not resp or len(resp) <= 12:
             return False
-        if resp[:2] != query[:2]:
+        resp_txid, flags, _qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", resp[:12])
+        if resp_txid != txid:
             return False
-        if (resp[2] & 0x80) == 0:
+        if (flags & 0x8000) == 0:
             return False
-        rcode = resp[3] & 0x0F
-        return rcode in (0, 3)
+        rcode = flags & 0x000F
+        if rcode != 0:
+            return False
+        if ancount < 1:
+            return False
+        return True
     except OSError:
         return False
     finally:
@@ -528,12 +704,47 @@ class ManagedSidecar:
             except Exception:
                 pass
 
+    def _cleanup_failed_start(self, proc):
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 1.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            else:
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+        finally:
+            for stream_name in ("stdout", "stderr"):
+                stream = getattr(proc, stream_name, None)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            self.proc = None
+            self._reader_thread = None
+
     def start(self):
         if self.pre_start is not None:
             self.pre_start()
         stdout_target = subprocess.PIPE if self.pipe_sink is not None else subprocess.DEVNULL
         stderr_target = subprocess.STDOUT if self.pipe_sink is not None else subprocess.DEVNULL
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             self.cmd,
             stdin=subprocess.DEVNULL,
             stdout=stdout_target,
@@ -543,20 +754,25 @@ class ManagedSidecar:
             bufsize=0 if self.pipe_sink is not None else -1,
             close_fds=True,
         )
-        self.started_at = time.monotonic()
-        self.next_restart_at = 0.0
-        self.consecutive_health_failures = 0
-        self.last_health_check_at = self.started_at
-        if self.pipe_sink is not None and self.proc.stdout is not None:
-            t = threading.Thread(
-                target=self._drain_pipe,
-                args=(self.proc.stdout,),
-                name="pipe-{}".format(self.name),
-                daemon=True,
-            )
-            t.start()
-            self._reader_thread = t
-        return self.proc.pid
+        try:
+            self.proc = proc
+            self.started_at = time.monotonic()
+            self.next_restart_at = 0.0
+            self.consecutive_health_failures = 0
+            self.last_health_check_at = self.started_at
+            if self.pipe_sink is not None and proc.stdout is not None:
+                t = threading.Thread(
+                    target=self._drain_pipe,
+                    args=(proc.stdout,),
+                    name="pipe-{}".format(self.name),
+                    daemon=True,
+                )
+                t.start()
+                self._reader_thread = t
+            return proc.pid
+        except Exception:
+            self._cleanup_failed_start(proc)
+            raise
 
     def _invoke_on_ready(self):
         if self.on_ready is None:
@@ -723,7 +939,17 @@ class OrcaSupervisor:
                     self._stop_all_sidecars()
                     return 128 + self._stop_signal
 
-                pid = sc.start()
+                try:
+                    pid = sc.start()
+                except Exception as exc:
+                    err_tag = (
+                        "{}(errno={})".format(type(exc).__name__, exc.errno)
+                        if isinstance(exc, OSError) and exc.errno is not None
+                        else type(exc).__name__
+                    )
+                    self._log(logging.ERROR, "%s failed to start (%s); aborting fail-closed", sc.name, err_tag)
+                    self._stop_all_sidecars()
+                    return 1
                 self._log(logging.INFO, "started %s (pid=%d)", sc.name, pid)
                 if not sc.wait_ready(stop_check=self._is_stopping):
                     if self._is_stopping():
@@ -789,7 +1015,28 @@ class OrcaSupervisor:
                                 delay,
                             )
                         elif now >= sc.next_restart_at:
-                            pid = sc.start()
+                            try:
+                                pid = sc.start()
+                            except Exception as exc:
+                                fail_now = time.monotonic()
+                                if sc.proc is not None:
+                                    sc.stop(timeout=min(self.sidecar_stop_timeout, 1.0))
+                                    sc.proc = None
+                                sc.started_at = fail_now
+                                delay = sc.schedule_restart(fail_now)
+                                err_tag = (
+                                    "{}(errno={})".format(type(exc).__name__, exc.errno)
+                                    if isinstance(exc, OSError) and exc.errno is not None
+                                    else type(exc).__name__
+                                )
+                                self._log(
+                                    logging.WARNING,
+                                    "%s restart launch failed (%s); scheduling retry in %.2fs",
+                                    sc.name,
+                                    err_tag,
+                                    delay,
+                                )
+                                continue
                             sc.restart_count += 1
                             self._log(
                                 logging.INFO,
@@ -940,7 +1187,15 @@ def main(argv=None):
 
     try:
         # 1. Startup daemon.log truncation (>20 MiB -> tail 1 MiB, 0600, preserve owner)
-        if truncate_log_tail(args.daemon_log, args.daemon_log_max_bytes, args.daemon_log_keep_bytes):
+        daemon_expected_uid = None
+        if args.daemon_log == DEFAULT_DAEMON_LOG and os.geteuid() == 0:
+            daemon_expected_uid, _ = resolve_user_ids("coder")
+        if truncate_log_tail(
+            args.daemon_log,
+            args.daemon_log_max_bytes,
+            args.daemon_log_keep_bytes,
+            expected_uid=daemon_expected_uid,
+        ):
             logger.info("truncated oversized daemon log %s to tail %d bytes", args.daemon_log, args.daemon_log_keep_bytes)
 
         use_priv_drop = (not args.no_priv_drop) and bool(args.proxy_user) and (os.geteuid() == 0)
@@ -1000,23 +1255,17 @@ def main(argv=None):
             if args.dns_ready_file:
                 ready_dir = os.path.dirname(os.path.abspath(args.dns_ready_file))
                 if ready_dir:
-                    os.makedirs(ready_dir, mode=0o700, exist_ok=True)
                     if proxy_uid is not None:
-                        try:
-                            os.chown(ready_dir, proxy_uid, proxy_gid)
-                            os.chmod(ready_dir, 0o700)
-                        except OSError:
-                            pass
+                        _ensure_owned_dir_nofollow(ready_dir, 0o700, proxy_uid, proxy_gid)
+                    elif not os.path.islink(ready_dir):
+                        os.makedirs(ready_dir, mode=0o700, exist_ok=True)
             if args.dns_log:
                 dns_log_dir = os.path.dirname(os.path.abspath(args.dns_log))
                 if dns_log_dir and dns_log_dir != "/var/log":
-                    os.makedirs(dns_log_dir, mode=0o700, exist_ok=True)
                     if proxy_uid is not None:
-                        try:
-                            os.chown(dns_log_dir, proxy_uid, proxy_gid)
-                            os.chmod(dns_log_dir, 0o700)
-                        except OSError:
-                            pass
+                        _ensure_owned_dir_nofollow(dns_log_dir, 0o700, proxy_uid, proxy_gid)
+                    elif not os.path.islink(dns_log_dir):
+                        os.makedirs(dns_log_dir, mode=0o700, exist_ok=True)
 
             dns_cmd = [
                 dns_python_bin,
@@ -1035,13 +1284,7 @@ def main(argv=None):
             if args.dns_status_file:
                 status_dir = os.path.dirname(os.path.abspath(args.dns_status_file))
                 if status_dir and use_priv_drop and status_dir not in ("/var/log", "/tmp", "/run"):
-                    try:
-                        os.makedirs(status_dir, mode=0o755, exist_ok=True)
-                        if proxy_uid is not None:
-                            os.chown(status_dir, proxy_uid, proxy_gid)
-                            os.chmod(status_dir, 0o755)
-                    except OSError:
-                        pass
+                    _ensure_owned_dir_nofollow(status_dir, 0o755, proxy_uid, proxy_gid)
                 dns_cmd.extend(["--status-file", args.dns_status_file])
             if args.dns_max_workers > 0:
                 dns_cmd.extend(["--max-workers", str(args.dns_max_workers)])

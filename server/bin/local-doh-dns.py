@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-local-doh-dns.py — Zero-dependency local proxy-aware DoH/DNS stub for isolated containers (v2.8).
+local-doh-dns.py — Zero-dependency local proxy-aware DoH/DNS stub for isolated containers (v2.8.1).
 
 Listens strictly on 127.0.0.1:53 (UDP + TCP) using Python 3.8+ standard library only:
   1. `localhost` A queries are answered directly as `127.0.0.1` (RFC 6761) for fast loopback
@@ -383,7 +383,13 @@ def validate_doh_response(wire_req, response):
             req_q["qclass"],
         ):
             return False, None
-    rcode = response[3] & 0x0F
+    flags = struct.unpack("!H", response[2:4])[0]
+    tc = (flags & 0x0200) != 0
+    # Reject non-TC responses whose RR sections are truncated/malformed so failover kicks in.
+    # TC=1 responses may still pass through to the client (for TCP retry) but are never cached.
+    if not tc and extract_rr_ttl_offsets(response) is None:
+        return False, None
+    rcode = flags & 0x0F
     return True, rcode
 
 
@@ -391,7 +397,7 @@ def extract_rr_ttl_offsets(response):
     """
     Walk Answer/Authority/Additional sections of a DNS wire response and return a list of
     `(section_index, ttl_byte_offset, original_ttl)` for every non-OPT resource record.
-    Returns None if header/question parsing fails.
+    Returns None if header/question parsing fails OR any declared RR is truncated/malformed.
     """
     if not response or len(response) < 12:
         return None
@@ -408,12 +414,12 @@ def extract_rr_ttl_offsets(response):
         for _ in range(count):
             name, pos = _decode_dns_name(response, pos)
             if name is None or pos + 10 > n:
-                return entries
+                return None
             rtype, _rclass, rttl, rdlength = struct.unpack("!HHIH", response[pos : pos + 10])
             ttl_offset = pos + 4
             next_pos = pos + 10 + rdlength
             if next_pos > n:
-                return entries
+                return None
             if rtype != QTYPE_OPT:
                 entries.append((sec_idx, ttl_offset, rttl))
             pos = next_pos
@@ -422,7 +428,8 @@ def extract_rr_ttl_offsets(response):
 
 def extract_min_ttl(response, max_ttl=300, neg_ttl=15):
     """
-    Extract effective cache TTL from a DNS response wire packet (RFC 1035 compliant):
+    Extract effective cache TTL from a DNS response wire packet (RFC 1035 / RFC 2181 compliant):
+      - TC=1 (truncated) responses or packets with truncated RRs return 0 (MUST NOT cache).
       - Zero TTL in valid answers returns 0 (caller MUST NOT cache).
       - Positive answer TTL is clamped to [1, max_ttl] (never inflated to 10).
       - Empty NOERROR / NXDOMAIN uses Authority SOA TTL capped at neg_ttl (0 -> 0), or neg_ttl.
@@ -431,6 +438,8 @@ def extract_min_ttl(response, max_ttl=300, neg_ttl=15):
     if not response or len(response) < 12:
         return 0
     _, flags, _qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", response[:12])
+    if (flags & 0x0200) != 0:
+        return 0
     rcode = flags & 0x0F
     rrs = extract_rr_ttl_offsets(response)
     if rrs is None:
@@ -503,7 +512,9 @@ class TTLCache:
             return
         if ttl_offsets is None:
             parsed = extract_rr_ttl_offsets(payload)
-            ttl_offsets = tuple((off, orig) for _sec, off, orig in (parsed or ()))
+            if parsed is None:
+                return
+            ttl_offsets = tuple((off, orig) for _sec, off, orig in parsed)
         else:
             ttl_offsets = tuple(ttl_offsets)
         inserted_at = self._clock()
@@ -638,10 +649,13 @@ class ProxyAwareDoHResolver:
         self._status_seq = 0
         self._last_updated_ms = 0
         self._consecutive_failures = 0
-        self._health_status = "ok"
+        self._health_status = "starting"
         self._last_health_snapshot = None
-        if self.status_file:
-            self._record_health(ok=True, preferred_idx=0)
+
+    def publish_initial_health(self):
+        """Publish initial 'ok' health status after worker pool and listeners start cleanly."""
+        with self._pref_lock:
+            return self._record_health(ok=True, preferred_idx=self._preferred_idx)
 
     def _write_status_file_locked(self, payload):
         if not self.status_file:
@@ -715,16 +729,17 @@ class ProxyAwareDoHResolver:
             return dict(payload)
 
     def get_health_status(self):
-        with self._status_lock:
-            if self._last_health_snapshot is not None:
-                return dict(self._last_health_snapshot)
-            return {
-                "status": self._health_status,
-                "preferred_upstream_index": int(self._preferred_idx),
-                "consecutive_failures": int(self._consecutive_failures),
-                "seq": int(self._status_seq),
-                "updated_at_ms": int(self._last_updated_ms),
-            }
+        with self._pref_lock:
+            with self._status_lock:
+                if self._last_health_snapshot is not None:
+                    return dict(self._last_health_snapshot)
+                return {
+                    "status": self._health_status,
+                    "preferred_upstream_index": int(self._preferred_idx),
+                    "consecutive_failures": int(self._consecutive_failures),
+                    "seq": int(self._status_seq),
+                    "updated_at_ms": int(self._last_updated_ms),
+                }
 
     def _log(self, msg):
         if self.logger is not None:
@@ -745,17 +760,22 @@ class ProxyAwareDoHResolver:
         if use_tcp:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
+                deadline = self._clock() + timeout
                 sock.settimeout(timeout)
                 sock.connect((host, port))
+                rem = deadline - self._clock()
+                if rem <= 0.0:
+                    return None
+                sock.settimeout(rem)
                 sock.sendall(struct.pack("!H", len(packet)) + packet)
-                hdr = _recv_exact(sock, 2)
+                hdr = _recv_exact(sock, 2, deadline=deadline, clock_fn=self._clock)
                 if not hdr:
                     return None
                 resp_len = struct.unpack("!H", hdr)[0]
                 if resp_len < 12 or resp_len > 65535:
                     return None
-                return _recv_exact(sock, resp_len)
-            except OSError:
+                return _recv_exact(sock, resp_len, deadline=deadline, clock_fn=self._clock)
+            except (OSError, TimeoutError):
                 return None
             finally:
                 sock.close()
@@ -770,6 +790,47 @@ class ProxyAwareDoHResolver:
                 return None
             finally:
                 sock.close()
+
+    def _enforce_conn_deadline(self, conn, hop_deadline, resp=None):
+        rem = hop_deadline - self._clock()
+        if rem <= 0.0:
+            raise TimeoutError("DoH hop deadline exceeded")
+        if conn is not None:
+            conn.timeout = rem
+            sock = getattr(conn, "sock", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                sock.settimeout(rem)
+        if resp is not None:
+            fp = getattr(resp, "fp", None)
+            raw = getattr(fp, "raw", None) if fp is not None else None
+            rsock = getattr(raw, "_sock", None) if raw is not None else None
+            if rsock is not None and hasattr(rsock, "settimeout"):
+                rsock.settimeout(rem)
+        return rem
+
+    def _read_doh_body_with_deadline(self, conn, resp, hop_deadline, max_bytes=65536):
+        self._enforce_conn_deadline(conn, hop_deadline, resp=resp)
+        if isinstance(resp, http.client.HTTPResponse):
+            buf = bytearray()
+            while len(buf) < max_bytes:
+                self._enforce_conn_deadline(conn, hop_deadline, resp=resp)
+                want = min(4096, max_bytes - len(buf))
+                chunk = resp.read1(want)
+                if self._clock() > hop_deadline:
+                    raise TimeoutError("DoH body read exceeded hop deadline")
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if not resp.chunked and resp.length == 0:
+                    break
+            # Reject incomplete HTTP bodies when Content-Length was not satisfied before EOF
+            if not resp.chunked and resp.length is not None and resp.length > 0:
+                return None
+            return bytes(buf)
+        body = resp.read(max_bytes)
+        if self._clock() > hop_deadline:
+            raise TimeoutError("DoH body read exceeded hop deadline")
+        return body
 
     def _query_doh_single(self, doh_url, wire_query, timeout=None):
         u = urlsplit(doh_url)
@@ -794,34 +855,46 @@ class ProxyAwareDoHResolver:
             "Content-Length": str(len(wire_query)),
         }
         req_timeout = self.timeout if timeout is None else max(0.05, float(timeout))
+        hop_deadline = self._clock() + req_timeout
         conn = None
         try:
+            rem = self._enforce_conn_deadline(None, hop_deadline)
             if scheme == "https":
                 conn = http.client.HTTPSConnection(
                     self.proxy_host,
                     self.proxy_port,
-                    timeout=req_timeout,
+                    timeout=rem,
                     context=self.ssl_ctx,
                 )
                 tunnel_hdrs = {}
                 if self.proxy_auth_header:
                     tunnel_hdrs["Proxy-Authorization"] = self.proxy_auth_header
                 conn.set_tunnel(target_host, target_port, headers=tunnel_hdrs or None)
+                conn.connect()
+                self._enforce_conn_deadline(conn, hop_deadline)
                 conn.request("POST", path, body=wire_query, headers=headers)
             elif scheme == "http":
                 conn = http.client.HTTPConnection(
                     self.proxy_host,
                     self.proxy_port,
-                    timeout=req_timeout,
+                    timeout=rem,
                 )
                 if self.proxy_auth_header:
                     headers["Proxy-Authorization"] = self.proxy_auth_header
+                conn.connect()
+                self._enforce_conn_deadline(conn, hop_deadline)
                 conn.request("POST", doh_url, body=wire_query, headers=headers)
             else:
                 return None
 
+            self._enforce_conn_deadline(conn, hop_deadline)
             resp = conn.getresponse()
-            body = resp.read(65536)
+            if self._clock() > hop_deadline:
+                raise TimeoutError("DoH response headers exceeded hop deadline")
+            body = self._read_doh_body_with_deadline(conn, resp, hop_deadline, max_bytes=65536)
+            if body is None:
+                self._log("DoH {} rejected truncated HTTP body".format(doh_url))
+                return None
             ctype = ""
             if hasattr(resp, "getheader"):
                 val = resp.getheader("Content-Type")
@@ -877,6 +950,9 @@ class ProxyAwareDoHResolver:
                 break
             hop_timeout = min(self.timeout, remaining)
             resp = self._query_doh_single(self.doh_urls[idx], wire_req, timeout=hop_timeout)
+            if self._clock() > deadline:
+                self._log("DoH response discarded after total budget (%.2fs) expired" % self.total_budget)
+                break
             if resp is None:
                 continue
             valid, rcode = validate_doh_response(wire_req, resp)
@@ -887,6 +963,10 @@ class ProxyAwareDoHResolver:
                 self._log("DoH upstream[{}] returned RCODE={}; failing over".format(idx, rcode))
                 continue
             done_ts = self._clock()
+            if done_ts > deadline:
+                self._log("DoH response discarded after total budget (%.2fs) expired" % self.total_budget)
+                break
+            # Keep _preferred_idx update and status publication under unified lock order (_pref_lock -> _status_lock).
             with self._pref_lock:
                 self._preferred_idx = idx
                 if idx == 0:
@@ -895,12 +975,11 @@ class ProxyAwareDoHResolver:
                 elif self._failover_since is None:
                     self._failover_since = done_ts
                     self._last_primary_probe = done_ts
-            self._record_health(ok=True, preferred_idx=idx)
+                self._record_health(ok=True, preferred_idx=self._preferred_idx)
             return resp
 
         with self._pref_lock:
-            cur_idx = self._preferred_idx
-        self._record_health(ok=False, preferred_idx=cur_idx)
+            self._record_health(ok=False, preferred_idx=self._preferred_idx)
         return None
 
     def resolve(self, packet, use_tcp=False):
@@ -954,9 +1033,14 @@ class ProxyAwareDoHResolver:
         return patch_txid(resp, txid)
 
 
-def _recv_exact(sock, count):
+def _recv_exact(sock, count, deadline=None, clock_fn=time.monotonic):
     buf = bytearray()
     while len(buf) < count:
+        if deadline is not None:
+            remaining = deadline - clock_fn()
+            if remaining <= 0.0:
+                raise TimeoutError("DNS TCP frame deadline exceeded")
+            sock.settimeout(remaining)
         chunk = sock.recv(count - len(buf))
         if not chunk:
             return None
@@ -1190,22 +1274,25 @@ def _make_udp_handler(resolver):
 def _make_tcp_handler(resolver):
     class TCPHandler(socketserver.BaseRequestHandler):
         def handle(self):
-            self.request.settimeout(min(max(resolver.timeout, 1.0), 5.0))
+            clock_fn = getattr(resolver, "_clock", time.monotonic)
+            tcp_timeout = min(max(resolver.timeout, 1.0), 5.0)
             try:
                 for _ in range(32):
-                    hdr = _recv_exact(self.request, 2)
+                    frame_deadline = clock_fn() + tcp_timeout
+                    hdr = _recv_exact(self.request, 2, deadline=frame_deadline, clock_fn=clock_fn)
                     if not hdr:
                         break
                     msg_len = struct.unpack("!H", hdr)[0]
                     if msg_len < 12 or msg_len > 65535:
                         break
-                    data = _recv_exact(self.request, msg_len)
+                    data = _recv_exact(self.request, msg_len, deadline=frame_deadline, clock_fn=clock_fn)
                     if not data:
                         break
                     resp = resolver.resolve(data, use_tcp=True)
                     if resp:
+                        self.request.settimeout(tcp_timeout)
                         self.request.sendall(struct.pack("!H", len(resp)) + resp)
-            except OSError:
+            except (OSError, TimeoutError):
                 pass
 
     return TCPHandler
@@ -1279,6 +1366,8 @@ class LocalDoHDNSServer:
             t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, name=name, daemon=True)
             t.start()
             self._threads.append(t)
+        if hasattr(self.resolver, "publish_initial_health"):
+            self.resolver.publish_initial_health()
         return self.bound_port
 
     def stop(self):
