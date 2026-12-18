@@ -54,10 +54,11 @@ python3 -m py_compile \
   "${ROOT}/tests/test_v26_supervisor_and_hardening.py" \
   "${ROOT}/tests/test_v27_firefox_and_contracts.py" \
   "${ROOT}/tests/test_v28_hardening.py" \
-  "${ROOT}/tests/test_v281_convergence.py"
+  "${ROOT}/tests/test_v281_convergence.py" \
+  "${ROOT}/tests/test_v282_signoff.py"
 echo "ok   - all Python scripts compiled cleanly"
 
-echo "=== 3/7 Fleet probe + egress-guard + local-doh-dns + v2.4..v2.8.1 unit tests ==="
+echo "=== 3/7 Fleet probe + egress-guard + local-doh-dns + v2.4..v2.8.2 unit tests ==="
 python3 -m unittest \
   tests/test_fleet_probe_rtt.py \
   tests/test_egress_guard.py \
@@ -67,7 +68,8 @@ python3 -m unittest \
   tests/test_v26_supervisor_and_hardening.py \
   tests/test_v27_firefox_and_contracts.py \
   tests/test_v28_hardening.py \
-  tests/test_v281_convergence.py -v
+  tests/test_v281_convergence.py \
+  tests/test_v282_signoff.py -v
 
 echo "=== 4/7 Fleet runtime, secrets hygiene & signal cleanup tests ==="
 python3 -W error::ResourceWarning -m unittest tests/test_fleet_run.py

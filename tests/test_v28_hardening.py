@@ -86,7 +86,7 @@ def extract_first_answer_ttl(resp_packet):
 class TestV28SupervisorResilience(unittest.TestCase):
     def setUp(self):
         self.sup = load_module("orca_supervisor_v28", SUP_PATH)
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="v28-sup-"))
+        self.tmp = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="v28-sup-")))
 
     def tearDown(self):
         import shutil
@@ -785,10 +785,10 @@ class TestV28ContractsAndHardening(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
-        self.assertEqual(json.loads(p.stdout)["version"], "2.8.1")
+        self.assertEqual(json.loads(p.stdout)["version"], "2.8.2")
 
         ps = (ROOT / "client" / "windows" / "orca-claude.ps1").read_text(encoding="utf-8")
-        self.assertIn('"2.8.1"', ps)
+        self.assertIn('"2.8.2"', ps)
 
         arch = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
         ab = (ROOT / "docs" / "ANTI-BAN.md").read_text(encoding="utf-8")
@@ -798,7 +798,7 @@ class TestV28ContractsAndHardening(unittest.TestCase):
             for needle in ("/var/log/orca-proxy", "/run/orca-dns/status.json", "Apport", "tzdata-legacy", "v2.8"):
                 self.assertIn(needle, txt, msg="Missing '{}' in docs/{}".format(needle, doc_name))
         self.assertIn("v2.8", readme)
-        self.assertIn("2.8.1", agent_md)
+        self.assertIn("2.8.2", agent_md)
 
 
 if __name__ == "__main__":

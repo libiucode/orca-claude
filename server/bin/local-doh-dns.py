@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-local-doh-dns.py — Zero-dependency local proxy-aware DoH/DNS stub for isolated containers (v2.8.1).
+local-doh-dns.py — Zero-dependency local proxy-aware DoH/DNS stub for isolated containers (v2.8.2).
 
 Listens strictly on 127.0.0.1:53 (UDP + TCP) using Python 3.8+ standard library only:
   1. `localhost` A queries are answered directly as `127.0.0.1` (RFC 6761) for fast loopback
@@ -29,6 +29,7 @@ import base64
 from collections import OrderedDict
 import ctypes
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -592,6 +593,320 @@ def build_logger(log_file="", max_bytes=DEFAULT_LOG_MAX_BYTES, backups=DEFAULT_L
     return logger, handler
 
 
+_ORIG_HTTPS_CONNECTION = http.client.HTTPSConnection
+_ORIG_HTTPS_CONNECT = http.client.HTTPSConnection.connect
+_ORIG_HTTP_CONNECTION = http.client.HTTPConnection
+_ORIG_HTTP_CONNECT = http.client.HTTPConnection.connect
+_ORIG_CREATE_CONNECTION = socket.create_connection
+
+
+class _DeadlineSocketWrapper:
+    """
+    Wraps a socket / SSLSocket / stream so EVERY underlying blocking call (connect, handshake,
+    send/sendall, recv/recv_into, and makefile()->SocketIO->BufferedReader reads for HTTP status,
+    headers, CONNECT tunnel headers, and chunked/fixed bodies) is bounded by a fixed absolute
+    deadline.
+    """
+
+    def __init__(self, sock, deadline, clock_fn=time.monotonic):
+        self._sock = sock
+        self._deadline = float(deadline)
+        self._clock = clock_fn
+        self._io_refs = 0
+        self._closed = False
+
+    def _arm(self):
+        sock = self._sock
+        if sock is None:
+            raise OSError("socket is closed")
+        rem = self._deadline - self._clock()
+        if rem <= 0.0:
+            raise TimeoutError("DoH deadline exceeded")
+        if hasattr(sock, "settimeout"):
+            sock.settimeout(rem)
+        return rem
+
+    def _check_after(self):
+        if self._clock() > self._deadline:
+            raise TimeoutError("DoH deadline exceeded")
+
+    def connect(self, address):
+        self._arm()
+        res = self._sock.connect(address)
+        self._check_after()
+        return res
+
+    def do_handshake(self, *args, **kwargs):
+        self._arm()
+        res = self._sock.do_handshake(*args, **kwargs)
+        self._check_after()
+        return res
+
+    def recv(self, bufsize, flags=0):
+        self._arm()
+        if flags:
+            data = self._sock.recv(bufsize, flags)
+        else:
+            data = self._sock.recv(bufsize)
+        self._check_after()
+        return data
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        self._arm()
+        if hasattr(self._sock, "recv_into"):
+            if flags:
+                n = self._sock.recv_into(buffer, nbytes, flags)
+            elif nbytes:
+                n = self._sock.recv_into(buffer, nbytes)
+            else:
+                n = self._sock.recv_into(buffer)
+        else:
+            want = nbytes if nbytes else len(buffer)
+            data = self._sock.recv(want, flags) if flags else self._sock.recv(want)
+            n = len(data)
+            buffer[:n] = data
+        self._check_after()
+        return n
+
+    def send(self, data, flags=0):
+        self._arm()
+        if flags:
+            n = self._sock.send(data, flags)
+        else:
+            n = self._sock.send(data)
+        self._check_after()
+        return n
+
+    def sendall(self, data, flags=0):
+        self._arm()
+        if flags:
+            res = self._sock.sendall(data, flags)
+        else:
+            res = self._sock.sendall(data)
+        self._check_after()
+        return res
+
+    def settimeout(self, value):
+        sock = self._sock
+        if sock is None or not hasattr(sock, "settimeout"):
+            return
+        rem = self._deadline - self._clock()
+        if rem <= 0.0:
+            raise TimeoutError("DoH deadline exceeded")
+        if value is None:
+            eff = rem
+        else:
+            eff = min(float(value), rem)
+            if eff <= 0.0:
+                raise TimeoutError("DoH deadline exceeded")
+        sock.settimeout(eff)
+
+    def gettimeout(self):
+        sock = self._sock
+        if sock is not None and hasattr(sock, "gettimeout"):
+            return sock.gettimeout()
+        return max(0.0, self._deadline - self._clock())
+
+    def fileno(self):
+        sock = self._sock
+        if sock is not None and hasattr(sock, "fileno"):
+            return sock.fileno()
+        return -1
+
+    def detach(self):
+        sock = self._sock
+        self._sock = None
+        self._closed = True
+        return sock
+
+    def _decref_socketios(self):
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs <= 0 and self._sock is not None:
+            sock = self._sock
+            self._sock = None
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def close(self):
+        self._closed = True
+        if self._io_refs <= 0 and self._sock is not None:
+            sock = self._sock
+            self._sock = None
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def makefile(self, mode="r", buffering=None, *, encoding=None, errors=None, newline=None):
+        sock = self._sock
+        if sock is None:
+            raise OSError("socket is closed")
+        # Support test mocks that only define makefile() without recv/recv_into
+        if not (hasattr(sock, "recv_into") or hasattr(sock, "recv")):
+            return sock.makefile(mode)
+        if not set(mode) <= {"r", "w", "b"}:
+            raise ValueError("invalid mode %r (only r, w, b allowed)" % (mode,))
+        writing = "w" in mode
+        reading = "r" in mode or not writing
+        binary = "b" in mode
+        rawmode = ""
+        if reading:
+            rawmode += "r"
+        if writing:
+            rawmode += "w"
+        raw = socket.SocketIO(self, rawmode)
+        self._io_refs += 1
+        if buffering is None:
+            buffering = -1
+        if buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            if not binary:
+                raise ValueError("unbuffered streams must be binary")
+            return raw
+        if reading and writing:
+            buf = io.BufferedRWPair(raw, raw, buffering)
+        elif reading:
+            buf = io.BufferedReader(raw, buffering)
+        else:
+            buf = io.BufferedWriter(raw, buffering)
+        if binary:
+            return buf
+        text = io.TextIOWrapper(buf, encoding, errors, newline)
+        text.mode = mode
+        return text
+
+    def __getattr__(self, name):
+        sock = self._sock
+        if sock is None:
+            raise AttributeError(name)
+        return getattr(sock, name)
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection whose TCP connect and all subsequent socket I/O obey a fixed absolute deadline."""
+
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, blocksize=8192, deadline=None, clock_fn=time.monotonic):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
+        self._clock = clock_fn
+        if deadline is None:
+            t_val = DEFAULT_TIMEOUT if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None else float(timeout)
+            self._deadline = self._clock() + max(0.0, t_val)
+        else:
+            self._deadline = float(deadline)
+
+    def _remaining_deadline(self):
+        rem = self._deadline - self._clock()
+        if rem <= 0.0:
+            raise TimeoutError("DoH deadline exceeded")
+        return rem
+
+    def connect(self):
+        if http.client.HTTPConnection.connect is not _ORIG_HTTP_CONNECT:
+            http.client.HTTPConnection.connect(self)
+            if self.sock is not None and not isinstance(self.sock, _DeadlineSocketWrapper):
+                self.sock = _DeadlineSocketWrapper(self.sock, self._deadline, self._clock)
+            return
+        rem = self._remaining_deadline()
+        create_fn = self._create_connection if self._create_connection is not _ORIG_CREATE_CONNECTION else socket.create_connection
+        raw_sock = create_fn((self.host, self.port), rem, self.source_address)
+        try:
+            if self._clock() > self._deadline:
+                raise TimeoutError("DoH TCP connect exceeded deadline")
+            if hasattr(raw_sock, "setsockopt"):
+                try:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            self.sock = _DeadlineSocketWrapper(raw_sock, self._deadline, self._clock)
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            self.sock = None
+            raise
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection enforcing a single absolute deadline across TCP connect, HTTP CONNECT tunnel, TLS wrap, and HTTP I/O."""
+
+    def __init__(self, host, port=None, *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, context=None, blocksize=8192, deadline=None, clock_fn=time.monotonic):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, context=context, blocksize=blocksize)
+        self._clock = clock_fn
+        if deadline is None:
+            t_val = DEFAULT_TIMEOUT if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None else float(timeout)
+            self._deadline = self._clock() + max(0.0, t_val)
+        else:
+            self._deadline = float(deadline)
+
+    def _remaining_deadline(self):
+        rem = self._deadline - self._clock()
+        if rem <= 0.0:
+            raise TimeoutError("DoH deadline exceeded")
+        return rem
+
+    def connect(self):
+        # Preserve compatibility with tests that patch http.client.HTTPSConnection.connect directly
+        if http.client.HTTPSConnection.connect is not _ORIG_HTTPS_CONNECT:
+            http.client.HTTPSConnection.connect(self)
+            if self.sock is not None and not isinstance(self.sock, _DeadlineSocketWrapper):
+                self.sock = _DeadlineSocketWrapper(self.sock, self._deadline, self._clock)
+            return
+
+        rem = self._remaining_deadline()
+        create_fn = self._create_connection if self._create_connection is not _ORIG_CREATE_CONNECTION else socket.create_connection
+        raw_sock = create_fn((self.host, self.port), rem, self.source_address)
+        try:
+            if self._clock() > self._deadline:
+                raise TimeoutError("DoH TCP connect exceeded deadline")
+            if hasattr(raw_sock, "setsockopt"):
+                try:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
+            if self._tunnel_host:
+                tunnel_sock = _DeadlineSocketWrapper(raw_sock, self._deadline, self._clock)
+                self.sock = tunnel_sock
+                try:
+                    self._tunnel()
+                finally:
+                    detached = tunnel_sock.detach()
+                    if detached is not None:
+                        raw_sock = detached
+                    self.sock = None
+
+            rem = self._remaining_deadline()
+            if hasattr(raw_sock, "settimeout"):
+                raw_sock.settimeout(rem)
+            server_hostname = self._tunnel_host if self._tunnel_host else self.host
+            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+            raw_sock = None
+            try:
+                if self._clock() > self._deadline:
+                    raise TimeoutError("DoH TLS handshake exceeded deadline")
+                self.sock = _DeadlineSocketWrapper(tls_sock, self._deadline, self._clock)
+            except Exception:
+                try:
+                    tls_sock.close()
+                except Exception:
+                    pass
+                self.sock = None
+                raise
+        except Exception:
+            if raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+            self.sock = None
+            raise
+
+
 class ProxyAwareDoHResolver:
     """Routes internal names to Docker DNS and external FQDNs via local HTTP proxy DoH."""
 
@@ -653,9 +968,20 @@ class ProxyAwareDoHResolver:
         self._last_health_snapshot = None
 
     def publish_initial_health(self):
-        """Publish initial 'ok' health status after worker pool and listeners start cleanly."""
+        """Publish initial 'ok' health status only if still ('starting', seq == 0)."""
         with self._pref_lock:
-            return self._record_health(ok=True, preferred_idx=self._preferred_idx)
+            with self._status_lock:
+                if self._health_status != "starting" or self._status_seq != 0:
+                    if self._last_health_snapshot is not None:
+                        return dict(self._last_health_snapshot)
+                    return {
+                        "status": self._health_status,
+                        "preferred_upstream_index": int(self._preferred_idx),
+                        "consecutive_failures": int(self._consecutive_failures),
+                        "seq": int(self._status_seq),
+                        "updated_at_ms": int(self._last_updated_ms),
+                    }
+                return self._record_health_locked(ok=True, preferred_idx=self._preferred_idx)
 
     def _write_status_file_locked(self, payload):
         if not self.status_file:
@@ -702,31 +1028,34 @@ class ProxyAwareDoHResolver:
                 except OSError:
                     pass
 
+    def _record_health_locked(self, ok, preferred_idx):
+        if ok:
+            self._consecutive_failures = 0
+            self._health_status = "ok"
+        else:
+            self._consecutive_failures += 1
+            self._health_status = "dns_unavailable"
+        self._status_seq += 1
+        now_ms = int(time.time() * 1000)
+        if now_ms < self._last_updated_ms:
+            now_ms = self._last_updated_ms
+        self._last_updated_ms = now_ms
+        # Strictly sanitized payload: index & counters only (never proxy URLs, credentials, or IPs).
+        payload = {
+            "status": self._health_status,
+            "preferred_upstream_index": int(preferred_idx),
+            "consecutive_failures": int(self._consecutive_failures),
+            "seq": int(self._status_seq),
+            "updated_at_ms": int(now_ms),
+        }
+        self._last_health_snapshot = dict(payload)
+        if self.status_file:
+            self._write_status_file_locked(payload)
+        return dict(payload)
+
     def _record_health(self, ok, preferred_idx):
         with self._status_lock:
-            if ok:
-                self._consecutive_failures = 0
-                self._health_status = "ok"
-            else:
-                self._consecutive_failures += 1
-                self._health_status = "dns_unavailable"
-            self._status_seq += 1
-            now_ms = int(time.time() * 1000)
-            if now_ms < self._last_updated_ms:
-                now_ms = self._last_updated_ms
-            self._last_updated_ms = now_ms
-            # Strictly sanitized payload: index & counters only (never proxy URLs, credentials, or IPs).
-            payload = {
-                "status": self._health_status,
-                "preferred_upstream_index": int(preferred_idx),
-                "consecutive_failures": int(self._consecutive_failures),
-                "seq": int(self._status_seq),
-                "updated_at_ms": int(now_ms),
-            }
-            self._last_health_snapshot = dict(payload)
-            if self.status_file:
-                self._write_status_file_locked(payload)
-            return dict(payload)
+            return self._record_health_locked(ok, preferred_idx)
 
     def get_health_status(self):
         with self._pref_lock:
@@ -857,31 +1186,55 @@ class ProxyAwareDoHResolver:
         req_timeout = self.timeout if timeout is None else max(0.05, float(timeout))
         hop_deadline = self._clock() + req_timeout
         conn = None
+        resp = None
         try:
             rem = self._enforce_conn_deadline(None, hop_deadline)
             if scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    self.proxy_host,
-                    self.proxy_port,
-                    timeout=rem,
-                    context=self.ssl_ctx,
-                )
+                if http.client.HTTPSConnection is _ORIG_HTTPS_CONNECTION:
+                    conn = _DeadlineHTTPSConnection(
+                        self.proxy_host,
+                        self.proxy_port,
+                        timeout=rem,
+                        context=self.ssl_ctx,
+                        deadline=hop_deadline,
+                        clock_fn=self._clock,
+                    )
+                else:
+                    conn = http.client.HTTPSConnection(
+                        self.proxy_host,
+                        self.proxy_port,
+                        timeout=rem,
+                        context=self.ssl_ctx,
+                    )
                 tunnel_hdrs = {}
                 if self.proxy_auth_header:
                     tunnel_hdrs["Proxy-Authorization"] = self.proxy_auth_header
                 conn.set_tunnel(target_host, target_port, headers=tunnel_hdrs or None)
                 conn.connect()
+                if getattr(conn, "sock", None) is not None and not isinstance(conn.sock, _DeadlineSocketWrapper):
+                    conn.sock = _DeadlineSocketWrapper(conn.sock, hop_deadline, self._clock)
                 self._enforce_conn_deadline(conn, hop_deadline)
                 conn.request("POST", path, body=wire_query, headers=headers)
             elif scheme == "http":
-                conn = http.client.HTTPConnection(
-                    self.proxy_host,
-                    self.proxy_port,
-                    timeout=rem,
-                )
+                if http.client.HTTPConnection is _ORIG_HTTP_CONNECTION:
+                    conn = _DeadlineHTTPConnection(
+                        self.proxy_host,
+                        self.proxy_port,
+                        timeout=rem,
+                        deadline=hop_deadline,
+                        clock_fn=self._clock,
+                    )
+                else:
+                    conn = http.client.HTTPConnection(
+                        self.proxy_host,
+                        self.proxy_port,
+                        timeout=rem,
+                    )
                 if self.proxy_auth_header:
                     headers["Proxy-Authorization"] = self.proxy_auth_header
                 conn.connect()
+                if getattr(conn, "sock", None) is not None and not isinstance(conn.sock, _DeadlineSocketWrapper):
+                    conn.sock = _DeadlineSocketWrapper(conn.sock, hop_deadline, self._clock)
                 self._enforce_conn_deadline(conn, hop_deadline)
                 conn.request("POST", doh_url, body=wire_query, headers=headers)
             else:
@@ -917,6 +1270,11 @@ class ProxyAwareDoHResolver:
             self._log("DoH {} error: {}".format(doh_url, e))
             return None
         finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             if conn is not None:
                 try:
                     conn.close()

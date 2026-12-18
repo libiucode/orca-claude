@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-orca-supervisor.py — Zero-dependency lightweight container process supervisor (Python 3.8+ stdlib, v2.8.1).
+orca-supervisor.py — Zero-dependency lightweight container process supervisor (Python 3.8+ stdlib, v2.8.2).
 
 Manages the container runtime stack after entrypoint.sh finishes one-time setup:
   1. Hardens core dumps (RLIMIT_CORE=0 + PR_SET_DUMPABLE=0 on Linux unless ORCA_ALLOW_CORE_DUMP=1).
@@ -171,17 +171,34 @@ def build_setpriv_cmd(
 
 
 class _OwnedRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """RotatingFileHandler that enforces 0600 permissions and optional uid/gid ownership."""
+    """RotatingFileHandler that enforces component-pinned O_NOFOLLOW dirfd opens, 0600 mode, and optional ownership."""
 
     def __init__(self, filename, maxBytes=DEFAULT_ROTATE_MAX_BYTES, backupCount=DEFAULT_ROTATE_BACKUPS, owner_uid=None, owner_gid=None):
+        if not filename or "\x00" in str(filename) or ".." in str(filename).split("/"):
+            raise OSError(errno.EINVAL, "Refusing unsafe log file path", filename)
         self._owner_uid = owner_uid
         self._owner_gid = owner_gid
         super().__init__(filename, mode="a", maxBytes=max(1024, int(maxBytes)), backupCount=max(0, int(backupCount)), encoding="utf-8")
 
-    def _apply_perms(self, path):
+    def _split_and_pin_parent(self, path=None):
+        target = path or self.baseFilename
+        if not target or "\x00" in target or ".." in target.split("/"):
+            raise OSError(errno.EINVAL, "Refusing unsafe log file path", target)
+        abs_path = target if os.path.isabs(target) else os.path.join(os.getcwd(), target)
+        parts = [p for p in abs_path.split("/") if p and p != "."]
+        if not parts or ".." in parts:
+            raise OSError(errno.EINVAL, "Refusing invalid log file path", target)
+        parent_path = "/" + "/".join(parts[:-1])
+        base_name = parts[-1]
+        parent_fd = _open_dir_nofollow(parent_path)
+        if parent_fd < 0:
+            raise OSError(errno.ELOOP, "Refusing symlink or invalid log parent directory", parent_path)
+        return parent_fd, base_name
+
+    def _apply_perms_dirfd(self, parent_fd, name):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(path, flags)
+            fd = os.open(name, flags, dir_fd=parent_fd)
         except OSError:
             return
         try:
@@ -208,44 +225,93 @@ class _OwnedRotatingFileHandler(logging.handlers.RotatingFileHandler):
                 pass
 
     def _open(self):
-        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
-        fd = os.open(self.baseFilename, flags, 0o600)
+        parent_fd, base_name = self._split_and_pin_parent(self.baseFilename)
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(errno.EINVAL, "Refusing non-regular log file", self.baseFilename)
+            flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            if hasattr(os, "O_CLOEXEC"):
+                flags |= os.O_CLOEXEC
+            if hasattr(os, "O_NONBLOCK"):
+                flags |= os.O_NONBLOCK
+            fd = os.open(base_name, flags, 0o600, dir_fd=parent_fd)
             try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            if self._owner_uid is not None or self._owner_gid is not None:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(errno.EINVAL, "Refusing non-regular log file", self.baseFilename)
                 try:
-                    os.fchown(
-                        fd,
-                        -1 if self._owner_uid is None else self._owner_uid,
-                        -1 if self._owner_gid is None else self._owner_gid,
-                    )
+                    os.fchmod(fd, 0o600)
                 except OSError:
                     pass
-            return os.fdopen(fd, self.mode, encoding=self.encoding or "utf-8")
-        except Exception:
+                if self._owner_uid is not None or self._owner_gid is not None:
+                    try:
+                        os.fchown(
+                            fd,
+                            -1 if self._owner_uid is None else self._owner_uid,
+                            -1 if self._owner_gid is None else self._owner_gid,
+                        )
+                    except OSError:
+                        pass
+                return os.fdopen(fd, self.mode, encoding=self.encoding or "utf-8")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        finally:
             try:
-                os.close(fd)
+                os.close(parent_fd)
             except OSError:
                 pass
-            raise
 
     def doRollover(self):
-        super().doRollover()
-        self._apply_perms(self.baseFilename)
-        for i in range(1, self.backupCount + 1):
-            p = self.rotation_filename("{}.{}".format(self.baseFilename, i))
-            if os.path.exists(p):
-                self._apply_perms(p)
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        parent_fd, base_name = self._split_and_pin_parent(self.baseFilename)
+        try:
+            if self.backupCount > 0:
+                for i in range(self.backupCount - 1, 0, -1):
+                    sfn = "{}.{}".format(base_name, i)
+                    dfn = "{}.{}".format(base_name, i + 1)
+                    try:
+                        src_st = os.lstat(sfn, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(src_st.st_mode):
+                        raise OSError(errno.EINVAL, "Refusing non-regular backup log file", sfn)
+                    try:
+                        dst_st = os.lstat(dfn, dir_fd=parent_fd)
+                        if not stat.S_ISREG(dst_st.st_mode):
+                            raise OSError(errno.EINVAL, "Refusing non-regular backup target", dfn)
+                    except FileNotFoundError:
+                        pass
+                    os.replace(sfn, dfn, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                dfn = "{}.1".format(base_name)
+                try:
+                    src_st = os.lstat(base_name, dir_fd=parent_fd)
+                    if not stat.S_ISREG(src_st.st_mode):
+                        raise OSError(errno.EINVAL, "Refusing non-regular log file on rollover", base_name)
+                    try:
+                        dst_st = os.lstat(dfn, dir_fd=parent_fd)
+                        if not stat.S_ISREG(dst_st.st_mode):
+                            raise OSError(errno.EINVAL, "Refusing non-regular backup target", dfn)
+                    except FileNotFoundError:
+                        pass
+                    os.replace(base_name, dfn, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+            if not self.delay:
+                self.stream = self._open()
+            self._apply_perms_dirfd(parent_fd, base_name)
+            for i in range(1, self.backupCount + 1):
+                self._apply_perms_dirfd(parent_fd, "{}.{}".format(base_name, i))
+        finally:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
 
 
 class RotatingPipeSink:
@@ -323,28 +389,86 @@ def _open_dir_nofollow(dir_path):
 
 def _ensure_owned_dir_nofollow(dir_path, mode, uid=None, gid=None):
     """
-    Create `dir_path` if absent (refusing symlinks) and apply fchown/fchmod only on a
-    component-pinned O_NOFOLLOW directory descriptor.
+    Walk `dir_path` component-by-component from `/` using O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
+    creating missing directories ONLY via `os.mkdir(..., dir_fd=cur_fd)` under an already-verified
+    parent descriptor. Refuses relative paths, '.', '..', symlinks, or non-directories without
+    creating any directory or mutating attributes inside a symlink target. Applies fchown/fchmod
+    strictly on the final pinned directory FD.
     """
-    if not dir_path or os.path.islink(dir_path):
+    if not dir_path or "\x00" in dir_path or not os.path.isabs(dir_path):
         return False
+    raw_parts = dir_path.split("/")
+    if ".." in raw_parts or "." in raw_parts:
+        return False
+    parts = [p for p in raw_parts if p]
+    if not parts:
+        return False
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    cur_fd = -1
     try:
-        os.makedirs(dir_path, mode=mode, exist_ok=True)
+        cur_fd = os.open("/", dir_flags)
+        for idx, part in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                create_mode = mode if is_last else 0o755
+                try:
+                    os.mkdir(part, create_mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        if uid is not None or gid is not None:
+            os.fchown(cur_fd, -1 if uid is None else uid, -1 if gid is None else gid)
+        os.fchmod(cur_fd, mode)
+        return True
     except OSError:
         return False
-    dfd = _open_dir_nofollow(dir_path)
-    if dfd < 0:
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def _unlink_regular_nofollow(path):
+    """
+    Safely unlink `path` only when every parent directory component is a non-symlink directory
+    and the leaf entry itself is a regular file (never following symlinks or unlinking dirs/FIFOs).
+    Returns True if unlinked, False otherwise.
+    """
+    if not path or "\x00" in path or not os.path.isabs(path):
+        return False
+    raw_parts = path.split("/")
+    if ".." in raw_parts or "." in raw_parts:
+        return False
+    parts = [p for p in raw_parts if p]
+    if len(parts) < 2:
+        return False
+    parent_path = "/" + "/".join(parts[:-1])
+    base_name = parts[-1]
+    parent_fd = _open_dir_nofollow(parent_path)
+    if parent_fd < 0:
         return False
     try:
-        if uid is not None or gid is not None:
-            os.fchown(dfd, -1 if uid is None else uid, -1 if gid is None else gid)
-        os.fchmod(dfd, mode)
+        st = os.lstat(base_name, dir_fd=parent_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        os.unlink(base_name, dir_fd=parent_fd)
         return True
     except OSError:
         return False
     finally:
         try:
-            os.close(dfd)
+            os.close(parent_fd)
         except OSError:
             pass
 
@@ -490,12 +614,41 @@ def tcp_ready(host, port, timeout=0.3):
         sock.close()
 
 
+def _skip_dns_name(packet, offset):
+    """Safely advance past an RFC 1035 wire-format domain name (labels or backward compression pointer)."""
+    n = len(packet)
+    pos = offset
+    steps = 0
+    while steps < 128:
+        if pos >= n:
+            return -1
+        length = packet[pos]
+        if length == 0:
+            return pos + 1
+        tag = length & 0xC0
+        if tag == 0xC0:
+            if pos + 2 > n:
+                return -1
+            ptr = ((length & 0x3F) << 8) | packet[pos + 1]
+            if ptr >= pos:
+                return -1
+            return pos + 2
+        if tag != 0:
+            return -1
+        pos += 1 + length
+        if pos > n:
+            return -1
+        steps += 1
+    return -1
+
+
 def dns_loopback_probe(host, port, timeout=1.0):
     """
     Pure local loopback functional probe for local-doh-dns.py.
     Queries `localhost` (A, IN) over UDP and checks for a valid RFC 1035 response with
-    matching TXID, QR=1, RCODE=0 (NOERROR), ANCOUNT>=1, and non-empty body. Never triggers
-    external network traffic.
+    matching TXID, QR=1, RCODE=0 (NOERROR), QDCOUNT>=1, ANCOUNT>=1, valid Question section,
+    and a complete first Answer RR with TYPE=A(1), CLASS=IN(1), RDLENGTH=4, RDATA=127.0.0.1.
+    Never triggers external network traffic.
     """
     txid = 0x4F43
     # Header: TXID, RD=1 (0x0100), QDCOUNT=1, AN/NS/AR=0; Question: \x09localhost\x00 QTYPE=A(1) QCLASS=IN(1)
@@ -505,9 +658,9 @@ def dns_loopback_probe(host, port, timeout=1.0):
         sock.settimeout(float(timeout))
         sock.sendto(query, (host, int(port)))
         resp, _ = sock.recvfrom(4096)
-        if not resp or len(resp) <= 12:
+        if not resp or len(resp) < 12:
             return False
-        resp_txid, flags, _qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", resp[:12])
+        resp_txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", resp[:12])
         if resp_txid != txid:
             return False
         if (flags & 0x8000) == 0:
@@ -515,7 +668,25 @@ def dns_loopback_probe(host, port, timeout=1.0):
         rcode = flags & 0x000F
         if rcode != 0:
             return False
-        if ancount < 1:
+        if qdcount < 1 or ancount < 1:
+            return False
+        offset = 12
+        for _ in range(qdcount):
+            offset = _skip_dns_name(resp, offset)
+            if offset < 0 or offset + 4 > len(resp):
+                return False
+            offset += 4
+        offset = _skip_dns_name(resp, offset)
+        if offset < 0 or offset + 10 > len(resp):
+            return False
+        rtype, rclass, _rttl, rdlength = struct.unpack("!HHIH", resp[offset : offset + 10])
+        rdata_start = offset + 10
+        rdata_end = rdata_start + rdlength
+        if rdata_end > len(resp):
+            return False
+        if rtype != 1 or rclass != 1 or rdlength != 4:
+            return False
+        if resp[rdata_start:rdata_end] != b"\x7f\x00\x00\x01":
             return False
         return True
     except OSError:
@@ -1160,9 +1331,12 @@ def _make_logger(log_file, max_bytes, backups):
     handler = None
     if log_file:
         try:
+            if "\x00" in str(log_file) or ".." in str(log_file).split("/"):
+                raise OSError(errno.EINVAL, "Refusing unsafe supervisor log path", log_file)
             parent = os.path.dirname(os.path.abspath(log_file))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
+            if parent and parent not in ("/var/log", "/tmp", "/run"):
+                if not _ensure_owned_dir_nofollow(parent, 0o700):
+                    raise OSError(errno.ELOOP, "Refusing unsafe supervisor log directory", parent)
             handler = _OwnedRotatingFileHandler(log_file, maxBytes=max_bytes, backupCount=backups)
             handler.setFormatter(logging.Formatter("%(asctime)s [orca-supervisor] %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S"))
             logger.addHandler(handler)
@@ -1253,19 +1427,42 @@ def main(argv=None):
         if args.enable_dns:
             backup_docker_resolv(args.resolv_conf, args.docker_resolv)
             if args.dns_ready_file:
-                ready_dir = os.path.dirname(os.path.abspath(args.dns_ready_file))
-                if ready_dir:
-                    if proxy_uid is not None:
-                        _ensure_owned_dir_nofollow(ready_dir, 0o700, proxy_uid, proxy_gid)
-                    elif not os.path.islink(ready_dir):
-                        os.makedirs(ready_dir, mode=0o700, exist_ok=True)
+                if "\x00" in args.dns_ready_file or ".." in args.dns_ready_file.split("/") or "." in args.dns_ready_file.split("/"):
+                    msg = "refusing unsafe DNS ready file path: {}".format(args.dns_ready_file)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
+                ready_dir = os.path.dirname(args.dns_ready_file) if os.path.isabs(args.dns_ready_file) else ""
+                if not ready_dir or not _ensure_owned_dir_nofollow(ready_dir, 0o700, proxy_uid, proxy_gid):
+                    msg = "refusing unsafe/symlink DNS ready directory: {}".format(ready_dir or args.dns_ready_file)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
             if args.dns_log:
-                dns_log_dir = os.path.dirname(os.path.abspath(args.dns_log))
-                if dns_log_dir and dns_log_dir != "/var/log":
-                    if proxy_uid is not None:
-                        _ensure_owned_dir_nofollow(dns_log_dir, 0o700, proxy_uid, proxy_gid)
-                    elif not os.path.islink(dns_log_dir):
-                        os.makedirs(dns_log_dir, mode=0o700, exist_ok=True)
+                if "\x00" in args.dns_log or ".." in args.dns_log.split("/") or "." in args.dns_log.split("/"):
+                    msg = "refusing unsafe DNS log file path: {}".format(args.dns_log)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
+                dns_log_dir = os.path.dirname(args.dns_log) if os.path.isabs(args.dns_log) else ""
+                if not dns_log_dir:
+                    msg = "refusing relative DNS log file path: {}".format(args.dns_log)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
+                if dns_log_dir == "/var/log":
+                    fd = _open_dir_nofollow(dns_log_dir)
+                    if fd < 0:
+                        msg = "refusing unsafe/symlink DNS log directory: {}".format(dns_log_dir)
+                        logger.error("%s", msg)
+                        sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                        return 1
+                    os.close(fd)
+                elif not _ensure_owned_dir_nofollow(dns_log_dir, 0o700, proxy_uid, proxy_gid):
+                    msg = "refusing unsafe/symlink DNS log directory: {}".format(dns_log_dir)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
 
             dns_cmd = [
                 dns_python_bin,
@@ -1282,9 +1479,31 @@ def main(argv=None):
             if args.dns_ready_file:
                 dns_cmd.extend(["--ready-file", args.dns_ready_file])
             if args.dns_status_file:
-                status_dir = os.path.dirname(os.path.abspath(args.dns_status_file))
-                if status_dir and use_priv_drop and status_dir not in ("/var/log", "/tmp", "/run"):
-                    _ensure_owned_dir_nofollow(status_dir, 0o755, proxy_uid, proxy_gid)
+                if "\x00" in args.dns_status_file or ".." in args.dns_status_file.split("/") or "." in args.dns_status_file.split("/"):
+                    msg = "refusing unsafe DNS status file path: {}".format(args.dns_status_file)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
+                status_dir = os.path.dirname(args.dns_status_file) if os.path.isabs(args.dns_status_file) else ""
+                if not status_dir:
+                    msg = "refusing relative DNS status file path: {}".format(args.dns_status_file)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
+                if use_priv_drop or args.dns_status_file != DEFAULT_DNS_STATUS_FILE:
+                    if status_dir in ("/var/log", "/tmp", "/run"):
+                        fd = _open_dir_nofollow(status_dir)
+                        if fd < 0:
+                            msg = "refusing unsafe/symlink DNS status directory: {}".format(status_dir)
+                            logger.error("%s", msg)
+                            sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                            return 1
+                        os.close(fd)
+                    elif not _ensure_owned_dir_nofollow(status_dir, 0o755, proxy_uid, proxy_gid):
+                        msg = "refusing unsafe/symlink DNS status directory: {}".format(status_dir)
+                        logger.error("%s", msg)
+                        sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                        return 1
                 dns_cmd.extend(["--status-file", args.dns_status_file])
             if args.dns_max_workers > 0:
                 dns_cmd.extend(["--max-workers", str(args.dns_max_workers)])
@@ -1297,12 +1516,11 @@ def main(argv=None):
                     uid_gid=(proxy_uid, proxy_gid),
                 )
 
-            def _pre_dns(rf=args.dns_ready_file):
+            def _pre_dns(rf=args.dns_ready_file, sf=args.dns_status_file):
                 if rf:
-                    try:
-                        os.unlink(rf)
-                    except OSError:
-                        pass
+                    _unlink_regular_nofollow(rf)
+                if sf:
+                    _unlink_regular_nofollow(sf)
 
             def _dns_ready(rf=args.dns_ready_file, h=args.dns_listen, p=args.dns_port):
                 if rf and not os.path.isfile(rf):

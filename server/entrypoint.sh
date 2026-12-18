@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Container runtime entrypoint for isolated Orca + Claude/Codex nodes (v2.8.1).
+# Container runtime entrypoint for isolated Orca + Claude/Codex nodes (v2.8.2).
 # Hardening guarantees:
 #   - `umask 077` & root-only system `PATH` enforced before any config, secret, or log file.
 #   - Supervisor runs via `/usr/bin/python3 -I /usr/local/bin/orca-supervisor.py` with pruned caps
@@ -240,20 +240,103 @@ case "${GOST_LOG_LEVEL}" in debug|info|warn|error) ;; *) GOST_LOG_LEVEL=warn ;; 
 # `pkill -f local-doh-dns.py` / `pgrep -f gost` targets only the child and never the supervisor.
 SUPERVISOR_ARGS=(--proxy-user _proxy)
 
+# v2.8.2 (P1-01): Verify no symlink component exists along privileged paths before creating/mutating them.
+_assert_safe_path_nofollow() {
+  /usr/bin/python3 -I - "$@" <<'PY'
+import os, stat, sys
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+for raw in sys.argv[1:]:
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        sys.stderr.write("[ERROR] refusing unsafe path: %r\n" % (raw,))
+        sys.exit(1)
+    parts = raw.split("/")
+    if ".." in parts or "." in parts:
+        sys.stderr.write("[ERROR] refusing path traversal: %r\n" % (raw,))
+        sys.exit(1)
+    comps = [p for p in parts if p]
+    if not comps:
+        sys.stderr.write("[ERROR] refusing root path\n")
+        sys.exit(1)
+    cur_fd = os.open("/", dir_flags)
+    try:
+        for idx, comp in enumerate(comps):
+            try:
+                st = os.lstat(comp, dir_fd=cur_fd)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(st.st_mode):
+                sys.stderr.write("[ERROR] refusing symlink component %r in %s\n" % (comp, raw))
+                sys.exit(1)
+            if idx < len(comps) - 1:
+                if not stat.S_ISDIR(st.st_mode):
+                    sys.stderr.write("[ERROR] non-directory component %r in %s\n" % (comp, raw))
+                    sys.exit(1)
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+    finally:
+        os.close(cur_fd)
+PY
+}
+
+# v2.8.2 (P1-01): Create/converge regular files strictly via component-pinned dirfd + O_NOFOLLOW + fchown/fchmod.
+_ensure_safe_file_nofollow() {
+  /usr/bin/python3 -I - "$@" <<'PY'
+import os, pwd, stat, sys
+owner, mode_str, paths = sys.argv[1], sys.argv[2], sys.argv[3:]
+pw = pwd.getpwnam(owner)
+mode = int(mode_str, 8)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+for raw in paths:
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        sys.stderr.write("[ERROR] refusing unsafe file path: %r\n" % (raw,))
+        sys.exit(1)
+    parts = raw.split("/")
+    if ".." in parts or "." in parts:
+        sys.stderr.write("[ERROR] refusing file path traversal: %r\n" % (raw,))
+        sys.exit(1)
+    comps = [p for p in parts if p]
+    if len(comps) < 2:
+        sys.stderr.write("[ERROR] refusing invalid file path: %r\n" % (raw,))
+        sys.exit(1)
+    cur_fd = os.open("/", dir_flags)
+    try:
+        for comp in comps[:-1]:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        fd = os.open(comps[-1], file_flags, mode, dir_fd=cur_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                sys.stderr.write("[ERROR] refusing non-regular file: %s\n" % raw)
+                sys.exit(1)
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(cur_fd)
+PY
+}
+
 if [ -n "${PROXY_RAW}" ]; then
   if ! id -u _proxy >/dev/null 2>&1; then
     echo "[ERROR] dedicated system user '_proxy' missing in image; refusing to run proxy as root or coder" >&2
     exit 1
   fi
 
+  _assert_safe_path_nofollow /etc/gost /run/orca-proxy /var/log/orca-proxy
   install -d -m 700 -o _proxy -g _proxy /etc/gost /run/orca-proxy /var/log/orca-proxy
   GOST_CFG=/etc/gost/gost.yaml
-  # Render config with python (urllib) so user/pass are parsed and YAML-quoted safely.
+  # Render config with python (urllib) so user/pass are parsed and YAML-quoted safely,
+  # writing strictly via component-pinned dirfd + O_NOFOLLOW + fchown/fchmod (v2.8.2 P1-01).
   # The URL is passed via the environment of this one child only, never via argv.
   (
     umask 077
-    GOST_UPSTREAM="${PROXY_RAW}" GOST_LOG_LEVEL="${GOST_LOG_LEVEL}" /usr/bin/python3 -I - >"${GOST_CFG}" <<'PY'
-import os, json, sys
+    GOST_UPSTREAM="${PROXY_RAW}" GOST_LOG_LEVEL="${GOST_LOG_LEVEL}" GOST_CFG_PATH="${GOST_CFG}" /usr/bin/python3 -I - <<'PY'
+import os, json, pwd, stat, sys
 from urllib.parse import urlsplit, unquote
 u = urlsplit(os.environ["GOST_UPSTREAM"])
 scheme = (u.scheme or "http").lower()
@@ -271,7 +354,7 @@ dialer = ["        type: tcp"]
 if scheme == "https":
     dialer += ["        tls:", "          serverName: " + q(u.hostname)]
 host = u.hostname if ":" not in u.hostname else "[" + u.hostname + "]"
-print("\n".join([
+yaml_text = "\n".join([
 "services:",
 "- name: local-http",
 "  addr: 127.0.0.1:18080",
@@ -301,12 +384,40 @@ print("\n".join([
 "    maxSize: 10",
 "    maxBackups: 2",
 "    compress: true",
-]))
+]) + "\n"
+cfg_path = os.environ["GOST_CFG_PATH"]
+parts = [p for p in cfg_path.split("/") if p]
+if not os.path.isabs(cfg_path) or ".." in cfg_path.split("/") or "." in cfg_path.split("/") or len(parts) < 2:
+    sys.stderr.write("unsafe GOST_CFG_PATH\n"); sys.exit(2)
+pw = pwd.getpwnam("_proxy")
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+cur_fd = os.open("/", dir_flags)
+try:
+    for comp in parts[:-1]:
+        nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    fd = os.open(parts[-1], file_flags, 0o600, dir_fd=cur_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write("refusing non-regular gost config\n"); sys.exit(2)
+        os.fchown(fd, pw.pw_uid, pw.pw_gid)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(yaml_text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+finally:
+    os.close(cur_fd)
 PY
   )
   unset PROXY_RAW
-  chown _proxy:_proxy "${GOST_CFG}"
-  chmod 600 "${GOST_CFG}"
 
   # Fail fast on a config gost cannot parse (run as _proxy with capabilities dropped).
   if ! /usr/bin/timeout 5 /usr/bin/setpriv --reuid=_proxy --regid=_proxy --clear-groups \
@@ -316,17 +427,11 @@ PY
     exit 1
   fi
 
-  # v2.8 (P2-01): _proxy self-rotated logs live in _proxy:_proxy 0700 /var/log/orca-proxy
+  # v2.8/v2.8.2 (P1-01/P2-01): _proxy self-rotated logs live in _proxy:_proxy 0700 /var/log/orca-proxy
   # so RotatingFileHandler / lumberjack can rename backups (.1/.2) cleanly; coder gets EACCES.
-  for _plog in /var/log/orca-proxy/gost-proxy.log /var/log/orca-proxy/local-doh-dns.log; do
-    touch "${_plog}"
-    chown _proxy:_proxy "${_plog}"
-    chmod 600 "${_plog}"
-  done
+  _ensure_safe_file_nofollow _proxy 0600 /var/log/orca-proxy/gost-proxy.log /var/log/orca-proxy/local-doh-dns.log
   # gost-proxy.stderr is written and rotated by root-owned orca-supervisor.py (0600 root:root).
-  touch /var/log/gost-proxy.stderr
-  chown root:root /var/log/gost-proxy.stderr
-  chmod 600 /var/log/gost-proxy.stderr
+  _ensure_safe_file_nofollow root 0600 /var/log/gost-proxy.stderr
 
   cat > /etc/profile.d/orca-proxy.sh <<'PROXY_EOF'
 umask 077
@@ -358,12 +463,12 @@ PROXY_EOF
       chmod 644 /etc/resolv.conf.docker
     fi
     # Sanitized DNS health status file (index/counters only, zero proxy URLs/creds/IPs):
-    # dedicated _proxy:_proxy 0755 dir + 0644 file enables atomic rename by _proxy and read-only inspection by coder.
+    # dedicated _proxy:_proxy 0755 dir; status.json itself is created/atomically replaced solely
+    # by unprivileged _proxy (v2.8.2 P1-01: never root-touched/chowned/chmodded by path).
+    _assert_safe_path_nofollow /run/orca-dns
     install -d -m 755 -o _proxy -g _proxy /run/orca-dns
     export ORCA_DNS_STATUS_FILE="${ORCA_DNS_STATUS_FILE:-/run/orca-dns/status.json}"
-    touch "${ORCA_DNS_STATUS_FILE}"
-    chown _proxy:_proxy "${ORCA_DNS_STATUS_FILE}"
-    chmod 644 "${ORCA_DNS_STATUS_FILE}"
+    _assert_safe_path_nofollow "${ORCA_DNS_STATUS_FILE}"
     SUPERVISOR_ARGS+=(--enable-dns)
     echo "[orca-node] Local proxy-aware DoH DNS stub configured on 127.0.0.1:53 (user=_proxy, docker backup: /etc/resolv.conf.docker)"
   fi
