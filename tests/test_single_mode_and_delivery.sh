@@ -276,12 +276,17 @@ try:
     on_key = True if True in doc else 'on'
     on_block = doc[on_key]
     assert 'push' in on_block and 'workflow_dispatch' in on_block
-    assert 'jobs' in doc and 'publish-orca-node' in doc['jobs'] and 'publish-usage-hub' in doc['jobs']
+    assert 'jobs' in doc and 'test-gate' in doc['jobs'] and 'publish-orca-node' in doc['jobs'] and 'publish-usage-hub' in doc['jobs']
+    for pub_job in ('publish-orca-node', 'publish-usage-hub'):
+        needs = doc['jobs'][pub_job].get('needs')
+        if isinstance(needs, str):
+            needs = [needs]
+        assert isinstance(needs, list) and 'test-gate' in needs, f'{pub_job} must depend on test-gate'
 except ModuleNotFoundError:
     # Fallback indentation/colon hygiene check if PyYAML is not installed
     for ln, line in enumerate(txt.splitlines(), 1):
         assert '\t' not in line, f'tab indentation at line {ln}'
-for needle in ('ghcr.io', 'GITHUB_TOKEN', 'linux/amd64', 'orca-claude-node', 'orca-usage-hub', 'workflow_dispatch', 'server/**', 'usage-hub/**'):
+for needle in ('ghcr.io', 'GITHUB_TOKEN', 'linux/amd64', 'orca-claude-node', 'orca-usage-hub', 'workflow_dispatch', 'server/**', 'usage-hub/**', 'test-gate', 'bash tests/run-all.sh', 'bash scripts/secret-scan.sh', 'needs: [test-gate]'):
     assert needle in txt, f'missing {needle} in publish-images.yml'
 PY"
 

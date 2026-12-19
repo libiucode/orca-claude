@@ -167,11 +167,11 @@ export function simMarkdown({ scope, from, to, result, money }) {
  * attributes + text nodes; labels come from the caller's formatter.
  */
 export function renderCompareBars(svg, { before, after, fmt }) {
-  const W = 320;
-  const rowH = 22;
+  const W = 480;
+  const rowH = 18;
   const gap = 10;
   const labelW = 64;
-  const valueW = 86;
+  const valueW = 92;
   const H = rowH * 2 + gap;
   const max = Math.max(nonNeg(before), nonNeg(after), 1e-12);
   const barMax = W - labelW - valueW;
@@ -186,11 +186,12 @@ export function renderCompareBars(svg, { before, after, fmt }) {
   rows.forEach(([cls, label, v], i) => {
     const y = i * (rowH + gap);
     const w = Math.max(v > 0 ? 2 : 0, Math.round((v / max) * barMax));
+    const fill = cls === "after" ? "var(--focus)" : "var(--graphite)";
     svg.append(
-      s("text", { x: 0, y: y + rowH / 2 + 4, class: "sim-bar-label" }, label),
-      s("rect", { x: labelW, y, width: barMax, height: rowH, rx: 3, class: "sim-track" }),
-      s("rect", { x: labelW, y, width: w, height: rowH, rx: 3, class: `sim-bar sim-${cls}`, "data-bar": cls }),
-      s("text", { x: W, y: y + rowH / 2 + 4, "text-anchor": "end", class: "sim-bar-value" }, fmt(v)),
+      s("text", { x: 0, y: y + rowH / 2 + 4, class: "sim-bar-label", style: { fontSize: "11px" } }, label),
+      s("rect", { x: labelW, y, width: barMax, height: rowH, rx: 4, class: "sim-track" }),
+      s("rect", { x: labelW, y, width: w, height: rowH, rx: 4, class: `sim-bar sim-${cls}`, "data-bar": cls, style: { fill } }),
+      s("text", { x: W, y: y + rowH / 2 + 4, "text-anchor": "end", class: "sim-bar-value tnum", style: { fontSize: "11px", fontVariantNumeric: "tabular-nums" } }, fmt(v)),
     );
   });
   return svg;

@@ -2,9 +2,10 @@
 //
 // Tokens: `cuh_<id8>_<secret43>`. Only SHA-256(token) and the public prefix `cuh_<id8>` are
 // stored; the plaintext is returned exactly once, at creation. Roles (least privilege):
-//   read   - dashboards, metrics, diagnostics, exports, SSE
-//   ingest - POST usage events / quota snapshots, plugin downloads
-//   admin  - everything, incl. token lifecycle, audit, rescan, quota refresh, webhooks
+//   read      - dashboards, metrics, diagnostics, exports, SSE
+//   ingest    - POST usage events / quota snapshots, plugin downloads
+//   workspace - read + Web Agent workspace + quota refresh (no admin token/audit/onboarding access)
+//   admin     - everything, incl. token lifecycle, audit, onboarding, rescan, webhooks
 // Optional scopes (read / ingest tokens only): allowed_devices, allowed_providers.
 //
 // Audit: every row carries HMAC-SHA256(key, prev_hash || canonical(row)), chaining rows so any
@@ -16,7 +17,7 @@ import crypto from "node:crypto";
 import { normalizeProvider } from "./pricing.mjs";
 import { redactSecrets } from "./quotas.mjs";
 
-export const ROLES = Object.freeze(["read", "ingest", "admin"]);
+export const ROLES = Object.freeze(["read", "ingest", "workspace", "admin"]);
 export const TOKEN_RE = /^cuh_([a-f0-9]{8})_([A-Za-z0-9_-]{43})$/;
 const DEVICE_RE = /^[A-Za-z0-9._:@-]{1,80}$/;
 const GENESIS = "0".repeat(64);
@@ -30,7 +31,7 @@ export function migrateAuthSchema(db) {
       prefix TEXT NOT NULL,
       token_hash TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL CHECK (role IN ('read', 'ingest', 'admin')),
+      role TEXT NOT NULL CHECK (role IN ('read', 'ingest', 'workspace', 'admin')),
       allowed_devices TEXT NOT NULL DEFAULT '[]',
       allowed_providers TEXT NOT NULL DEFAULT '[]',
       created_at INTEGER NOT NULL,
@@ -61,6 +62,32 @@ export function migrateAuthSchema(db) {
     CREATE TRIGGER IF NOT EXISTS audit_events_no_delete BEFORE DELETE ON audit_events
       BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;
   `);
+  // Upgrade pre-existing api_tokens tables created before the 'workspace' role existed.
+  const tableSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'").get()?.sql || "";
+  if (tableSql && !tableSql.includes("'workspace'")) {
+    db.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE api_tokens_v2 (
+        id TEXT PRIMARY KEY,
+        prefix TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL CHECK (role IN ('read', 'ingest', 'workspace', 'admin')),
+        allowed_devices TEXT NOT NULL DEFAULT '[]',
+        allowed_providers TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL DEFAULT '',
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        revoked_at INTEGER NOT NULL DEFAULT 0,
+        last_used_at INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO api_tokens_v2 (id, prefix, token_hash, name, role, allowed_devices, allowed_providers, created_at, created_by, expires_at, revoked_at, last_used_at)
+      SELECT id, prefix, token_hash, name, role, allowed_devices, allowed_providers, created_at, created_by, expires_at, revoked_at, last_used_at FROM api_tokens;
+      DROP TABLE api_tokens;
+      ALTER TABLE api_tokens_v2 RENAME TO api_tokens;
+      COMMIT;
+    `);
+  }
 }
 
 export const sha256Hex = (s) => crypto.createHash("sha256").update(String(s), "utf8").digest("hex");
@@ -132,11 +159,16 @@ export function validateTokenRequest(body = {}, now = Date.now()) {
   if (devices.some((d) => !DEVICE_RE.test(d))) throw badRequest("invalid_allowed_devices");
   const providers = [...new Set(list(body.allowed_providers, "allowed_providers").map((p) => normalizeProvider(p)))];
   if (providers.some((p) => !p || !/^[a-z0-9_-]{1,32}$/.test(p))) throw badRequest("invalid_allowed_providers");
-  if (role === "admin" && (devices.length || providers.length)) throw badRequest("scopes_not_supported_for_admin");
+  if ((role === "admin" || role === "workspace") && (devices.length || providers.length)) throw badRequest(`scopes_not_supported_for_${role}`);
   return { role, name, expiresAt, devices, providers };
 }
 
-const PERMS = { read: ["read"], ingest: ["ingest"], admin: ["read", "ingest", "admin"] };
+const PERMS = {
+  read: ["read"],
+  ingest: ["ingest"],
+  workspace: ["read", "workspace"],
+  admin: ["read", "ingest", "workspace", "admin"],
+};
 export const can = (principal, perm) => Boolean(principal?.role && PERMS[principal.role]?.includes(perm));
 
 /**

@@ -23,7 +23,9 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
   && rm -rf /var/lib/apt/lists/*
 
 # Install gost v3.3.3 for per-container HTTP/SOCKS5 proxy bridging
-RUN curl -fsSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz -o /tmp/gost.tar.gz \
+ARG TARGETARCH
+RUN GOST_ARCH="${TARGETARCH:-amd64}" \
+  && curl -fsSL "https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_${GOST_ARCH}.tar.gz" -o /tmp/gost.tar.gz \
   && tar -xzf /tmp/gost.tar.gz -C /tmp gost \
   && mv /tmp/gost /usr/local/bin/gost \
   && chmod 755 /usr/local/bin/gost \
@@ -33,6 +35,7 @@ RUN curl -fsSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3
 # or --build-arg ORCA_SERVER_URL=<https-url>. When omitted (e.g., public GHCR base image),
 # entrypoint.sh automatically unpacks /opt/orca-cache/orca-server-linux-x64.tar.gz on first boot.
 ARG ORCA_SERVER_URL=""
+ARG REQUIRE_ORCA_SERVER="0"
 COPY cache/ /tmp/orca-cache/
 RUN mkdir -p /opt/orca-server \
   && if [ -f /tmp/orca-cache/orca-server-linux-x64.tar.gz ]; then \
@@ -43,6 +46,9 @@ RUN mkdir -p /opt/orca-server \
        && tar -xzf /tmp/orca-server.tar.gz --strip-components=1 -C /opt/orca-server \
        && ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide \
        && rm -f /tmp/orca-server.tar.gz; \
+     elif [ "${REQUIRE_ORCA_SERVER}" = "1" ]; then \
+       echo "[ERROR] REQUIRE_ORCA_SERVER=1 but server/cache/orca-server-linux-x64.tar.gz and ORCA_SERVER_URL are both missing" >&2; \
+       exit 1; \
      else \
        echo "[orca-node] Public base image build: mount /opt/orca-fleet/cache:/opt/orca-cache:ro at runtime or pass ORCA_SERVER_URL"; \
      fi \
@@ -101,11 +107,18 @@ COPY bin/local-doh-dns.py /usr/local/bin/local-doh-dns.py
 COPY bin/orca-supervisor.py /usr/local/bin/orca-supervisor.py
 # Credential-free egress RTT probe used by fleet-status --check-rtt (installed by entrypoint)
 COPY bin/egress-probe.sh /usr/local/share/orca/egress-probe.sh
+# Embed zero-dependency UsageHub into /opt/usage-hub for single-container mode
+# (default OFF; activated only when ORCA_ENABLE_EMBEDDED_USAGE_HUB=1).
+COPY --chown=root:root usage-hub /opt/usage-hub
 RUN chmod 755 \
   /usr/local/bin/entrypoint.sh \
   /usr/local/bin/local-doh-dns.py \
   /usr/local/bin/orca-supervisor.py \
-  /usr/local/share/orca/egress-probe.sh
+  /usr/local/share/orca/egress-probe.sh \
+  /opt/usage-hub \
+  && find /opt/usage-hub -type d -exec chmod 755 {} + \
+  && find /opt/usage-hub -type f -exec chmod 644 {} + \
+  && if [ -d /opt/usage-hub/scripts ]; then find /opt/usage-hub/scripts -type f -name '*.sh' -exec chmod 755 {} +; fi
 
 # node4: run containers with `docker run --init` (tini as PID 1) so orphaned claude/bash
 # children from closed PTYs are reaped even if orcad restarts.

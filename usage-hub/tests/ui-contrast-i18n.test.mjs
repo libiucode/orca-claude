@@ -105,8 +105,8 @@ test("contrast: body text thresholds are 4.5 and graphics 3.0", () => {
 
 // Pin the repaired values so a later palette tweak cannot silently regress them.
 const PINNED = {
-  light: { faint: "#586474", graphite: "#444e5e", danger: "#b83729", "warn-text": "#7f5b11", ok: "#2e7958", "p-claude": "#b77e19", "p-openai": "#1d836a", "p-system": "#818993", "t-cread": "#7f8b9b", "t-cwrite": "#aa833e", warn: "#b3771e", "on-claude": "#1a2230", "ctl-border": "#828790", "heat-1": "#6b82e2", "heat-4": "#293b79" },
-  dark: { "t-cread": "#5d6f8a", "ctl-border": "#686e79", "heat-1": "#596bad", "heat-4": "#b9c5f0" },
+  light: { faint: "#606570", graphite: "#444954", danger: "#b8352b", "warn-text": "#85520f", ok: "#1e7a56", "p-claude": "#a94f2d", "p-openai": "#1a7962", "p-system": "#6d7480", "t-cread": "#76808f", "t-cwrite": "#9e6b35", warn: "#a86b1a", "on-claude": "#ffffff", "ctl-border": "#888c91", "heat-1": "#4c968b", "heat-4": "#0e3e38" },
+  dark: { "t-cread": "#67778c", "ctl-border": "#606875", "heat-1": "#317a70", "heat-4": "#96ded3" },
 };
 for (const [theme, map] of Object.entries(PINNED)) {
   test(`contrast ${theme}: repaired colours stay at their audited values`, () => {
@@ -163,7 +163,7 @@ test("contrast fix: passing colours are returned unchanged", () => {
 });
 
 test("contrast fix: fixCss repairs a broken palette in every dark block", () => {
-  const broken = CSS.replace(/(:root\s*\{[^}]*--faint:\s*)#[0-9a-f]+/i, "$1#c0c4cc").replace(/(--t-cread:\s*)#5d6f8a/gi, "$1#2a3342");
+  const broken = CSS.replace(/(:root\s*\{[^}]*--faint:\s*)#[0-9a-f]+/i, "$1#c0c4cc").replace(/(--t-cread:\s*)#67778c/gi, "$1#2a3342");
   assert.ok(C.audit(broken).failures.length >= 4);
   const { css, changes } = C.fixCss(broken);
   assert.deepEqual(changes.map((c) => `${c.theme}:${c.token}`).sort(), ["dark:t-cread", "light:faint"]);

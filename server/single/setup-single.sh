@@ -5,10 +5,13 @@
 #   1. Creates restricted non-root user (default: coder, zero NOPASSWD sudo).
 #   2. Installs Node.js 22+, git, ripgrep, jq, official Claude Code CLI, and headless Orca Server.
 #   3. Writes persistent systemd unit `orca-single.service` bound STRICTLY to 127.0.0.1:<port>,
-#      enforcing DISABLE_AUTOUPDATER=1, Restart=always, and optional root-only 0600 proxy config
-#      (never placing proxy credentials in process argv).
+#      enforcing DISABLE_AUTOUPDATER=1, Restart=always, and when a proxy is configured:
+#      runs a dedicated `_proxy` local `gost` bridge (127.0.0.1:18080) keeping upstream
+#      credentials strictly in `0600 _proxy:_proxy /etc/orca-single/gost.yaml`, while exposing
+#      only passwordless loopback `127.0.0.1:18080` to `coder`, SSH shells, `orca-single.service`,
+#      and `orca-usage-hub-native.service`, paired with an optional `coder` user-level Kill-Switch.
 #   4. Optionally installs native pure-Node.js `orca-usage-hub-native.service` (~45 MiB RAM,
-#      loopback 127.0.0.1:18790, zero Docker).
+#      loopback 127.0.0.1:18790, SINGLE_NODE_MODE=1, FLEET_EXPECTED_NODES=0, zero Docker).
 #   5. Optionally applies TCP BBR/fq and sshd low-latency tuning.
 #
 # Usage:
@@ -33,6 +36,8 @@ RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
 SINGLE_ORCA_TARBALL="${SINGLE_ORCA_TARBALL:-}"
 SINGLE_ORCA_DOWNLOAD_URL="${SINGLE_ORCA_DOWNLOAD_URL:-}"
 SINGLE_PROXY_URL="${SINGLE_PROXY_URL:-}"
+LOCAL_PROXY_PORT="${LOCAL_PROXY_PORT:-18080}"
+ENABLE_SINGLE_KILLSWITCH="${ENABLE_SINGLE_KILLSWITCH:-1}"
 SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
 NEUTRAL_NAMES=0
 ENABLE_USAGE_HUB="${ENABLE_USAGE_HUB:-0}"
@@ -58,7 +63,10 @@ Options:
   --tz <timezone>          Timezone (default: America/Los_Angeles)
   --orca-tarball <path>    Path to orca-server-linux-x64.tar.gz
   --orca-url <url>         Optional download URL for headless Orca Linux x64 tarball
-  --proxy-url <url|->      Optional outbound proxy ('-' reads from stdin; written to 0600 file)
+  --proxy-url <url|->      Optional outbound proxy ('-' reads from stdin; written to 0600 _proxy gost.yaml)
+  --local-proxy-port <p>   Local loopback gost port when proxy is configured (default: 18080)
+  --enable-killswitch      Enable coder user-level iptables/ip6tables Kill-Switch in proxy mode (default)
+  --no-killswitch          Disable coder user-level Kill-Switch in proxy mode
   --instance-prefix <pfx>  Logical instance prefix (default: dev)
   --workspace-dir <dir>    Workspace directory path (default: /home/<user>/workspaces or /workspace with --neutral-names)
   --relay-dir <dir>        Relay mount/symlink path (default: /srv/relay)
@@ -106,6 +114,9 @@ while [ $# -gt 0 ]; do
     --orca-tarball) SINGLE_ORCA_TARBALL="${2:-}"; shift 2 ;;
     --orca-url) SINGLE_ORCA_DOWNLOAD_URL="${2:-}"; shift 2 ;;
     --proxy-url) SINGLE_PROXY_URL="${2:-}"; shift 2 ;;
+    --local-proxy-port) LOCAL_PROXY_PORT="${2:-18080}"; shift 2 ;;
+    --enable-killswitch) ENABLE_SINGLE_KILLSWITCH=1; shift ;;
+    --no-killswitch) ENABLE_SINGLE_KILLSWITCH=0; shift ;;
     --instance-prefix|--prefix) INSTANCE_PREFIX="${2:-}"; shift 2 ;;
     --workspace-dir) SINGLE_WORKSPACE_DIR="${2:-}"; CONTAINER_WORKSPACE_DIR="${2:-}"; shift 2 ;;
     --relay-dir) RELAY_MOUNT_DIR="${2:-}"; shift 2 ;;
@@ -149,6 +160,10 @@ if ! [[ "${USAGE_HUB_PORT}" =~ ^[0-9]+$ ]] || [ "${USAGE_HUB_PORT}" -lt 1024 ] |
   echo "ERROR: USAGE_HUB_PORT must be 1024..65535 (got '${USAGE_HUB_PORT}')" >&2
   exit 1
 fi
+if ! [[ "${LOCAL_PROXY_PORT}" =~ ^[0-9]+$ ]] || [ "${LOCAL_PROXY_PORT}" -lt 1024 ] || [ "${LOCAL_PROXY_PORT}" -gt 65535 ]; then
+  echo "ERROR: LOCAL_PROXY_PORT must be 1024..65535 (got '${LOCAL_PROXY_PORT}')" >&2
+  exit 1
+fi
 if [ "${NEUTRAL_NAMES}" -eq 1 ]; then
   INSTANCE_PREFIX="${INSTANCE_PREFIX:-dev}"
   [ "${SINGLE_ENV_NAME}" = "us-claude-1" ] && SINGLE_ENV_NAME="${INSTANCE_PREFIX}-1"
@@ -165,11 +180,84 @@ say()  { printf '%s\n' "$*"; }
 step() { printf '\n=== %s ===\n' "$*"; }
 ask()  { local p="$1" d="${2:-}" v=""; read -r -p "${p}${d:+ [${d}]}: " v; printf '%s' "${v:-$d}"; }
 
+render_orca_single_proxy_service() {
+  cat <<EOF
+[Unit]
+Description=Orca Single-Mode Isolated Local Proxy Bridge (_proxy -> upstream)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=_proxy
+Group=_proxy
+ExecStart=/usr/local/bin/gost -C /etc/orca-single/gost.yaml
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+render_single_killswitch_service() {
+  cat <<EOF
+[Unit]
+Description=Orca Single-Mode User Kill-Switch (blocks direct outbound for ${SINGLE_USER})
+After=network-online.target orca-single-proxy.service
+Before=orca-single.service orca-usage-hub-native.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${FLEET_ROOT}/bin/apply-single-killswitch.sh --user ${SINGLE_USER}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+render_loopback_proxy_env() {
+  cat <<EOF
+# Passwordless local loopback proxy bridge (upstream credentials stay strictly in 0600 _proxy:_proxy /etc/orca-single/gost.yaml)
+HTTP_PROXY=http://127.0.0.1:${LOCAL_PROXY_PORT}
+HTTPS_PROXY=http://127.0.0.1:${LOCAL_PROXY_PORT}
+ALL_PROXY=http://127.0.0.1:${LOCAL_PROXY_PORT}
+http_proxy=http://127.0.0.1:${LOCAL_PROXY_PORT}
+https_proxy=http://127.0.0.1:${LOCAL_PROXY_PORT}
+all_proxy=http://127.0.0.1:${LOCAL_PROXY_PORT}
+NO_PROXY=127.0.0.1,localhost,::1
+no_proxy=127.0.0.1,localhost,::1
+EOF
+}
+
+render_orca_env_profile() {
+  cat <<EOF
+umask 077
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export NODE_USE_ENV_PROXY=1
+export TZ="${SINGLE_TZ}"
+export ORCA_USER_DATA_PATH="/home/${SINGLE_USER}/.orca-data"
+if [ -r /etc/orca-single/proxy.env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . /etc/orca-single/proxy.env
+  set +a
+fi
+EOF
+}
+
 render_orca_single_service() {
   cat <<EOF
 [Unit]
 Description=Orca Headless Server (Single-Account Dockerless Mode)
-After=network-online.target
+After=network-online.target orca-single-proxy.service
 Wants=network-online.target
 
 [Service]
@@ -186,7 +274,7 @@ Environment=ORCA_DAEMON_MAX_HOST_TERMINALS=32
 Environment=DISABLE_AUTOUPDATER=1
 Environment=CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 Environment=NODE_USE_ENV_PROXY=1
-# Optional root-only 0600 proxy/env file read by systemd before dropping privileges (never in argv)
+# Passwordless local loopback proxy env (upstream credentials live only in 0600 _proxy:_proxy /etc/orca-single/gost.yaml)
 EnvironmentFile=-/etc/orca-single/proxy.env
 ExecStart=/opt/orca-server/bin/orca-ide serve --bind 127.0.0.1 --port ${SINGLE_PORT} --pairing-address 127.0.0.1
 Restart=always
@@ -204,7 +292,7 @@ render_usage_hub_native_service() {
   cat <<EOF
 [Unit]
 Description=Orca UsageHub Dashboard (Native Node.js, Zero Docker, Loopback Only)
-After=network-online.target
+After=network-online.target orca-single-proxy.service
 
 [Service]
 Type=simple
@@ -214,9 +302,17 @@ WorkingDirectory=${USAGE_HUB_DIR}
 Environment=NODE_ENV=production
 Environment=HOST=127.0.0.1
 Environment=PORT=${USAGE_HUB_PORT}
+Environment=HOME=/home/${SINGLE_USER}
+Environment=SINGLE_NODE_MODE=1
+Environment=FLEET_EXPECTED_NODES=0
+Environment=LOCAL_CLAUDE_PROJECTS_DIR=/home/${SINGLE_USER}/.claude/projects
 Environment=DB_PATH=${USAGE_HUB_DIR}/data/usage-hub.db
 Environment=FLEET_INSTANCES_DIR=${FLEET_ROOT}/instances
 Environment=FLEET_STATE_DIR=${FLEET_ROOT}/state
+Environment=DISABLE_AUTOUPDATER=1
+Environment=CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+Environment=NODE_USE_ENV_PROXY=1
+EnvironmentFile=-/etc/orca-single/proxy.env
 EnvironmentFile=${USAGE_HUB_DIR}/.env
 ExecStart=${node_bin} ${USAGE_HUB_DIR}/src/server.mjs
 Restart=always
@@ -257,16 +353,25 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   say "Instance prefix  : ${INSTANCE_PREFIX} | Relay dir: ${RELAY_MOUNT_DIR}"
   say "Fleet root       : ${FLEET_ROOT}"
   say "Orca tarball     : ${SINGLE_ORCA_TARBALL}"
-  say "Proxy configured : $([ -n "${SINGLE_PROXY_URL}" ] && echo "yes (written to root-only 0600 /etc/orca-single/proxy.env, off argv)" || echo "no (direct egress)")"
+  say "Proxy configured : $([ -n "${SINGLE_PROXY_URL}" ] && echo "yes (_proxy gost on 127.0.0.1:${LOCAL_PROXY_PORT}; upstream creds strictly in 0600 _proxy:_proxy /etc/orca-single/gost.yaml)" || echo "no (direct egress)")"
+  say "User Kill-Switch : $([ -n "${SINGLE_PROXY_URL}" ] && ([ "${ENABLE_SINGLE_KILLSWITCH}" = "1" ] && echo "enabled (iptables/ip6tables --uid-owner ${SINGLE_USER})" || echo "disabled (--no-killswitch)") || echo "n/a (no proxy)")"
   say "Egress preflight : $([ -n "${SINGLE_PROXY_URL}" ] && ([ "${SKIP_PREFLIGHT}" = "1" ] && echo "skipped (--skip-preflight)" || echo "mandatory before start (Fail-Closed)") || echo "n/a (no proxy)")"
-  say "UsageHub native  : $([ "${ENABLE_USAGE_HUB}" = "1" ] && echo "enabled (127.0.0.1:${USAGE_HUB_PORT}, pure Node.js)" || echo "disabled")"
+  say "UsageHub native  : $([ "${ENABLE_USAGE_HUB}" = "1" ] && echo "enabled (127.0.0.1:${USAGE_HUB_PORT}, pure Node.js, SINGLE_NODE_MODE=1)" || echo "disabled")"
   say "Tuning           : BBR=${ENABLE_BBR}, sshd=${ENABLE_SSHD_TUNING}"
   if [ -n "${OUT_DIR}" ]; then
     mkdir -p "${OUT_DIR}"
     render_orca_single_service > "${OUT_DIR}/orca-single.service"
     render_single_conf > "${OUT_DIR}/single.conf"
+    render_orca_env_profile > "${OUT_DIR}/orca-env.sh"
     if [ "${ENABLE_USAGE_HUB}" = "1" ]; then
       render_usage_hub_native_service "/usr/bin/node" > "${OUT_DIR}/orca-usage-hub-native.service"
+    fi
+    if [ -n "${SINGLE_PROXY_URL}" ]; then
+      render_orca_single_proxy_service > "${OUT_DIR}/orca-single-proxy.service"
+      render_loopback_proxy_env > "${OUT_DIR}/proxy.env"
+      if [ "${ENABLE_SINGLE_KILLSWITCH}" = "1" ]; then
+        render_single_killswitch_service > "${OUT_DIR}/orca-single-killswitch.service"
+      fi
     fi
     say "Rendered unit files into: ${OUT_DIR}"
   fi
@@ -349,28 +454,33 @@ chown -R "${SINGLE_UID}:${SINGLE_GID}" \
   "${SINGLE_WORKSPACE_DIR}" \
   "${FLEET_ROOT}/git-relay"
 
-# Disable Claude background auto-updater, enable Node 22 env proxy, and enforce umask 077 across all shells
-cat > /etc/profile.d/orca-env.sh <<EOF
-umask 077
-export DISABLE_AUTOUPDATER=1
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-export NODE_USE_ENV_PROXY=1
-export TZ="${SINGLE_TZ}"
-export ORCA_USER_DATA_PATH="/home/${SINGLE_USER}/.orca-data"
-EOF
+# Disable Claude background auto-updater, enable Node 22 env proxy, source loopback proxy.env,
+# and enforce umask 077 across all login/interactive/non-interactive shells.
+render_orca_env_profile > /etc/profile.d/orca-env.sh
 chmod 644 /etc/profile.d/orca-env.sh
 chmod 700 "/home/${SINGLE_USER}/.orca-data" "/home/${SINGLE_USER}/.claude"
+
+if [ ! -f "/home/${SINGLE_USER}/.profile" ]; then
+  cat > "/home/${SINGLE_USER}/.profile" <<'EOF'
+# ~/.profile: executed by login shells
+[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
+if [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi
+EOF
+elif ! grep -q "/etc/profile.d/orca-env.sh" "/home/${SINGLE_USER}/.profile"; then
+  printf '\n[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh\n' >> "/home/${SINGLE_USER}/.profile"
+fi
+chown "${SINGLE_UID}:${SINGLE_GID}" "/home/${SINGLE_USER}/.profile"
+chmod 644 "/home/${SINGLE_USER}/.profile"
 
 if [ ! -f "/home/${SINGLE_USER}/.bashrc" ]; then
   touch "/home/${SINGLE_USER}/.bashrc"
 fi
-grep -q "DISABLE_AUTOUPDATER=1" "/home/${SINGLE_USER}/.bashrc" || cat >> "/home/${SINGLE_USER}/.bashrc" <<EOF
+grep -q "/etc/profile.d/orca-env.sh" "/home/${SINGLE_USER}/.bashrc" || cat >> "/home/${SINGLE_USER}/.bashrc" <<EOF
 umask 077
 export PATH="/usr/local/bin:\$HOME/.local/bin:\$PATH"
-export ORCA_USER_DATA_PATH="/home/${SINGLE_USER}/.orca-data"
-export DISABLE_AUTOUPDATER=1
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-export NODE_USE_ENV_PROXY=1
+[ -f /etc/profile.d/orca-env.sh ] && . /etc/profile.d/orca-env.sh
 EOF
 chown "${SINGLE_UID}:${SINGLE_GID}" "/home/${SINGLE_USER}/.bashrc"
 
@@ -412,6 +522,9 @@ step "4/7 Installing single-mode runtime helpers & root-only proxy config"
 install -m 755 "${SCRIPT_DIR}/single-status.sh" "${FLEET_ROOT}/bin/single-status.sh"
 install -m 755 "${SCRIPT_DIR}/single-run.sh" "${FLEET_ROOT}/bin/single-run.sh"
 install -m 755 "${SCRIPT_DIR}/single-pair-code.sh" "${FLEET_ROOT}/bin/single-pair-code.sh"
+if [ -f "${SCRIPT_DIR}/apply-single-killswitch.sh" ]; then
+  install -m 755 "${SCRIPT_DIR}/apply-single-killswitch.sh" "${FLEET_ROOT}/bin/apply-single-killswitch.sh"
+fi
 if [ -f "${SERVER_DIR}/bin/egress-guard.py" ]; then
   install -m 755 "${SERVER_DIR}/bin/egress-guard.py" "${FLEET_ROOT}/bin/egress-guard.py"
 fi
@@ -436,36 +549,136 @@ if [ -n "${SINGLE_PROXY_URL}" ] && [ "${SKIP_PREFLIGHT}" != "1" ] && [ -f "${FLE
   fi
 fi
 
-# Root-only 0600 optional proxy config (never passed on argv)
+# Dedicated `_proxy` local gost bridge (hides upstream credentials from `coder`, shells, and /proc)
 if [ -n "${SINGLE_PROXY_URL}" ]; then
-  ( umask 077
-    cat > /etc/orca-single/proxy.env <<EOF
-HTTP_PROXY=${SINGLE_PROXY_URL}
-HTTPS_PROXY=${SINGLE_PROXY_URL}
-ALL_PROXY=${SINGLE_PROXY_URL}
-http_proxy=${SINGLE_PROXY_URL}
-https_proxy=${SINGLE_PROXY_URL}
-all_proxy=${SINGLE_PROXY_URL}
-NO_PROXY=127.0.0.1,localhost,::1
-no_proxy=127.0.0.1,localhost,::1
-EOF
+  if ! getent group _proxy >/dev/null 2>&1; then
+    groupadd --system _proxy
+  fi
+  if ! id _proxy >/dev/null 2>&1; then
+    useradd --system --gid _proxy --home-dir /nonexistent --shell /usr/sbin/nologin _proxy
+  fi
+  if [ ! -x /usr/local/bin/gost ]; then
+    GOST_ARCH="amd64"
+    case "$(uname -m)" in
+      aarch64|arm64) GOST_ARCH="arm64" ;;
+    esac
+    say "Installing gost v3.3.3 (${GOST_ARCH}) for isolated _proxy bridge..."
+    curl -fsSL "https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_${GOST_ARCH}.tar.gz" -o /tmp/gost.tar.gz
+    tar -xzf /tmp/gost.tar.gz -C /tmp gost
+    install -m 755 /tmp/gost /usr/local/bin/gost
+    rm -f /tmp/gost /tmp/gost.tar.gz
+  fi
+
+  install -d -m 700 -o _proxy -g _proxy /var/log/orca-single-proxy
+  (
+    umask 077
+    GOST_UPSTREAM="${SINGLE_PROXY_URL}" LOCAL_PROXY_PORT="${LOCAL_PROXY_PORT}" python3 - <<'PY'
+import json, os, pwd, tempfile
+from urllib.parse import unquote, urlsplit
+
+u = urlsplit(os.environ["GOST_UPSTREAM"])
+scheme = (u.scheme or "http").lower()
+connector = {"socks5h": "socks5", "socks5": "socks5", "socks": "socks5", "http": "http", "https": "http"}.get(scheme)
+if connector is None or not u.hostname or not u.port:
+    raise SystemExit("ERROR: unsupported SINGLE_PROXY_URL scheme/host/port")
+q = json.dumps
+node_conn = ["        type: " + connector]
+if u.username is not None:
+    node_conn += [
+        "        auth:",
+        "          username: " + q(unquote(u.username)),
+        "          password: " + q(unquote(u.password or "")),
+    ]
+dialer = ["        type: tcp"]
+if scheme == "https":
+    dialer += ["        tls:", "          serverName: " + q(u.hostname)]
+host = u.hostname if ":" not in u.hostname else "[" + u.hostname + "]"
+yaml_text = "\n".join([
+    "services:",
+    "- name: local-http",
+    f"  addr: 127.0.0.1:{int(os.environ['LOCAL_PROXY_PORT'])}",
+    "  handler:",
+    "    type: http",
+    "    chain: egress",
+    "    metadata:",
+    "      keepalive: true",
+    "  listener:",
+    "    type: tcp",
+    "    metadata:",
+    "      keepalive: true",
+    "chains:",
+    "- name: egress",
+    "  hops:",
+    "  - name: hop-0",
+    "    nodes:",
+    "    - name: upstream",
+    "      addr: " + q(f"{host}:{u.port}"),
+    "      connector:",
+] + node_conn + [
+    "      dialer:",
+] + dialer + [
+    "log:",
+    "  level: warn",
+    "  format: json",
+    "  output: /var/log/orca-single-proxy/gost.log",
+    "  rotation:",
+    "    maxSize: 10",
+    "    maxBackups: 2",
+    "    compress: true",
+]) + "\n"
+
+pw = pwd.getpwnam("_proxy")
+dst = "/etc/orca-single/gost.yaml"
+fd, tmp = tempfile.mkstemp(prefix=".gost-", dir="/etc/orca-single")
+try:
+    os.fchown(fd, pw.pw_uid, pw.pw_gid)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(yaml_text.encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, dst)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
   )
-  chmod 600 /etc/orca-single/proxy.env
+  say "Wrote _proxy-only 0600 upstream config: /etc/orca-single/gost.yaml"
+
+  render_orca_single_proxy_service > /etc/systemd/system/orca-single-proxy.service
+  chmod 644 /etc/systemd/system/orca-single-proxy.service
+  systemctl daemon-reload
+  systemctl enable --now orca-single-proxy.service
+  say "orca-single-proxy.service active on 127.0.0.1:${LOCAL_PROXY_PORT} (user=_proxy)"
+
+  # Expose ONLY passwordless loopback proxy to coder shells, orca-single, and usage-hub
+  render_loopback_proxy_env > /etc/orca-single/proxy.env
+  chmod 644 /etc/orca-single/proxy.env
   chown root:root /etc/orca-single/proxy.env
-  say "Wrote root-only 0600 proxy config: /etc/orca-single/proxy.env"
+  say "Wrote passwordless loopback proxy env: /etc/orca-single/proxy.env (127.0.0.1:${LOCAL_PROXY_PORT})"
+
+  if [ "${ENABLE_SINGLE_KILLSWITCH}" = "1" ] && [ -x "${FLEET_ROOT}/bin/apply-single-killswitch.sh" ]; then
+    render_single_killswitch_service > /etc/systemd/system/orca-single-killswitch.service
+    chmod 644 /etc/systemd/system/orca-single-killswitch.service
+    systemctl daemon-reload
+    systemctl enable orca-single-killswitch.service
+    "${FLEET_ROOT}/bin/apply-single-killswitch.sh" --user "${SINGLE_USER}"
+  fi
 else
   if [ ! -f /etc/orca-single/proxy.env ]; then
-    ( umask 077
-      cat > /etc/orca-single/proxy.env <<'EOF'
-# Optional root-only 0600 proxy / env overrides for orca-single.service (never on argv).
+    cat > /etc/orca-single/proxy.env <<'EOF'
+# Optional passwordless local loopback proxy env for shells, orca-single.service, and orca-usage-hub-native.service.
+# Never put upstream proxy credentials here; run orca-single-proxy.service (_proxy) with 0600 /etc/orca-single/gost.yaml.
 # Example:
-# HTTP_PROXY=http://127.0.0.1:7890
-# HTTPS_PROXY=http://127.0.0.1:7890
-# ALL_PROXY=http://127.0.0.1:7890
+# HTTP_PROXY=http://127.0.0.1:18080
+# HTTPS_PROXY=http://127.0.0.1:18080
+# ALL_PROXY=http://127.0.0.1:18080
 # NO_PROXY=127.0.0.1,localhost,::1
 EOF
-    )
-    chmod 600 /etc/orca-single/proxy.env
+    chmod 644 /etc/orca-single/proxy.env
     chown root:root /etc/orca-single/proxy.env
   fi
 fi
@@ -499,7 +712,8 @@ INGEST_TOKEN=$(openssl rand -hex 24)
 DASHBOARD_TOKEN=$(openssl rand -hex 24)
 SESSION_SECRET=$(openssl rand -hex 24)
 QUOTA_REFRESH_SECRET=$(openssl rand -hex 24)
-FLEET_EXPECTED_NODES=1
+SINGLE_NODE_MODE=1
+FLEET_EXPECTED_NODES=0
 EOF
     )
     chmod 600 "${USAGE_HUB_DIR}/.env"

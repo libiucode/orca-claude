@@ -67,6 +67,25 @@ DEFAULT_SIDECAR_STOP_TIMEOUT = 8.0
 DEFAULT_HEALTH_INTERVAL = 20.0
 DEFAULT_HEALTH_FAIL_THRESHOLD = 3
 DEFAULT_PIPE_MAX_LINE_BYTES = 16384
+DEFAULT_USAGE_HUB_USER = "coder"
+DEFAULT_USAGE_HUB_NODE_BIN = "/usr/bin/node"
+DEFAULT_USAGE_HUB_SCRIPT = "/opt/usage-hub/src/server.mjs"
+DEFAULT_USAGE_HUB_HOST = "0.0.0.0"
+DEFAULT_USAGE_HUB_PORT = 18790
+DEFAULT_USAGE_HUB_DATA_DIR = "/usage-hub-data"
+DEFAULT_USAGE_HUB_LOG = "/var/log/orca-usage-hub.log"
+DEFAULT_USAGE_HUB_WORKSPACE_ROOT = "/workspace"
+DEFAULT_USAGE_HUB_SESSION_LOCK_FILE = "/run/fleet-control/session.lock"
+DEFAULT_USAGE_HUB_CLAUDE_BIN = "/opt/claude-code/claude"
+USAGE_HUB_SECRET_ENV_KEYS = (
+    "INGEST_TOKEN",
+    "INGEST_TOKEN_ROLE",
+    "WORKSPACE_TOKEN",
+    "DASHBOARD_TOKEN",
+    "SESSION_SECRET",
+    "QUOTA_REFRESH_SECRET",
+    "AUDIT_HMAC_KEY",
+)
 
 
 def harden_core_dumps(disable_dumpable=True):
@@ -752,6 +771,180 @@ def build_sidecar_env(base_env=None, include_dns_vars=False):
     return out
 
 
+def read_env_file_nofollow(env_path, require_root_0600=False):
+    """
+    Read a KEY=VALUE env file strictly via component-pinned dirfd + O_NOFOLLOW + S_ISREG.
+    Refuses relative paths, '..', '.', symlinks, and non-regular files.
+    When `require_root_0600=True`, enforces that the secret file is owned by root (uid=0, gid=0)
+    with no group/other access bits (`mode & 0o077 == 0`), refusing to load if unreadable-isolation
+    cannot be guaranteed (prevents `coder` from reading `/run/secrets/usage_hub_env` on disk).
+    """
+    if not env_path or "\x00" in str(env_path) or not os.path.isabs(env_path):
+        raise OSError(errno.EINVAL, "Refusing unsafe env file path", env_path)
+    raw_parts = str(env_path).split("/")
+    if ".." in raw_parts or "." in raw_parts:
+        raise OSError(errno.EINVAL, "Refusing traversal in env file path", env_path)
+    parts = [p for p in raw_parts if p]
+    if len(parts) < 2:
+        raise OSError(errno.EINVAL, "Refusing invalid env file path", env_path)
+    parent_path = "/" + "/".join(parts[:-1])
+    base_name = parts[-1]
+    parent_fd = _open_dir_nofollow(parent_path)
+    if parent_fd < 0:
+        raise OSError(errno.ELOOP, "Refusing symlink or invalid env parent directory", parent_path)
+    fd = -1
+    try:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(base_name, flags, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular env file", env_path)
+        if require_root_0600:
+            if st.st_uid != 0 or st.st_gid != 0 or (st.st_mode & 0o077) != 0:
+                try:
+                    os.fchown(fd, 0, 0)
+                    os.fchmod(fd, 0o600)
+                    st = os.fstat(fd)
+                except OSError:
+                    pass
+            if st.st_uid != 0 or st.st_gid != 0 or (st.st_mode & 0o077) != 0:
+                raise OSError(
+                    errno.EPERM,
+                    "Refusing usage-hub env file not strictly root:root 0600 (uid={}, gid={}, mode={:o})".format(
+                        st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)
+                    ),
+                    env_path,
+                )
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            text = fh.read()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+
+    parsed = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and len(line) > 7:
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k or not (k[0].isalpha() or k[0] == "_"):
+            continue
+        if not all(ch.isalnum() or ch == "_" for ch in k):
+            continue
+        if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+            v = v[1:-1]
+        parsed[k] = v
+    return parsed
+
+
+def build_usage_hub_env(
+    base_env=None,
+    env_file_vars=None,
+    host=DEFAULT_USAGE_HUB_HOST,
+    port=DEFAULT_USAGE_HUB_PORT,
+    data_dir=DEFAULT_USAGE_HUB_DATA_DIR,
+    workspace_root=DEFAULT_USAGE_HUB_WORKSPACE_ROOT,
+    session_lock_file=DEFAULT_USAGE_HUB_SESSION_LOCK_FILE,
+    claude_bin=DEFAULT_USAGE_HUB_CLAUDE_BIN,
+    proxy_url="",
+    home_dir=None,
+):
+    """
+    Build clean environment for the embedded UsageHub process running as unprivileged `coder`.
+    Loads secrets from mounted secret env file (falling back to process env), enforces
+    container-internal bind HOST=0.0.0.0 so host 127.0.0.1 port mapping DNAT works reliably,
+    and routes outbound requests strictly through the local loopback gost bridge.
+    """
+    src = base_env if base_env is not None else os.environ
+    eff_home = home_dir if home_dir is not None else ("/home/coder" if os.geteuid() == 0 else (src.get("HOME") or "/home/coder"))
+    eff_path = (
+        "/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        if eff_home == "/home/coder"
+        else DEFAULT_SYSTEM_PATH
+    )
+    out = {
+        "HOME": eff_home,
+        "USER": "coder",
+        "LOGNAME": "coder",
+        "SHELL": "/bin/bash",
+        "PATH": eff_path,
+        "NODE_ENV": "production",
+        "ORCA_USER_DATA_PATH": os.path.join(eff_home, ".orca-data"),
+        "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "NODE_USE_ENV_PROXY": "1",
+    }
+    for k in ("TZ", "LANG", "LC_ALL"):
+        if k in src and src[k]:
+            out[k] = src[k]
+
+    # Inherit selected UsageHub configuration/token fallbacks from process env
+    passthrough_exact = set(USAGE_HUB_SECRET_ENV_KEYS) | {
+        "DB_PATH",
+        "SINGLE_NODE_MODE",
+        "SINGLE_NODE_ACCOUNT_ID",
+        "SINGLE_NODE_ACCOUNT_LABEL",
+        "FLEET_EXPECTED_NODES",
+        "LOCAL_CLAUDE_PROJECTS_DIR",
+        "COOKIE_SECURE",
+        "TRUST_PROXY",
+        "PUBLIC_URL",
+        "ORCA_IDE_BIN",
+    }
+    for k, v in src.items():
+        if k in passthrough_exact or k.startswith("USAGE_HUB_"):
+            if v is not None and v != "":
+                out[k] = str(v)
+
+    # Overlay secret env file values (mounted /run/secrets/usage_hub_env takes precedence)
+    if env_file_vars:
+        for k, v in env_file_vars.items():
+            if k not in ("PATH", "HOME", "USER", "LOGNAME", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS"):
+                out[k] = str(v)
+
+    # Single-container embedded UsageHub defaults (preserving explicit non-empty overrides where safe)
+    out.setdefault("DB_PATH", os.path.join(data_dir or DEFAULT_USAGE_HUB_DATA_DIR, "usage-hub.db"))
+    out.setdefault("SINGLE_NODE_MODE", "1")
+    out.setdefault("FLEET_EXPECTED_NODES", "0")
+    out.setdefault("LOCAL_CLAUDE_PROJECTS_DIR", "/home/coder/.claude/projects")
+    out.setdefault("USAGE_HUB_WORKSPACE_ROOT", workspace_root or DEFAULT_USAGE_HUB_WORKSPACE_ROOT)
+    out.setdefault("USAGE_HUB_SESSION_LOCK_FILE", session_lock_file or DEFAULT_USAGE_HUB_SESSION_LOCK_FILE)
+    out.setdefault("USAGE_HUB_CLAUDE_BIN", claude_bin or DEFAULT_USAGE_HUB_CLAUDE_BIN)
+
+    # Force container-internal bind address & port (host side maps strictly 127.0.0.1:<port>)
+    out["HOST"] = str(host or DEFAULT_USAGE_HUB_HOST)
+    out["PORT"] = str(int(port))
+
+    # Route all UsageHub & spawned claude egress through the local _proxy gost bridge
+    eff_proxy = str(proxy_url or "").strip()
+    if eff_proxy:
+        for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            out[pk] = eff_proxy
+        out["NO_PROXY"] = "127.0.0.1,localhost,::1,mihomo,.internal,.local"
+        out["no_proxy"] = "127.0.0.1,localhost,::1,mihomo,.internal,.local"
+        out["NODE_USE_ENV_PROXY"] = "1"
+    return out
+
+
 class ManagedSidecar:
     """Supervises one background helper process with crash detection, health probes, and bounded backoff."""
 
@@ -1032,10 +1225,12 @@ class OrcaSupervisor:
         main_stop_timeout=None,
         sidecar_stop_timeout=DEFAULT_SIDECAR_STOP_TIMEOUT,
         poll_interval=0.15,
+        main_env=None,
     ):
         self.sidecars = list(sidecars)
         self.main_cmd = list(main_cmd)
         self.logger = logger
+        self.main_env = main_env
         if main_stop_timeout is not None:
             self.main_stop_timeout = float(main_stop_timeout)
         elif stop_timeout is not None:
@@ -1062,7 +1257,7 @@ class OrcaSupervisor:
             pass
 
     def start_main(self):
-        self.main_proc = subprocess.Popen(self.main_cmd, close_fds=True)
+        self.main_proc = subprocess.Popen(self.main_cmd, env=self.main_env, close_fds=True)
         return self.main_proc.pid
 
     def _stop_main(self):
@@ -1311,6 +1506,22 @@ def build_arg_parser():
     ap.add_argument("--resolv-conf", default=DEFAULT_RESOLV_CONF)
     ap.add_argument("--docker-resolv", default=DEFAULT_DOCKER_RESOLV)
 
+    # embedded UsageHub options (optional single-container mode; default OFF)
+    ap.add_argument("--enable-usage-hub", action="store_true", help="Supervise embedded UsageHub as unprivileged coder")
+    ap.add_argument("--usage-hub-user", default=DEFAULT_USAGE_HUB_USER)
+    ap.add_argument("--usage-hub-node-bin", default=DEFAULT_USAGE_HUB_NODE_BIN)
+    ap.add_argument("--usage-hub-script", default=DEFAULT_USAGE_HUB_SCRIPT)
+    ap.add_argument("--usage-hub-host", default=DEFAULT_USAGE_HUB_HOST)
+    ap.add_argument("--usage-hub-port", type=int, default=DEFAULT_USAGE_HUB_PORT)
+    ap.add_argument("--usage-hub-data-dir", default=DEFAULT_USAGE_HUB_DATA_DIR)
+    ap.add_argument("--usage-hub-env-file", default="")
+    ap.add_argument("--usage-hub-log", default=DEFAULT_USAGE_HUB_LOG)
+    ap.add_argument("--usage-hub-ready-timeout", type=float, default=10.0)
+    ap.add_argument("--usage-hub-workspace-root", default=DEFAULT_USAGE_HUB_WORKSPACE_ROOT)
+    ap.add_argument("--usage-hub-session-lock-file", default=DEFAULT_USAGE_HUB_SESSION_LOCK_FILE)
+    ap.add_argument("--usage-hub-claude-bin", default=DEFAULT_USAGE_HUB_CLAUDE_BIN)
+    ap.add_argument("--usage-hub-proxy", default="")
+
     # restart, health probe & stop timings
     ap.add_argument("--restart-delay", type=float, default=0.5)
     ap.add_argument("--restart-max-delay", type=float, default=5.0)
@@ -1549,6 +1760,81 @@ def main(argv=None):
                 )
             )
 
+        # 4. Optional embedded UsageHub sidecar (single-container mode; default OFF)
+        main_env = None
+        if args.enable_usage_hub:
+            hub_uid, hub_gid = resolve_user_ids(args.usage_hub_user) if use_priv_drop else (None, None)
+            if use_priv_drop and hub_uid is None:
+                sys.stderr.write("[orca-supervisor] ERROR: usage-hub user '{}' does not exist\n".format(args.usage_hub_user))
+                return 1
+            hub_env_file_vars = {}
+            if args.usage_hub_env_file:
+                try:
+                    hub_env_file_vars = read_env_file_nofollow(
+                        args.usage_hub_env_file,
+                        require_root_0600=use_priv_drop,
+                    )
+                except OSError as exc:
+                    msg = "refusing invalid usage-hub env file {}: {}".format(args.usage_hub_env_file, exc)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
+            hub_proxy = str(args.usage_hub_proxy or "").strip()
+            if not hub_proxy and args.enable_gost:
+                gh, gp = parse_host_port(args.gost_addr, 18080)
+                hub_proxy = "http://{}:{}".format(gh, gp)
+            hub_env = build_usage_hub_env(
+                base_env=os.environ,
+                env_file_vars=hub_env_file_vars,
+                host=args.usage_hub_host,
+                port=args.usage_hub_port,
+                data_dir=args.usage_hub_data_dir,
+                workspace_root=args.usage_hub_workspace_root,
+                session_lock_file=args.usage_hub_session_lock_file,
+                claude_bin=args.usage_hub_claude_bin,
+                proxy_url=hub_proxy,
+            )
+            hub_cmd = [args.usage_hub_node_bin, args.usage_hub_script]
+            if use_priv_drop:
+                hub_cmd = build_setpriv_cmd(
+                    hub_cmd,
+                    user=args.usage_hub_user,
+                    bind_port=args.usage_hub_port,
+                    setpriv_bin=setpriv_bin,
+                    uid_gid=(hub_uid, hub_gid),
+                )
+            hub_log_dir = os.path.dirname(os.path.abspath(args.usage_hub_log))
+            if hub_log_dir and hub_log_dir not in ("/var/log", "/tmp", "/run"):
+                if not _ensure_owned_dir_nofollow(hub_log_dir, 0o700):
+                    msg = "refusing unsafe/symlink usage-hub log directory: {}".format(hub_log_dir)
+                    logger.error("%s", msg)
+                    sys.stderr.write("[orca-supervisor] ERROR: {}\n".format(msg))
+                    return 1
+            hub_sink = RotatingPipeSink(
+                args.usage_hub_log,
+                max_bytes=args.log_max_bytes,
+                backups=args.log_backups,
+            )
+            sinks.append(hub_sink)
+            sidecars.append(
+                ManagedSidecar(
+                    name="usage-hub",
+                    cmd=hub_cmd,
+                    env=hub_env,
+                    pipe_sink=hub_sink,
+                    ready_check=lambda p=args.usage_hub_port: tcp_ready("127.0.0.1", p, timeout=0.5),
+                    ready_timeout=args.usage_hub_ready_timeout,
+                    restart_delay=args.restart_delay,
+                    restart_max_delay=args.restart_max_delay,
+                    health_check=lambda p=args.usage_hub_port: tcp_ready("127.0.0.1", p, timeout=1.0),
+                    health_interval=args.health_interval,
+                    health_fail_threshold=args.health_fail_threshold,
+                    logger=logger,
+                )
+            )
+            # Keep UsageHub tokens out of the main orcad process environment
+            main_env = {k: v for k, v in os.environ.items() if k not in USAGE_HUB_SECRET_ENV_KEYS}
+
         sup = OrcaSupervisor(
             sidecars=sidecars,
             main_cmd=main_cmd,
@@ -1557,6 +1843,7 @@ def main(argv=None):
             main_stop_timeout=args.main_stop_timeout,
             sidecar_stop_timeout=args.sidecar_stop_timeout,
             poll_interval=args.poll_interval,
+            main_env=main_env,
         )
         return sup.run()
     finally:

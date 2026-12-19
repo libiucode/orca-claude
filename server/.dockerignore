@@ -11,3 +11,14 @@ bin/*
 !bin/egress-probe.sh
 !bin/orca-supervisor.py
 !bin/local-doh-dns.py
+!usage-hub/
+usage-hub/*
+!usage-hub/package.json
+!usage-hub/src/
+!usage-hub/src/**
+!usage-hub/plugin/
+!usage-hub/plugin/**
+!usage-hub/scripts/
+!usage-hub/scripts/**
+!usage-hub/docs/
+!usage-hub/docs/**

@@ -243,6 +243,15 @@ install -m 644 "$SCRIPT_DIR/.dockerignore" "$FLEET_ROOT/.dockerignore"
 install -m 644 "${SCRIPT_DIR}/Dockerfile" "${FLEET_ROOT}/Dockerfile"
 install -m 755 "${SCRIPT_DIR}/entrypoint.sh" "${FLEET_ROOT}/entrypoint.sh"
 install -m 755 "$SCRIPT_DIR/bin/orca-supervisor.py" "$FLEET_ROOT/bin/orca-supervisor.py"
+if [ -d "${SCRIPT_DIR}/../usage-hub/src" ]; then
+  rm -rf "${FLEET_ROOT}/usage-hub"
+  mkdir -p "${FLEET_ROOT}/usage-hub"
+  for _uh_item in package.json src plugin scripts docs; do
+    if [ -e "${SCRIPT_DIR}/../usage-hub/${_uh_item}" ]; then
+      cp -R "${SCRIPT_DIR}/../usage-hub/${_uh_item}" "${FLEET_ROOT}/usage-hub/"
+    fi
+  done
+fi
 install -m 644 "$SCRIPT_DIR/../client/fleet_snapshot.py" "$FLEET_ROOT/bin/fleet_snapshot.py"
 install -m 644 "$SCRIPT_DIR/Dockerfile.isolated" "$FLEET_ROOT/Dockerfile.isolated"
 for f in "$SCRIPT_DIR"/bin/fleet_*.py; do

@@ -42,10 +42,10 @@ export function sparkline(values, { width = 160, height = 36, label = t("spark.d
   const line = pts.map(([x, y]) => `${x},${y}`).join(" ");
   if (total > 1) {
     const area = `M${pts[0][0]},${base} L${pts.map(([x, y]) => `${x},${y}`).join(" L")} L${pts[total - 1][0]},${base} Z`;
-    svg.appendChild(s("path", { class: "spark-area", d: area, style: { fill: color } }));
-    svg.appendChild(s("polyline", { class: "spark-line", points: line, style: { stroke: color } }));
+    svg.appendChild(s("path", { class: "spark-area", d: area, style: { fill: color, opacity: "0.12" } }));
+    svg.appendChild(s("polyline", { class: "spark-line", points: line, style: { stroke: color, strokeWidth: "1.5" } }));
   }
   const [lx, ly] = pts[total - 1];
-  svg.appendChild(s("circle", { class: "spark-dot", cx: lx, cy: ly, r: 2.5, style: { fill: color } }));
+  svg.appendChild(s("circle", { class: "spark-dot", cx: lx, cy: ly, r: 2.25, style: { fill: color } }));
   return svg;
 }

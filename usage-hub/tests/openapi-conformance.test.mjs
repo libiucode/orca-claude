@@ -150,10 +150,10 @@ describe("spec integrity", () => {
     for (const r of new Set(refs)) assert.doesNotThrow(() => V.resolve(r), r);
   });
 
-  test("operationIds are unique and every operation documents a 2xx response", () => {
+  test("operationIds are unique and every operation documents a 2xx or 3xx response", () => {
     const ids = ops().map((o) => o.op.operationId);
     assert.equal(new Set(ids).size, ids.length);
-    for (const { op } of ops()) assert.ok(Object.keys(op.responses).some((c) => c.startsWith("2")), op.operationId);
+    for (const { op } of ops()) assert.ok(Object.keys(op.responses).some((c) => c.startsWith("2") || c.startsWith("3")), op.operationId);
   });
 
   test("every server route (ROUTE_METHODS) is documented with the right method", () => {
@@ -338,15 +338,30 @@ describe("live responses conform: happy paths", () => {
     });
   }
 
-  test("auth flow: status -> login -> status(cookie) -> logout", async () => {
+  test("auth flow: status -> login -> status(cookie) -> one-time-code -> redeem -> logout", async () => {
     const st = await conform(opOf("/api/auth/status", "get"), await fetch(`${base}/api/auth/status`));
     assert.equal(st.authenticated, false);
+    assert.equal(st.role, null);
     const lr = await fetch(`${base}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
     const cookie = lr.headers.get("set-cookie").split(";")[0];
-    await conform(opOf("/api/auth/login", "post"), lr);
+    const lb = await conform(opOf("/api/auth/login", "post"), lr);
+    assert.equal(lb.role, "admin");
     const st2 = await conform(opOf("/api/auth/status", "get"), await fetch(`${base}/api/auth/status`, { headers: { Cookie: cookie } }));
     assert.equal(st2.authenticated, true);
+    assert.equal(st2.role, "admin");
     await conform(opOf("/api/v1/summary", "get"), await fetch(`${base}/api/v1/summary`, { headers: { Cookie: cookie } }), "cookie auth");
+    const otc = await conform(
+      opOf("/api/auth/one-time-code", "post"),
+      await fetch(`${base}/api/auth/one-time-code`, { method: "POST", headers: JAUTH, body: "{}" }),
+    );
+    assert.equal(otc.expiresInSec, 30);
+    const rd = await fetch(`${base}${otc.redeemPath}`, { redirect: "manual" });
+    assert.equal(rd.status, 302);
+    assert.equal(rd.headers.get("location"), "/#tab=workspace");
+    await conform(opOf("/api/auth/redeem", "get"), rd, "redeem 302");
+    const replay = await fetch(`${base}${otc.redeemPath}`, { redirect: "manual" });
+    assert.equal(replay.status, 401);
+    await conform(opOf("/api/auth/redeem", "get"), replay, "redeem 401 replay");
     await conform(opOf("/api/auth/logout", "post"), await fetch(`${base}/api/auth/logout`, { method: "POST" }));
   });
 
@@ -405,12 +420,48 @@ describe("live responses conform: documented error envelopes", () => {
   });
 
   test("413 for oversized bodies (documented PayloadTooLarge)", async () => {
+    const postRaw = (p, bodyStr) =>
+      new Promise((resolve, reject) => {
+        const u = new URL(base + p);
+        const buf = Buffer.from(bodyStr, "utf8");
+        let settled = false;
+        const req = http.request(
+          {
+            hostname: u.hostname,
+            port: u.port,
+            path: u.pathname + u.search,
+            method: "POST",
+            headers: { ...JAUTH, "Content-Length": buf.length },
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => {
+              if (settled) return;
+              settled = true;
+              const headers = new Headers();
+              for (const [k, v] of Object.entries(res.headers)) {
+                if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
+              }
+              resolve(new Response(Buffer.concat(chunks), { status: res.statusCode || 0, headers }));
+            });
+          },
+        );
+        // Server intentionally sends 413 + Connection: close immediately on oversized Content-Length,
+        // which can trigger write-side ECONNRESET/EPIPE while a >1 MiB body is still being written.
+        req.on("error", (err) => {
+          if (settled || err?.code === "ECONNRESET" || err?.code === "EPIPE") return;
+          settled = true;
+          reject(err);
+        });
+        req.end(buf);
+      });
     for (const [p, size] of [
       ["/api/v1/quotas/refresh", 20 * 1024],
       ["/api/v1/rescan", 20 * 1024],
       ["/api/v1/quotas/ingest", 1100 * 1024],
     ]) {
-      const res = await fetch(base + p, { method: "POST", headers: JAUTH, body: JSON.stringify({ pad: "x".repeat(size) }) });
+      const res = await postRaw(p, JSON.stringify({ pad: "x".repeat(size) }));
       assert.equal(res.status, 413, p);
       await conform(opOf(p, "post"), res, `413 ${p}`);
     }

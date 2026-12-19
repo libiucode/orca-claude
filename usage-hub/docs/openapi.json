@@ -40,6 +40,9 @@
     },
     {
       "name": "ui"
+    },
+    {
+      "name": "workspace"
     }
   ],
   "security": [
@@ -286,6 +289,136 @@
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/api/auth/one-time-code": {
+      "post": {
+        "operationId": "issueOneTimeCode",
+        "summary": "Issue a 30-second single-use sign-in redeem code (workspace, admin, or read token)",
+        "tags": [
+          "auth"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          }
+        ],
+        "description": "Accepts `Authorization: Bearer <token>`, `X-Usage-Token`, or JSON `{ token }`. Requires role `workspace`, `admin`, or `read` (`ingest`-only tokens receive 403). Keeps at most 64 unexpired codes in memory (never written to SQLite). Rate limit 30/5 min per client.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OneTimeCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OneTimeCodeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/auth/redeem": {
+      "get": {
+        "operationId": "redeemOneTimeCode",
+        "summary": "Atomically redeem a 30-second single-use code, set cuh_session cookie, and redirect (302)",
+        "tags": [
+          "auth"
+        ],
+        "security": [],
+        "description": "Consumes and deletes `code` atomically on first use. Replays or expired codes return 401 without setting any cookie. Redirects only to whitelisted `/#tab=workspace` or `/#tab=dashboard` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tab",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "workspace",
+                "dashboard"
+              ],
+              "default": "workspace"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to `/#tab=workspace` or `/#tab=dashboard` with HttpOnly `cuh_session` cookie.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-referrer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -2665,7 +2798,7 @@
             "sessionCookie": []
           }
         ],
-        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin).",
+        "description": "Requires role `admin` (DASHBOARD_TOKEN or admin API token; independent INGEST_TOKEN defaults to role `ingest`).",
         "responses": {
           "200": {
             "description": "OK",
@@ -2711,7 +2844,7 @@
             "sessionCookie": []
           }
         ],
-        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin). Only SHA-256(token) and the public prefix are stored. Default expiry 90 days (`expires_in_days: 0` = never). Scopes apply to read/ingest tokens only. At most 500 active tokens.",
+        "description": "Requires role `admin` (DASHBOARD_TOKEN or admin API token; independent INGEST_TOKEN defaults to role `ingest`). Only SHA-256(token) and the public prefix are stored. Default expiry 90 days (`expires_in_days: 0` = never). Scopes apply to read/ingest tokens only. At most 500 active tokens.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2778,7 +2911,7 @@
             "sessionCookie": []
           }
         ],
-        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin).",
+        "description": "Requires role `admin` (DASHBOARD_TOKEN or admin API token; independent INGEST_TOKEN defaults to role `ingest`).",
         "parameters": [
           {
             "name": "id",
@@ -2840,7 +2973,7 @@
             "sessionCookie": []
           }
         ],
-        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin). Records auth-failure bursts, rejected revoked/expired tokens, 403s, logins, token lifecycle, quota refresh, rescans, exports and webhook changes. Never contains secrets.",
+        "description": "Requires role `admin` (DASHBOARD_TOKEN or admin API token; independent INGEST_TOKEN defaults to role `ingest`). Records auth-failure bursts, rejected revoked/expired tokens, 403s, logins, token lifecycle, quota refresh, rescans, exports and webhook changes. Never contains secrets.",
         "parameters": [
           {
             "name": "action",
@@ -2944,7 +3077,7 @@
             "sessionCookie": []
           }
         ],
-        "description": "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin).",
+        "description": "Requires role `admin` (DASHBOARD_TOKEN or admin API token; independent INGEST_TOKEN defaults to role `ingest`).",
         "responses": {
           "200": {
             "description": "OK",
@@ -3479,6 +3612,1148 @@
           }
         }
       }
+    },
+    "/api/v1/workspace/status": {
+      "get": {
+        "operationId": "workspaceStatus",
+        "summary": "Check Claude Code Web Workspace availability and single-concurrency flock status (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/projects": {
+      "get": {
+        "operationId": "workspaceProjectsList",
+        "summary": "List project directories under the workspace root (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceProjectsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "workspaceProjectsCreate",
+        "summary": "Create a new project directory under the workspace root (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceProjectCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceProjectCreateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "409": {
+            "description": "Project already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/projects/{project}/files": {
+      "get": {
+        "operationId": "workspaceProjectFiles",
+        "summary": "List files and directories inside a workspace project (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subpath",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceProjectFilesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/projects/{project}/file-preview": {
+      "get": {
+        "operationId": "workspaceProjectFilePreview",
+        "summary": "Preview a safe text/code (<= 256 KiB) or verified image file inside a workspace project (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceFilePreviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/projects/{project}/download": {
+      "get": {
+        "operationId": "workspaceProjectFileDownload",
+        "summary": "Download a single file from a workspace project (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File binary stream",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/projects/{project}/archive.zip": {
+      "get": {
+        "operationId": "workspaceProjectArchiveZip",
+        "summary": "Download a workspace project or subdirectory as a safe deflated ZIP archive (<= 100 MiB, workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subpath",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ZIP archive",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/sessions": {
+      "get": {
+        "operationId": "workspaceSessionsList",
+        "summary": "List workspace chat sessions ordered by updated_at DESC (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSessionsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "workspaceSessionsCreate",
+        "summary": "Create a new workspace chat session (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceSessionCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/sessions/{id}": {
+      "get": {
+        "operationId": "workspaceSessionGet",
+        "summary": "Get a workspace session and its message history (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSessionDetailResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "workspaceSessionUpdate",
+        "summary": "Rename a workspace session or change its default model (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceSessionUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "workspaceSessionDelete",
+        "summary": "Delete a workspace session and its uploaded attachments (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSessionDeleteResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "409": {
+            "description": "Session currently running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/sessions/{id}/stream": {
+      "get": {
+        "operationId": "workspaceSessionStream",
+        "summary": "Reconnect to a running workspace session SSE stream with snapshot catch-up (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE stream (snapshot, thinking, text, tool_use, tool_result, done, aborted, timeout, error)",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/sessions/{id}/attachments/{name}": {
+      "get": {
+        "operationId": "workspaceAttachmentGet",
+        "summary": "Fetch a verified uploaded image attachment for a workspace session (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Image binary",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "image/gif": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/upload": {
+      "post": {
+        "operationId": "workspaceUpload",
+        "summary": "Upload a magic-byte verified image or safe text/code attachment via Base64 JSON (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceUploadRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceUploadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/chat": {
+      "post": {
+        "operationId": "workspaceChat",
+        "summary": "Stream a native Claude CLI conversation turn over Server-Sent Events under a POSIX flock (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceChatRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "SSE stream (start, init, thinking, text, tool_use, tool_result, done, aborted, error)",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "409": {
+            "description": "Exclusive account is busy in another session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceBusyError"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/workspace/abort": {
+      "post": {
+        "operationId": "workspaceAbort",
+        "summary": "Abort the currently running Claude CLI workspace turn and release the session lock (workspace or admin)",
+        "tags": [
+          "workspace"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "usageToken": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceAbortRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceAbortResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3486,7 +4761,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "INGEST_TOKEN / DASHBOARD_TOKEN (legacy, role admin unless INGEST_TOKEN_ROLE=ingest; constant-time compared) or a role-scoped `cuh_<id>_<secret>` API token (read | ingest | admin)."
+        "description": "INGEST_TOKEN (defaults to role `ingest` when DASHBOARD_TOKEN or WORKSPACE_TOKEN is set separately), WORKSPACE_TOKEN (role `workspace`), DASHBOARD_TOKEN (role `admin`), or a role-scoped `cuh_<id>_<secret>` API token (read | ingest | workspace | admin)."
       },
       "usageToken": {
         "type": "apiKey",
@@ -3678,11 +4953,24 @@
           },
           "authenticated": {
             "type": "boolean"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "admin",
+              "workspace",
+              "read",
+              null
+            ]
           }
         },
         "required": [
           "ok",
-          "authenticated"
+          "authenticated",
+          "role"
         ],
         "additionalProperties": false
       },
@@ -3707,11 +4995,66 @@
           },
           "authenticated": {
             "const": true
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "workspace",
+              "read"
+            ]
           }
         },
         "required": [
           "ok",
-          "authenticated"
+          "authenticated",
+          "role"
+        ],
+        "additionalProperties": false
+      },
+      "OneTimeCodeRequest": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "tab": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "dashboard"
+            ]
+          }
+        },
+        "required": [],
+        "additionalProperties": true
+      },
+      "OneTimeCodeResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "code": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 128
+          },
+          "expiresInSec": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "redeemPath": {
+            "type": "string",
+            "pattern": "^/api/auth/redeem\\?code="
+          }
+        },
+        "required": [
+          "ok",
+          "code",
+          "expiresInSec",
+          "redeemPath"
         ],
         "additionalProperties": false
       },
@@ -5430,6 +6773,9 @@
           "coalesced": {
             "const": true
           },
+          "hint": {
+            "type": "string"
+          },
           "error": {
             "type": "string"
           },
@@ -6399,6 +7745,7 @@
             "enum": [
               "read",
               "ingest",
+              "workspace",
               "admin"
             ]
           },
@@ -6465,6 +7812,7 @@
             "enum": [
               "read",
               "ingest",
+              "workspace",
               "admin"
             ]
           },
@@ -6943,7 +8291,7 @@
           },
           "actor": {
             "type": "string",
-            "description": "legacy:ingest | legacy:dashboard | session:legacy | token:cuh_<id> | session:cuh_<id> | anonymous"
+            "description": "legacy:ingest | legacy:workspace | legacy:dashboard | session:legacy | session:workspace | token:cuh_<id> | session:cuh_<id> | anonymous"
           },
           "role": {
             "type": "string"
@@ -7044,6 +8392,685 @@
           "foreign_key_rows",
           "first_invalid_id",
           "head"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceModelOption": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceStatusResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "claudeBinAvailable": {
+            "type": "boolean"
+          },
+          "lockBusy": {
+            "type": "boolean"
+          },
+          "egressBlocked": {
+            "type": "boolean"
+          },
+          "activeSessionId": {
+            "type": "string"
+          },
+          "workspaceRoot": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceModelOption"
+            }
+          },
+          "defaultPermissionMode": {
+            "type": "string",
+            "enum": [
+              "bypassPermissions",
+              "acceptEdits",
+              "plan"
+            ]
+          },
+          "permissionModes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "bypassPermissions",
+                "acceptEdits",
+                "plan"
+              ]
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "claudeBinAvailable",
+          "lockBusy",
+          "egressBlocked",
+          "activeSessionId",
+          "workspaceRoot",
+          "models",
+          "defaultPermissionMode",
+          "permissionModes"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceProject": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceProjectsResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "workspaceRoot": {
+            "type": "string"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceProject"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "workspaceRoot",
+          "projects"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceProjectCreateRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": true
+      },
+      "WorkspaceProjectCreateResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "project": {
+            "$ref": "#/components/schemas/WorkspaceProject"
+          }
+        },
+        "required": [
+          "ok",
+          "project"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceFileEntry": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "file",
+              "dir"
+            ]
+          },
+          "size": {
+            "type": "integer"
+          },
+          "mtimeMs": {
+            "type": "integer"
+          },
+          "previewKind": {
+            "type": "string",
+            "enum": [
+              "text",
+              "image",
+              "none"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "name",
+          "kind",
+          "size",
+          "mtimeMs",
+          "previewKind"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceProjectFilesResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "project": {
+            "type": "string"
+          },
+          "subpath": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceFileEntry"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "project",
+          "subpath",
+          "files",
+          "truncated"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceFilePreviewResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "project": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "text",
+              "image"
+            ]
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "content": {
+            "type": "string"
+          },
+          "dataUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "project",
+          "path",
+          "name",
+          "kind",
+          "mimeType",
+          "size",
+          "content",
+          "dataUrl"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceSession": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "claude_session_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer"
+          },
+          "updated_at": {
+            "type": "integer"
+          },
+          "total_cost_usd": {
+            "type": "number"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "turn_count": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "project",
+          "model",
+          "claude_session_id",
+          "created_at",
+          "updated_at",
+          "total_cost_usd",
+          "total_tokens",
+          "turn_count"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceAttachment": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "safeName": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "image",
+              "text",
+              "file"
+            ]
+          },
+          "sizeBytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "filename",
+          "safeName",
+          "mimeType",
+          "kind",
+          "sizeBytes"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceToolEvent": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "input": {
+            "type": "string"
+          },
+          "output": {
+            "type": "string"
+          },
+          "isError": {
+            "type": "boolean"
+          },
+          "done": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "summary",
+          "input",
+          "output",
+          "isError",
+          "done"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceMessage": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "user",
+              "assistant"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "thinking": {
+            "type": "string"
+          },
+          "tool_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceToolEvent"
+            }
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceAttachment"
+            }
+          },
+          "usage": {
+            "type": "object"
+          },
+          "cost_usd": {
+            "type": "number"
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "streaming",
+              "done",
+              "aborted",
+              "error",
+              "timeout",
+              "interrupted"
+            ]
+          },
+          "created_at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "session_id",
+          "role",
+          "content",
+          "thinking",
+          "tool_events",
+          "attachments",
+          "usage",
+          "cost_usd",
+          "duration_ms",
+          "status",
+          "created_at"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceSessionsResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceSession"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "sessions"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceSessionCreateRequest": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": true
+      },
+      "WorkspaceSessionUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": true
+      },
+      "WorkspaceSessionResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "session": {
+            "$ref": "#/components/schemas/WorkspaceSession"
+          }
+        },
+        "required": [
+          "ok",
+          "session"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceSessionDetailResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "session": {
+            "$ref": "#/components/schemas/WorkspaceSession"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceMessage"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "session",
+          "messages"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceSessionDeleteResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "deleted": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "deleted"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceUploadRequest": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "dataBase64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId",
+          "filename",
+          "dataBase64"
+        ],
+        "additionalProperties": true
+      },
+      "WorkspaceUploadResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "attachment": {
+            "$ref": "#/components/schemas/WorkspaceAttachment"
+          }
+        },
+        "required": [
+          "ok",
+          "attachment"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceChatRequest": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "permissionMode": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceAttachment"
+            }
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "additionalProperties": true
+      },
+      "WorkspaceBusyError": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": false
+          },
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceAbortRequest": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": true
+      },
+      "WorkspaceAbortResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "aborted": {
+            "type": "boolean"
+          },
+          "activeSessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "aborted",
+          "activeSessionId"
         ],
         "additionalProperties": false
       }

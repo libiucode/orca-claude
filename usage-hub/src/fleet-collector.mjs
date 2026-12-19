@@ -191,7 +191,11 @@ function newReport() {
  * Scan one projects dir; returns { batch, cursorUpdates }.
  * `limits` lets tests shrink MAX_FILE_BYTES / MAX_INCREMENT_BYTES / MAX_LINE_BYTES.
  */
-function scanProjectsDir(store, report, { projectsDir, rootReal, envName, email, fullRescan, limits }) {
+function scanProjectsDir(
+  store,
+  report,
+  { projectsDir, rootReal, envName, deviceName = "", sourceType = "us_fleet", email, fullRescan, limits },
+) {
   const batch = [];
   const cursorUpdates = [];
   for (const f of walkJsonlFiles(projectsDir)) {
@@ -258,8 +262,8 @@ function scanProjectsDir(store, report, { projectsDir, rootReal, envName, email,
       for (const line of lines) {
         const ev = parseClaudeJsonlLine(line, {
           deviceId: envName,
-          deviceName: `US ${envName}`,
-          sourceType: "us_fleet",
+          deviceName: deviceName || `US ${envName}`,
+          sourceType,
           accountId: email,
           projectDirName,
           sessionId,
@@ -348,6 +352,81 @@ export function collectUsFleet(store, { instancesDir = "", stateDir = "", fullRe
   report.quotas_updated = q.quotas_updated;
   report.nodes_discovered = q.nodes.length;
 
+  return report;
+}
+
+/**
+ * Single-node READ-ONLY incremental collector for local `~/.claude/projects/**\/*.jsonl`.
+ * Reuses scanProjectsDir cursors, O_NOFOLLOW, and rootReal containment checks.
+ */
+export function collectLocalClaudeProjects(
+  store,
+  {
+    projectsDir = "",
+    homeDir = "",
+    deviceId = "local-workstation",
+    deviceName = "Claude 独享工作站",
+    accountId = "",
+    fullRescan = false,
+    limits = {},
+  } = {},
+) {
+  const report = newReport();
+  const lim = {
+    maxFileBytes: limits.maxFileBytes ?? MAX_FILE_BYTES,
+    maxIncrementBytes: limits.maxIncrementBytes ?? MAX_INCREMENT_BYTES,
+    maxLineBytes: limits.maxLineBytes ?? MAX_LINE_BYTES,
+    chunkBytes: limits.chunkBytes,
+  };
+
+  if (!projectsDir || !fs.existsSync(projectsDir)) {
+    report.skipped = true;
+    return report;
+  }
+
+  let projectsReal;
+  try {
+    projectsReal = fs.realpathSync(projectsDir);
+    if (!fs.statSync(projectsReal).isDirectory()) {
+      report.skipped = true;
+      return report;
+    }
+  } catch {
+    report.skipped = true;
+    return report;
+  }
+
+  const inferredHome =
+    homeDir ||
+    (path.basename(projectsReal) === "projects" && path.basename(path.dirname(projectsReal)) === ".claude"
+      ? path.dirname(path.dirname(projectsReal))
+      : "");
+  const email = (inferredHome ? readAccountEmailFromClaudeJson(inferredHome) : "") || accountId || "claude-node";
+  report.instances_scanned = 1;
+
+  const { batch, cursorUpdates } = scanProjectsDir(store, report, {
+    projectsDir: projectsReal,
+    rootReal: projectsReal,
+    envName: deviceId,
+    deviceName,
+    sourceType: "local",
+    email,
+    fullRescan,
+    limits: lim,
+  });
+
+  if (batch.length > 0) {
+    store.ingestBatch(batch, {
+      device_id: deviceId,
+      device_name: deviceName,
+      source_type: "local",
+      platform: process.platform || "linux",
+    });
+  }
+  report.events_ingested = batch.length;
+  for (const [f, off, mt, sz, identity] of cursorUpdates) {
+    store.setFileCursor(f, off, mt, sz, identity);
+  }
   return report;
 }
 

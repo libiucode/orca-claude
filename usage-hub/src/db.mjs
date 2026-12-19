@@ -113,6 +113,75 @@ function migrateFileCursors(db) {
   if (!have.has("head_sig")) db.exec("ALTER TABLE file_cursors ADD COLUMN head_sig TEXT NOT NULL DEFAULT ''");
 }
 
+const WORKSPACE_SESSION_COLUMNS = [
+  ["title", "TEXT NOT NULL DEFAULT ''"],
+  ["project", "TEXT NOT NULL DEFAULT 'default'"],
+  ["model", "TEXT NOT NULL DEFAULT ''"],
+  ["claude_session_id", "TEXT NOT NULL DEFAULT ''"],
+  ["created_at", "INTEGER NOT NULL DEFAULT 0"],
+  ["updated_at", "INTEGER NOT NULL DEFAULT 0"],
+  ["total_cost_usd", "REAL NOT NULL DEFAULT 0"],
+  ["total_tokens", "INTEGER NOT NULL DEFAULT 0"],
+  ["turn_count", "INTEGER NOT NULL DEFAULT 0"],
+];
+
+const WORKSPACE_MESSAGE_COLUMNS = [
+  ["session_id", "TEXT NOT NULL DEFAULT ''"],
+  ["role", "TEXT NOT NULL DEFAULT 'user'"],
+  ["content", "TEXT NOT NULL DEFAULT ''"],
+  ["thinking", "TEXT NOT NULL DEFAULT ''"],
+  ["tool_events_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ["attachments_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ["usage_json", "TEXT NOT NULL DEFAULT '{}'"],
+  ["cost_usd", "REAL NOT NULL DEFAULT 0"],
+  ["duration_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["status", "TEXT NOT NULL DEFAULT 'done'"],
+  ["created_at", "INTEGER NOT NULL DEFAULT 0"],
+];
+
+function migrateWorkspace(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workspace_sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      project TEXT NOT NULL DEFAULT 'default',
+      model TEXT NOT NULL DEFAULT '',
+      claude_session_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      total_cost_usd REAL NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      turn_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS workspace_messages (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL DEFAULT '',
+      thinking TEXT NOT NULL DEFAULT '',
+      tool_events_json TEXT NOT NULL DEFAULT '[]',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      usage_json TEXT NOT NULL DEFAULT '{}',
+      cost_usd REAL NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'done',
+      created_at INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  const haveSess = new Set(db.prepare("PRAGMA table_info(workspace_sessions)").all().map((c) => c.name));
+  for (const [name, decl] of WORKSPACE_SESSION_COLUMNS) {
+    if (!haveSess.has(name)) db.exec(`ALTER TABLE workspace_sessions ADD COLUMN ${name} ${decl}`);
+  }
+  const haveMsg = new Set(db.prepare("PRAGMA table_info(workspace_messages)").all().map((c) => c.name));
+  for (const [name, decl] of WORKSPACE_MESSAGE_COLUMNS) {
+    if (!haveMsg.has(name)) db.exec(`ALTER TABLE workspace_messages ADD COLUMN ${name} ${decl}`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_ws_sessions_updated ON workspace_sessions(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ws_messages_session ON workspace_messages(session_id, created_at ASC);
+  `);
+}
+
 function migrateSchema(db) {
   inTransaction(db, () => {
     // Must be read while holding the write lock: another process may be migrating the same file.
@@ -186,6 +255,7 @@ function migrateSchema(db) {
     migrateAccountQuotas(db);
     migrateFileCursors(db);
     migrateRollups(db);
+    migrateWorkspace(db);
 
     db.exec(`
       CREATE INDEX IF NOT EXISTS idx_ue_provider_ts ON usage_events(provider, ts);
@@ -1353,6 +1423,203 @@ function buildStore(db, dbPath, { readOnly = false, busyMs = BUSY_TIMEOUT_MS } =
     );
   }
 
+  // ---------- Workspace sessions & messages ----------
+  const parseJsonSafe = (raw, fallback) => {
+    try {
+      const v = JSON.parse(String(raw || ""));
+      return v ?? fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  function hydrateWorkspaceSession(row) {
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      title: String(row.title || ""),
+      project: String(row.project || "default"),
+      model: String(row.model || ""),
+      claude_session_id: String(row.claude_session_id || ""),
+      created_at: Number(row.created_at) || 0,
+      updated_at: Number(row.updated_at) || 0,
+      total_cost_usd: roundMoney(row.total_cost_usd),
+      total_tokens: Number(row.total_tokens) || 0,
+      turn_count: Number(row.turn_count) || 0,
+    };
+  }
+
+  function hydrateWorkspaceMessage(row) {
+    if (!row) return null;
+    const toolEvents = parseJsonSafe(row.tool_events_json, []);
+    const attachments = parseJsonSafe(row.attachments_json, []);
+    const usage = parseJsonSafe(row.usage_json, {});
+    return {
+      id: String(row.id),
+      session_id: String(row.session_id),
+      role: String(row.role || "user"),
+      content: String(row.content || ""),
+      thinking: String(row.thinking || ""),
+      tool_events: Array.isArray(toolEvents) ? toolEvents : [],
+      attachments: Array.isArray(attachments) ? attachments : [],
+      usage: usage && typeof usage === "object" && !Array.isArray(usage) ? usage : {},
+      cost_usd: roundMoney(row.cost_usd),
+      duration_ms: Number(row.duration_ms) || 0,
+      status: String(row.status || "done"),
+      created_at: Number(row.created_at) || 0,
+    };
+  }
+
+  function listWorkspaceSessions(limit = 100) {
+    const lim = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)));
+    return db
+      .prepare(`SELECT * FROM workspace_sessions ORDER BY updated_at DESC, created_at DESC LIMIT ?`)
+      .all(lim)
+      .map(hydrateWorkspaceSession);
+  }
+
+  function getWorkspaceSession(id) {
+    const row = db.prepare(`SELECT * FROM workspace_sessions WHERE id = ?`).get(String(id || ""));
+    return hydrateWorkspaceSession(row);
+  }
+
+  function createWorkspaceSession({ id, title = "", project = "default", model = "", now = Date.now() }) {
+    const ts = Number(now) || Date.now();
+    db.prepare(
+      `INSERT INTO workspace_sessions (id, title, project, model, claude_session_id, created_at, updated_at, total_cost_usd, total_tokens, turn_count)
+       VALUES (?, ?, ?, ?, '', ?, ?, 0, 0, 0)`,
+    ).run(String(id), String(title), String(project), String(model), ts, ts);
+    return getWorkspaceSession(id);
+  }
+
+  function updateWorkspaceSession(id, patch = {}) {
+    const cur = getWorkspaceSession(id);
+    if (!cur) return null;
+    const title = patch.title !== undefined ? String(patch.title) : cur.title;
+    const model = patch.model !== undefined ? String(patch.model) : cur.model;
+    const claudeSessionId = patch.claude_session_id !== undefined ? String(patch.claude_session_id) : cur.claude_session_id;
+    const updatedAt = Number(patch.updated_at) || Date.now();
+    db.prepare(`UPDATE workspace_sessions SET title = ?, model = ?, claude_session_id = ?, updated_at = ? WHERE id = ?`).run(
+      title,
+      model,
+      claudeSessionId,
+      updatedAt,
+      cur.id,
+    );
+    return getWorkspaceSession(cur.id);
+  }
+
+  function recordWorkspaceTurn(sessionId, { claudeSessionId, title, costUsd = 0, totalTokens = 0, now = Date.now() } = {}) {
+    const cur = getWorkspaceSession(sessionId);
+    if (!cur) return null;
+    const nextClaude = claudeSessionId ? String(claudeSessionId) : cur.claude_session_id;
+    const nextTitle = title !== undefined && title !== null ? String(title) : cur.title;
+    const addCost = Number.isFinite(Number(costUsd)) && Number(costUsd) > 0 ? Number(costUsd) : 0;
+    const addTokens = Number.isFinite(Number(totalTokens)) && Number(totalTokens) > 0 ? Math.floor(Number(totalTokens)) : 0;
+    const ts = Number(now) || Date.now();
+    db.prepare(
+      `UPDATE workspace_sessions
+       SET title = ?, claude_session_id = ?, updated_at = ?,
+           total_cost_usd = total_cost_usd + ?, total_tokens = total_tokens + ?, turn_count = turn_count + 1
+       WHERE id = ?`,
+    ).run(nextTitle, nextClaude, ts, addCost, addTokens, cur.id);
+    return getWorkspaceSession(cur.id);
+  }
+
+  function deleteWorkspaceSession(id) {
+    const cur = getWorkspaceSession(id);
+    if (!cur) return null;
+    inTransaction(db, () => {
+      db.prepare(`DELETE FROM workspace_messages WHERE session_id = ?`).run(cur.id);
+      db.prepare(`DELETE FROM workspace_sessions WHERE id = ?`).run(cur.id);
+    });
+    return cur;
+  }
+
+  function listWorkspaceMessages(sessionId) {
+    return db
+      .prepare(`SELECT * FROM workspace_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC`)
+      .all(String(sessionId || ""))
+      .map(hydrateWorkspaceMessage);
+  }
+
+  function insertWorkspaceMessage(msg) {
+    const ts = Number(msg.created_at) || Date.now();
+    db.prepare(
+      `INSERT INTO workspace_messages (
+         id, session_id, role, content, thinking, tool_events_json, attachments_json, usage_json, cost_usd, duration_ms, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      String(msg.id),
+      String(msg.session_id),
+      String(msg.role || "user"),
+      String(msg.content || ""),
+      String(msg.thinking || ""),
+      JSON.stringify(Array.isArray(msg.tool_events) ? msg.tool_events : []),
+      JSON.stringify(Array.isArray(msg.attachments) ? msg.attachments : []),
+      JSON.stringify(msg.usage && typeof msg.usage === "object" && !Array.isArray(msg.usage) ? msg.usage : {}),
+      Number(msg.cost_usd) || 0,
+      Math.max(0, Math.floor(Number(msg.duration_ms) || 0)),
+      String(msg.status || "done"),
+      ts,
+    );
+    const row = db.prepare(`SELECT * FROM workspace_messages WHERE id = ?`).get(String(msg.id));
+    return hydrateWorkspaceMessage(row);
+  }
+
+  function updateWorkspaceMessage(id, patch = {}) {
+    const row = db.prepare(`SELECT * FROM workspace_messages WHERE id = ?`).get(String(id || ""));
+    if (!row) return null;
+    const cur = hydrateWorkspaceMessage(row);
+    const content = patch.content !== undefined ? String(patch.content) : cur.content;
+    const thinking = patch.thinking !== undefined ? String(patch.thinking) : cur.thinking;
+    const toolEvents = patch.tool_events !== undefined ? patch.tool_events : cur.tool_events;
+    const attachments = patch.attachments !== undefined ? patch.attachments : cur.attachments;
+    const usage = patch.usage !== undefined ? patch.usage : cur.usage;
+    const costUsd = patch.cost_usd !== undefined ? Number(patch.cost_usd) || 0 : cur.cost_usd;
+    const durationMs = patch.duration_ms !== undefined ? Math.max(0, Math.floor(Number(patch.duration_ms) || 0)) : cur.duration_ms;
+    const status = patch.status !== undefined ? String(patch.status) : cur.status;
+    db.prepare(
+      `UPDATE workspace_messages
+       SET content = ?, thinking = ?, tool_events_json = ?, attachments_json = ?, usage_json = ?, cost_usd = ?, duration_ms = ?, status = ?
+       WHERE id = ?`,
+    ).run(
+      content,
+      thinking,
+      JSON.stringify(Array.isArray(toolEvents) ? toolEvents : []),
+      JSON.stringify(Array.isArray(attachments) ? attachments : []),
+      JSON.stringify(usage && typeof usage === "object" && !Array.isArray(usage) ? usage : {}),
+      costUsd,
+      durationMs,
+      status,
+      cur.id,
+    );
+    return hydrateWorkspaceMessage(db.prepare(`SELECT * FROM workspace_messages WHERE id = ?`).get(cur.id));
+  }
+
+  function recoverInterruptedWorkspaceMessages() {
+    const res = db.prepare(`UPDATE workspace_messages SET status = 'interrupted' WHERE status = 'streaming'`).run();
+    return Number(res?.changes) || 0;
+  }
+
+  function hasUsageEventForTurn({ sessionId = "", requestIds = [], messageIds = [] } = {}) {
+    for (const mid of messageIds) {
+      if (!mid) continue;
+      const row = db.prepare(`SELECT 1 FROM usage_events WHERE message_id = ? LIMIT 1`).get(String(mid));
+      if (row) return true;
+    }
+    for (const rid of requestIds) {
+      if (!rid) continue;
+      const row = db.prepare(`SELECT 1 FROM usage_events WHERE request_id = ? LIMIT 1`).get(String(rid));
+      if (row) return true;
+    }
+    if (sessionId) {
+      const row = db.prepare(`SELECT 1 FROM usage_events WHERE session_id = ? AND source_type = 'local' LIMIT 1`).get(String(sessionId));
+      if (row) return true;
+    }
+    return false;
+  }
+
   return {
     db,
     ingestBatch,
@@ -1377,6 +1644,17 @@ function buildStore(db, dbPath, { readOnly = false, busyMs = BUSY_TIMEOUT_MS } =
     upsertFleetQuota,
     getFileCursor,
     setFileCursor,
+    listWorkspaceSessions,
+    getWorkspaceSession,
+    createWorkspaceSession,
+    updateWorkspaceSession,
+    recordWorkspaceTurn,
+    deleteWorkspaceSession,
+    listWorkspaceMessages,
+    insertWorkspaceMessage,
+    updateWorkspaceMessage,
+    recoverInterruptedWorkspaceMessages,
+    hasUsageEventForTurn,
     close: () => db.close(),
   };
 }

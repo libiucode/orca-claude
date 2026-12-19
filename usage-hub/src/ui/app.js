@@ -40,6 +40,7 @@ import { buildSvgDocument, chartProviders, downloadText, readPalette, svgFileNam
 import { sparkline } from "./sparkline.js";
 import { dataTable, filterRows, nextSort } from "./table.js";
 import { cleanAccount, cleanQuery, parseUrlState, serializeUrlState } from "./urlstate.js";
+import { createWorkspaceController, parseHashBootstrap } from "./workspace.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -87,7 +88,7 @@ const CLIENT_LABELS = {
 
 const STORE_KEY = "cuh.prefs.v2";
 const prefs = Object.assign(
-  { provider: "", client: "", range: "today", currency: "CNY", stripMetric: "cost", chartMetric: "cost", tab: "provider", sort: {}, autoRefresh: 60, compare: false, chartType: "bar", reportFormat: "markdown", quotaFilter: "all", quotaSort: "group" },
+  { provider: "", client: "", range: "today", currency: "CNY", stripMetric: "cost", chartMetric: "cost", tab: "provider", sort: {}, autoRefresh: 60, compare: false, chartType: "bar", reportFormat: "markdown", quotaFilter: "all", quotaSort: "group", view: "dashboard" },
   readPrefs(),
 );
 prefs.sort = sanitizeSort(prefs.sort);
@@ -99,6 +100,7 @@ if (prefs.chartType !== "line") prefs.chartType = "bar";
 if (prefs.reportFormat !== "text") prefs.reportFormat = "markdown";
 if (!QUOTA_FILTERS.includes(prefs.quotaFilter)) prefs.quotaFilter = "all";
 if (!QUOTA_SORTS.includes(prefs.quotaSort)) prefs.quotaSort = "group";
+if (prefs.view !== "workspace") prefs.view = "dashboard";
 
 // Language: ?lang= wins, then the saved choice, then zh-CN. Set before anything renders.
 setLang(resolveInitialLang(currentSearch(), safeStorage()));
@@ -155,10 +157,26 @@ function applyUrlFields(u, { initial = false } = {}) {
 }
 
 /** Mirror the current view into the address bar (replaceState: no history spam). */
+let activeView = "dashboard";
+let workspaceCtl = null;
+
+function currentHash() {
+  try {
+    return location.hash || "";
+  } catch {
+    return "";
+  }
+}
+
+function viewHashFor(view) {
+  return view === "workspace" ? "#tab=workspace" : "";
+}
+
 function syncUrl() {
   try {
     const qs = serializeUrlState({ ...prefs, q: drill.q, day: drill.day, account: drill.account, lang: getLang() });
-    const next = `${location.pathname || "/"}${qs}${location.hash || ""}`;
+    const nextHash = viewHashFor(activeView);
+    const next = `${location.pathname || "/"}${qs}${nextHash}`;
     history.replaceState(null, "", next);
   } catch {}
   syncPresetSelect();
@@ -441,7 +459,7 @@ function renderForecast() {
     const kids = [
       h("p", { class: "fc-label" }, t("fc.projected", { label })),
       h("p", { class: "fc-value tnum" }, money(p.projected), p.reliable ? null : h("span", { class: "fc-note" }, t("fc.lowData"))),
-      h("p", { class: "fc-sub" }, t(kind === "day" ? "fc.spentDay" : "fc.spentMonth", { spent: money(f.cost_usd), pct: fmtPct(p.fraction * 100, 0) })),
+      h("p", { class: "fc-sub tnum" }, t(kind === "day" ? "fc.spentDay" : "fc.spentMonth", { spent: money(f.cost_usd), pct: fmtPct(p.fraction * 100, 0) })),
       b
         ? h(
             "div",
@@ -451,10 +469,10 @@ function renderForecast() {
         : null,
       h(
         "p",
-        { class: `fc-budget${b ? "" : " muted"}` },
+        { class: `fc-budget tnum${b ? "" : " muted"}` },
         b ? t("fc.budgetLine", { budget: money(b), pct: fmtPct(pct, 0) }) + (lv.level === "over" ? t("fc.over") : projOver ? t("fc.willOver") : "") : t("fc.noBudget"),
       ),
-      split.length ? h("p", { class: "fc-split" }, split.map((x) => t("fc.split", { name: providerMeta(x.provider).label, v: money(x.projected), pct: fmtPct(x.share, 0) })).join(" · ")) : null,
+      split.length ? h("p", { class: "fc-split tnum" }, split.map((x) => t("fc.split", { name: providerMeta(x.provider).label, v: money(x.projected), pct: fmtPct(x.share, 0) })).join(" · ")) : null,
     ];
     // replaceChildren() would stringify null as "null"; drop absent parts.
     el.replaceChildren(...kids.filter(Boolean));
@@ -607,7 +625,7 @@ function renderTokenStrip() {
 function quotaLevel(pct, status) {
   const st = String(status || "").toLowerCase();
   if (/reject|exceed|block|limited|cool/.test(st) || Number(pct) >= 95) return "cool";
-  if (/warn/.test(st) || Number(pct) >= 80) return "warn";
+  if (/warn/.test(st) || Number(pct) >= 75) return "warn";
   return "";
 }
 
@@ -647,10 +665,25 @@ function quotaAccounts() {
   });
 }
 
+function fmtResetShort(resetSec, nowMs = Date.now()) {
+  const sec = Number(resetSec);
+  if (!sec || !Number.isFinite(sec)) return "";
+  const diff = Math.round(sec - nowMs / 1000);
+  if (diff <= 0) return t("cd.reset");
+  const d = Math.floor(diff / 86400);
+  const hr = Math.floor((diff % 86400) / 3600);
+  const m = Math.floor((diff % 3600) / 60);
+  if (d > 0) return t("cd.short.dh", { d, h: hr });
+  if (hr > 0) return t("cd.short.hm", { h: hr, m });
+  return t("cd.short.m", { m: Math.max(1, m) });
+}
+
 function meterRow(label, pct, resetAt, { bucket = false, now = Date.now() } = {}) {
   const has = pct != null && Number.isFinite(Number(pct));
   const v = has ? Math.max(0, Math.min(100, Number(pct))) : 0;
   const lv = has ? quotaLevel(v) : "";
+  const fullReset = resetAt ? fmtCountdown(resetAt, now) : "";
+  const shortReset = resetAt ? fmtResetShort(resetAt, now) : "";
   return h(
     "div",
     { class: bucket ? "meter meter-bucket" : "meter" },
@@ -660,15 +693,16 @@ function meterRow(label, pct, resetAt, { bucket = false, now = Date.now() } = {}
       { class: "meter-track", role: "meter", "aria-label": t("quota.used", { label }), "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": has ? v.toFixed(0) : null },
       h("span", { class: `meter-fill ${lv}`.trim(), style: { width: `${v}%` }, "data-meter": "1" }),
     ),
-    h("span", { class: "meter-val" }, has ? `${Math.round(v)}%` : "—"),
-    resetAt ? h("span", { class: "meter-reset", "data-reset": String(resetAt) }, fmtCountdown(resetAt, now)) : null,
+    h("span", { class: "meter-val tnum" }, has ? `${Math.round(v)}%` : "—"),
+    resetAt
+      ? h("span", { class: "meter-reset tnum", "data-reset": String(resetAt), "data-reset-short": "1", title: fullReset || null, "aria-label": fullReset || null }, shortReset)
+      : null,
   );
 }
 
-function accountMeta(a) {
+function accountMeta(a, name = "") {
   const bits = [];
-  if (a.group_key === "us_fleet") bits.push(a.node_name);
-  else if (a.node_name) bits.push(a.node_name);
+  if (a.node_name && a.node_name !== name) bits.push(a.node_name);
   if (a.plan_type) bits.push(String(a.plan_type).toUpperCase() === a.plan_type ? a.plan_type : a.plan_type.replace(/^\w/, (c) => c.toUpperCase()));
   return bits.filter(Boolean).join(" · ");
 }
@@ -678,8 +712,8 @@ function accountRow(a, now) {
   const stateText = a.state === "ok" && a.stale ? t("quota.updatedAgo", { when: fmtRelative(a.updated_at_ms, now) }) : st.text;
   const stateCls = a.state === "ok" && a.stale ? "stale" : st.cls;
   const primary = [
-    ["5H", a.five_hour_pct, a.five_hour_resets_at],
-    ["7D", a.seven_day_pct, a.seven_day_resets_at],
+    ["5h", a.five_hour_pct, a.five_hour_resets_at],
+    ["7d", a.seven_day_pct, a.seven_day_resets_at],
     [t("quota.month"), a.monthly_pct, a.monthly_resets_at],
   ].filter(([, p]) => p != null);
   const buckets = Array.isArray(a.buckets) ? a.buckets : [];
@@ -728,12 +762,12 @@ function accountRow(a, now) {
     );
   }
   const tags = [];
-  if (a.credits?.available_count != null) tags.push(h("span", { class: "tag" }, t("quota.credits", { n: a.credits.available_count })));
-  if (a.credits?.prepaid_balance != null) tags.push(h("span", { class: "tag" }, t("quota.balance", { v: `${a.credits.currency === "USD" ? "$" : "¥"}${Number(a.credits.prepaid_balance).toFixed(2)}` })));
-  if (a.state !== "metered" && Number(a.today_cost_usd) > 0) tags.push(h("span", { class: "tag tag-quiet" }, t("quota.today", { v: money(a.today_cost_usd) })));
+  if (a.credits?.available_count != null) tags.push(h("span", { class: "tag tnum" }, t("quota.credits", { n: a.credits.available_count })));
+  if (a.credits?.prepaid_balance != null) tags.push(h("span", { class: "tag tnum" }, t("quota.balance", { v: `${a.credits.currency === "USD" ? "$" : "¥"}${Number(a.credits.prepaid_balance).toFixed(2)}` })));
+  if (a.state !== "metered" && Number(a.today_cost_usd) > 0) tags.push(h("span", { class: "tag tag-quiet tnum" }, t("quota.today", { v: money(a.today_cost_usd) })));
 
-  const meta = accountMeta(a);
   const name = safeText(a.account_label || a.account_id, t("quota.unnamed"));
+  const meta = accountMeta(a, name);
   const key = String(a.quota_key || "");
   return h(
     "li",
@@ -757,7 +791,7 @@ function accountRow(a, now) {
 function providerKeyFor(p) {
   const k = String(p || "");
   if (k === "codex" || k === "openai") return "openai";
-  if (k === "antigravity" || k === "gemini") return "gemini";
+  if (k === "antigravity" || k === "gemini" || k === "gemini-cli") return "gemini";
   if (k === "claude") return "claude";
   return "other";
 }
@@ -943,8 +977,9 @@ function openInsight(key) {
   if (!data || isInsightOpen() || isReportOpen() || isSimOpen()) return false;
   const a = quotaAccounts().find((x) => String(x.quota_key || "") === String(key));
   if (!a) return false;
+  const back = document.activeElement;
   qi.key = String(key);
-  qi.returnFocus = document.activeElement;
+  qi.returnFocus = closePopoversForModal(back) || back;
   qi.usageKey = usageAccountKey(a, data.byAccount);
   $("qiMsg").textContent = "";
   $("qiDialogWrap").hidden = false;
@@ -1018,6 +1053,7 @@ const SOURCE_STATUS = ["not_configured", "offline", "timeout", "unauthorized", "
 
 export function describeRefresh(r) {
   if (r.debounced || r.coalesced) return { text: t("src.debounced"), partial: false };
+  if (r.hint === "live_stream") return { text: t("src.liveStream"), partial: false };
   const accounts = r.accounts || [];
   const fleetN = accounts.filter((a) => a.group_key === "us_fleet").length;
   const localN = accounts.filter((a) => a.group_key !== "us_fleet").length;
@@ -1038,8 +1074,31 @@ export function describeRefresh(r) {
 }
 
 let quotaRefreshing = false;
+let authRole = "";
+
+function applyAuthRole(role) {
+  authRole = typeof role === "string" ? role : "";
+  if (document?.documentElement?.dataset) {
+    if (authRole) document.documentElement.dataset.authRole = authRole;
+    else delete document.documentElement.dataset.authRole;
+  }
+  const isAdmin = !authRole || authRole === "admin";
+  if (typeof document?.querySelectorAll === "function") {
+    document.querySelectorAll("[data-admin-only]").forEach((el) => {
+      el.hidden = !isAdmin;
+    });
+  }
+  const canRefresh = !authRole || authRole === "admin" || authRole === "workspace";
+  const qBtn = $("quotaRefreshBtn");
+  if (qBtn) {
+    qBtn.hidden = !canRefresh;
+    qBtn.disabled = !canRefresh || quotaRefreshing;
+  }
+}
+
 async function refreshQuotas() {
   if (quotaRefreshing) return;
+  if (authRole && authRole !== "admin" && authRole !== "workspace") return;
   quotaRefreshing = true;
   const btn = $("quotaRefreshBtn");
   const fb = $("quotaFeedback");
@@ -1078,7 +1137,15 @@ async function refreshQuotas() {
 function tickCountdowns() {
   const now = Date.now();
   document.querySelectorAll("[data-reset]").forEach((el) => {
-    el.textContent = fmtCountdown(Number(el.dataset.reset), now);
+    const ts = Number(el.dataset.reset);
+    const full = fmtCountdown(ts, now);
+    if (el.dataset.resetShort === "1") {
+      el.textContent = fmtResetShort(ts, now);
+      el.title = full;
+      el.setAttribute("aria-label", full);
+    } else {
+      el.textContent = full;
+    }
   });
 }
 
@@ -1106,7 +1173,7 @@ function mixBar(r) {
 
 function shareBar(pct) {
   const v = Math.max(0, Math.min(100, Number(pct) || 0));
-  return h("span", { class: "share" }, h("span", { class: "share-track", "aria-hidden": "true" }, h("span", { style: { width: `${v}%` } })), h("span", { class: "r" }, fmtPct(v)));
+  return h("span", { class: "share" }, h("span", { class: "share-track", "aria-hidden": "true" }, h("span", { class: "share-fill", style: { width: `${v}%` } })), h("span", { class: "r tnum" }, fmtPct(v)));
 }
 
 function providerTags(keys) {
@@ -1292,7 +1359,7 @@ async function loadSpark(r, dim, box) {
   const word = t(`spark.word.${bucket === "hour" || bucket === "week" ? bucket : "day"}`, { n: values.length });
   const name = rowName(r, dim);
   const label = t("spark.label", { name, metric: t(metric === "tokens" ? "spark.metricTokens" : "spark.metricCost"), n: values.length, word, peak: fmt(peak) });
-  const color = dim === "provider" ? providerColor(r.provider) : r.providers?.[0] ? providerColor(r.providers[0]) : r.provider ? providerColor(r.provider) : "var(--ink)";
+  const color = dim === "provider" ? providerColor(r.provider) : r.providers?.[0] ? providerColor(r.providers[0]) : r.provider ? providerColor(r.provider) : "var(--focus)";
   const peakAt = peakIdx >= 0 && rows[peakIdx] ? (bucket === "hour" ? fmtHourRange(rows[peakIdx].hour ?? rows[peakIdx].bucket) : safeText(rows[peakIdx].bucket, "")) : "";
   box.replaceChildren(
     sparkline(values, { label, color }),
@@ -1357,8 +1424,8 @@ function quotaMini(q) {
   if (q.state === "metered") return h("span", { class: "quota-mini" }, h("span", {}, t("qs.metered")));
   const v = (pct) => (pct == null ? "—" : `${Math.round(Number(pct))}%`);
   const wins = [
-    ["5H", q.five_hour_pct, q.five_hour_resets_at],
-    ["7D", q.seven_day_pct, q.seven_day_resets_at],
+    ["5h", q.five_hour_pct, q.five_hour_resets_at],
+    ["7d", q.seven_day_pct, q.seven_day_resets_at],
     [t("quota.month"), q.monthly_pct, q.monthly_resets_at],
   ].filter(([, p], i) => p != null || i < 2);
   if (q.five_hour_pct == null && q.seven_day_pct == null && q.monthly_pct == null && Array.isArray(q.buckets) && q.buckets.length) {
@@ -1926,6 +1993,7 @@ function applyPreset(p) {
   for (const sg of Object.values(segs)) sg?.sync();
   tabCtl?.sync();
   $("drillSearch").value = drill.q;
+  closeDetails($("presetMenu"));
   syncUrl();
   announce(t("preset.applied", { name: p.name }));
   load();
@@ -2063,7 +2131,8 @@ function refreshReportText() {
 
 function openReport() {
   if (!data || isReportOpen()) return;
-  reportReturnFocus = document.activeElement;
+  const back = document.activeElement;
+  reportReturnFocus = closePopoversForModal(back) || back;
   refreshReportText();
   $("reportMsg").textContent = "";
   $("reportDialogWrap").hidden = false;
@@ -2149,7 +2218,8 @@ async function loadPricing(rows) {
 
 function openSim() {
   if (!data || isSimOpen() || isReportOpen()) return;
-  sim.returnFocus = document.activeElement;
+  const back = document.activeElement;
+  sim.returnFocus = closePopoversForModal(back) || back;
   $("simMsg").textContent = "";
   $("simMd").hidden = true;
   $("simDialogWrap").hidden = false;
@@ -2460,9 +2530,19 @@ async function onLogin(e) {
       err.textContent = t("login.wrong");
       return;
     }
+    let loginBody = null;
+    try {
+      loginBody = await res.json();
+    } catch {}
+    applyAuthRole(loginBody?.role || "");
     $("tokenInput").value = "";
     showApp();
-    await load();
+    if (activeView === "workspace") {
+      applyViewVisibility();
+      await workspaceCtl?.activate();
+    } else {
+      await load();
+    }
   } catch {
     err.textContent = t("login.offline");
   } finally {
@@ -2520,7 +2600,7 @@ function buildAutoRefresh() {
     timers: clock,
     isHidden: () => Boolean(document.hidden),
     run: () => {
-      if (!data || $("appView").hidden || $("refreshBtn").getAttribute("aria-busy") === "true") return undefined;
+      if (activeView !== "dashboard" || !data || $("appView").hidden || $("refreshBtn").getAttribute("aria-busy") === "true") return undefined;
       return load({ quiet: true });
     },
     onState: (st) => {
@@ -2575,7 +2655,8 @@ const isHelpOpen = () => !$("shortcutHelp").hidden;
 
 function openHelp() {
   if (isHelpOpen()) return;
-  helpReturnFocus = document.activeElement;
+  const back = document.activeElement;
+  helpReturnFocus = closePopoversForModal(back) || back;
   $("shortcutHelp").hidden = false;
   $("helpBtn")?.setAttribute("aria-expanded", "true");
   $("shortcutClose").focus();
@@ -2610,25 +2691,28 @@ function onShortcut(e) {
     } else if (e.target === $("drillSearch") && $("drillSearch").value) {
       e.preventDefault();
       setQuery("");
+    } else if (closeOpenPopovers({ restoreFocus: true })) {
+      e.preventDefault();
     }
     return;
   }
   e.preventDefault();
   if (act === "help") return isHelpOpen() ? closeHelp() : openHelp();
-  if (act === "refresh") {
-    if ($("refreshBtn").getAttribute("aria-busy") !== "true") load();
-    return;
-  }
-  if (act === "quotas") return void refreshQuotas();
   if (act === "theme") {
     const next = toggleTheme();
     announce(t("theme.switched", { name: t(next === "dark" ? "theme.dark" : "theme.light") }));
     return;
   }
+  if (act === "lang") return void switchLang(getLang() === "en-US" ? "zh-CN" : "en-US");
+  if (activeView !== "dashboard") return;
+  if (act === "refresh") {
+    if ($("refreshBtn").getAttribute("aria-busy") !== "true") load();
+    return;
+  }
+  if (act === "quotas") return void refreshQuotas();
   if (act === "search") return void $("drillSearch")?.focus();
   if (act === "report") return void openReport();
   if (act === "print") return void printLedger();
-  if (act === "lang") return void switchLang(getLang() === "en-US" ? "zh-CN" : "en-US");
   if (act === "sim") return void openSim();
   if (act.startsWith("tab:")) {
     const tb = TABS[Number(act.slice(4)) - 1];
@@ -2685,6 +2769,80 @@ function exportSvg(kind) {
   return lastSvg;
 }
 
+// ---------- Popovers (<details class="ctrl-pop">) ----------
+
+function isDetailsOpen(el) {
+  return Boolean(el && (el.open || el.hasAttribute?.("open")));
+}
+
+function closeDetails(el) {
+  if (!isDetailsOpen(el)) return false;
+  el.open = false;
+  el.removeAttribute?.("open");
+  return true;
+}
+
+function popoverDetails() {
+  const seen = new Set();
+  const out = [];
+  for (const el of document.querySelectorAll("details.ctrl-pop")) {
+    if (!seen.has(el)) {
+      seen.add(el);
+      out.push(el);
+    }
+  }
+  for (const id of ["presetMenu", "toolsMenu", "budgetEdit"]) {
+    const el = $(id);
+    if (el && el.localName === "details" && !seen.has(el)) {
+      seen.add(el);
+      out.push(el);
+    }
+  }
+  return out.filter((el) => !out.some((other) => other !== el && other.contains(el)));
+}
+
+function closeOpenPopovers({ except = null, restoreFocus = false } = {}) {
+  let closed = false;
+  let focusSummary = null;
+  const active = document.activeElement;
+  for (const pop of popoverDetails()) {
+    if (except && (pop === except || pop.contains(except))) continue;
+    if (!isDetailsOpen(pop)) continue;
+    const hadFocus = restoreFocus && active && pop.contains(active);
+    if (closeDetails(pop)) {
+      closed = true;
+      if (hadFocus && !focusSummary) focusSummary = pop.querySelector("summary");
+    }
+  }
+  if (focusSummary && typeof focusSummary.focus === "function") focusSummary.focus();
+  return closed;
+}
+
+/** Close open popovers before a modal opens; if focus came from inside a closed popover, return its <summary>. */
+function closePopoversForModal(active) {
+  let fallback = null;
+  for (const pop of popoverDetails()) {
+    if (!isDetailsOpen(pop)) continue;
+    const inside = active && pop.contains(active);
+    if (closeDetails(pop) && inside && !fallback) fallback = pop.querySelector("summary");
+  }
+  return fallback;
+}
+
+function bindPopovers() {
+  for (const pop of popoverDetails()) {
+    pop.addEventListener("toggle", () => {
+      if (isDetailsOpen(pop)) closeOpenPopovers({ except: pop });
+    });
+  }
+  document.addEventListener("click", (e) => {
+    closeOpenPopovers({ except: e.target });
+  });
+  for (const id of ["exportCsv", "exportJson"]) {
+    $(id)?.addEventListener("click", () => closeDetails($("toolsMenu")));
+  }
+}
+
 // ---------- Boot ----------
 
 const segs = {};
@@ -2739,6 +2897,54 @@ function relocalize() {
   if (isReportOpen()) refreshReportText();
   if (isSimOpen()) renderSim();
   if (!data) renderQuotaSortOptions();
+  workspaceCtl?.relocalize();
+}
+
+function applyViewVisibility() {
+  const isWs = activeView === "workspace";
+  const dashCtrl = $("dashboardControls");
+  const dashPane = $("dashboardPane");
+  const wsPane = $("workspacePane");
+  const foot = $("appFooter");
+  const syncLine = $("syncLine");
+  if (dashCtrl) dashCtrl.hidden = isWs;
+  if (dashPane) dashPane.hidden = isWs;
+  if (wsPane) wsPane.hidden = !isWs;
+  if (foot) foot.hidden = isWs;
+  if (syncLine) syncLine.hidden = isWs;
+  $("viewWorkspaceBtn")?.setAttribute("aria-selected", String(isWs));
+  $("viewDashboardBtn")?.setAttribute("aria-selected", String(!isWs));
+}
+
+function setActiveView(nextView, { sync = true, activate = true, persist = true } = {}) {
+  const target = nextView === "workspace" ? "workspace" : "dashboard";
+  activeView = target;
+  if (persist) {
+    prefs.view = target;
+    savePrefs();
+  }
+  applyViewVisibility();
+  if (sync) syncUrl();
+  if (!activate || $("appView")?.hidden) return;
+  if (target === "workspace") {
+    workspaceCtl?.activate();
+  } else if (!data) {
+    load();
+  }
+}
+
+function bindViewSwitch() {
+  $("viewWorkspaceBtn")?.addEventListener("click", () => setActiveView("workspace"));
+  $("viewDashboardBtn")?.addEventListener("click", () => setActiveView("dashboard"));
+  window.addEventListener("hashchange", () => {
+    const b = parseHashBootstrap(currentHash(), currentSearch());
+    if (b.hadToken) {
+      try {
+        history.replaceState(null, "", `${location.pathname || "/"}${currentSearch()}${b.cleanHash}`);
+      } catch {}
+    }
+    if (b.view && b.view !== activeView) setActiveView(b.view, { sync: false });
+  });
 }
 
 function onPopState() {
@@ -2756,8 +2962,35 @@ function onPopState() {
 }
 
 function init() {
+  // Parse hash bootstrap (#tab=workspace&token=...) and scrub token from the address bar immediately.
+  // Keep the token in memory (`pendingBootToken`) so transient tunnel startup failures can retry cleanly.
+  const boot = parseHashBootstrap(currentHash(), currentSearch());
+  let pendingBootToken = boot.token || "";
+  if (boot.view) {
+    activeView = boot.view;
+    prefs.view = boot.view;
+    savePrefs();
+  } else if (prefs.view === "workspace") {
+    activeView = "workspace";
+  }
+  if (boot.hadToken) {
+    try {
+      const qs = serializeUrlState({ ...prefs, q: drill.q, day: drill.day, account: drill.account, lang: getLang() });
+      history.replaceState(null, "", `${location.pathname || "/"}${qs}${boot.cleanHash}`);
+    } catch {}
+  }
+
   applyStatic(document);
   bindLangToggle();
+  bindViewSwitch();
+  workspaceCtl = createWorkspaceController({
+    getCurrency: cur,
+    getRate: rate,
+    onUnauthorized: () => showLogin(),
+    onRoleChange: (role) => applyAuthRole(role),
+    onAnnounce: announce,
+  });
+  applyViewVisibility();
   chart = createTrendChart({ svg: $("trendChart"), tip: $("chartTip"), legend: $("chartLegend"), wrap: $("chartWrap") });
 
   segs.provider = buildSeg($("providerSeg"), PROVIDER_FILTERS, "provider", () => {
@@ -2796,6 +3029,7 @@ function init() {
   window.addEventListener("popstate", onPopState);
   document.addEventListener("keydown", onShortcut);
   buildShortcutHelp();
+  bindPopovers();
   bindBudgetForm();
   bindPresets();
   bindReport();
@@ -2830,6 +3064,8 @@ function init() {
       await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     } catch {}
     data = null;
+    applyAuthRole("");
+    workspaceCtl?.resetAuth();
     showLogin();
   });
   $("quotaRefreshBtn").addEventListener("click", refreshQuotas);
@@ -2839,18 +3075,83 @@ function init() {
   setInterval(tickCountdowns, 30000);
   buildAutoRefresh();
 
-  fetch("/api/auth/status", { credentials: "same-origin" })
-    .then((r) => r.json())
-    .then((j) => {
-      if (j.authenticated) {
+  const enterAuthed = () => {
+    showApp();
+    applyViewVisibility();
+    if (activeView === "workspace") {
+      workspaceCtl?.activate();
+    } else {
+      load();
+    }
+  };
+
+  if (pendingBootToken) {
+    const delays = Array.isArray(globalThis.__CUH_BOOT_RETRY_DELAYS__)
+      ? globalThis.__CUH_BOOT_RETRY_DELAYS__
+      : [300, 600, 1000, 1400, 1700];
+    const maxAttempts = 5;
+    const runBootLogin = async () => {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (!pendingBootToken) return;
+        try {
+          const r = await fetch("/api/auth/login", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: pendingBootToken }),
+          });
+          if (r.ok) {
+            let bootBody = null;
+            try {
+              bootBody = await r.json();
+            } catch {}
+            applyAuthRole(bootBody?.role || "");
+            pendingBootToken = "";
+            enterAuthed();
+            return;
+          }
+          if (r.status === 502 || r.status === 503 || r.status === 504) {
+            if (attempt + 1 < maxAttempts) {
+              await new Promise((resolve) => setTimeout(resolve, Number(delays[attempt]) || 500));
+              continue;
+            }
+          }
+          pendingBootToken = "";
+          showLogin();
+          const err = $("loginError");
+          if (err) err.textContent = r.status === 429 ? t("login.tooMany") : t("login.wrong");
+          return;
+        } catch {
+          if (attempt + 1 < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, Number(delays[attempt]) || 500));
+            continue;
+          }
+          pendingBootToken = "";
+          showLogin();
+          const err = $("loginError");
+          if (err) err.textContent = t("login.offline");
+          return;
+        }
+      }
+    };
+    void runBootLogin();
+  } else {
+    fetch("/api/auth/status", { credentials: "same-origin" })
+      .then((r) => r.json())
+      .then((j) => {
+        if (j.authenticated) {
+          applyAuthRole(j.role || "");
+          enterAuthed();
+        } else {
+          applyAuthRole("");
+          showLogin();
+        }
+      })
+      .catch(() => {
         showApp();
-        load();
-      } else showLogin();
-    })
-    .catch(() => {
-      showApp();
-      showError(t("err.noServer"));
-    });
+        showError(t("err.noServer"));
+      });
+  }
 }
 
 // Tests import pure helpers without booting the page.

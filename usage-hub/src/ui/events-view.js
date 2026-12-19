@@ -154,7 +154,7 @@ export const eventText = (r) => [r.model, r.provider, r.account_id, r.project, r
 function providerKey(p) {
   const k = String(p || "");
   if (k === "codex" || k === "openai") return "openai";
-  if (k === "antigravity" || k === "gemini") return "gemini";
+  if (k === "antigravity" || k === "gemini" || k === "gemini-cli") return "gemini";
   if (k === "claude") return "claude";
   return "other";
 }
@@ -164,17 +164,19 @@ const col = (def, key) => Object.defineProperty(def, "label", { enumerable: true
 /** Column set for the events table (`money` formats USD in the active currency). */
 export function eventColumns(money) {
   return [
-    col({ id: "time", cell: (r) => h("span", { class: "tnum" }, cstStamp(r.ts)), sort: (r) => n(r.ts), defaultDir: "desc" }, "ev.col.time"),
+    col({ id: "time", cls: "ev-time-col", cell: (r) => h("span", { class: "tnum ev-time" }, cstStamp(r.ts)), sort: (r) => n(r.ts), defaultDir: "desc" }, "ev.col.time"),
     col(
       {
         id: "model",
-        cell: (r) =>
-          h(
-            "span",
-            { class: "name-cell" },
+        cell: (r) => {
+          const name = safeText(r.model, "—");
+          return h(
+            "div",
+            { class: "cell-name name-cell" },
             h("span", { class: "dot", style: { background: providerColor(providerKey(r.provider)) }, "aria-hidden": "true" }),
-            h("span", { class: "name-main", title: safeText(r.model, "") || null }, safeText(r.model, "—")),
-          ),
+            h("span", { class: "txt", title: safeText(r.model, "") || null }, h("span", { class: "txt-main name-main" }, name)),
+          );
+        },
         sort: (r) => safeText(r.model, ""),
         defaultDir: "asc",
       },
@@ -184,7 +186,7 @@ export function eventColumns(money) {
     col({ id: "project", cls: "ev-trunc", cell: (r) => h("span", { title: safeText(r.project, "") || null }, safeText(r.project, "—")), sort: (r) => safeText(r.project, ""), defaultDir: "asc" }, "ev.col.project"),
     col({ id: "tokens", align: "r", cell: (r) => fmtTokens(r.total_tokens), sort: (r) => n(r.total_tokens) }, "ev.col.tokens"),
     col({ id: "cache", align: "r", cell: (r) => fmtPct(eventCacheHit(r)), sort: (r) => eventCacheHit(r) }, "ev.col.cache"),
-    col({ id: "cost", align: "r", cell: (r) => money(n(r.cost_usd)), sort: (r) => n(r.cost_usd) }, "ev.col.cost"),
+    col({ id: "cost", align: "r", cls: "cost", cell: (r) => money(n(r.cost_usd)), sort: (r) => n(r.cost_usd) }, "ev.col.cost"),
   ];
 }
 

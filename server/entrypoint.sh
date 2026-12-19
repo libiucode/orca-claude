@@ -338,53 +338,81 @@ if [ -n "${PROXY_RAW}" ]; then
     GOST_UPSTREAM="${PROXY_RAW}" GOST_LOG_LEVEL="${GOST_LOG_LEVEL}" GOST_CFG_PATH="${GOST_CFG}" /usr/bin/python3 -I - <<'PY'
 import os, json, pwd, stat, sys
 from urllib.parse import urlsplit, unquote
-u = urlsplit(os.environ["GOST_UPSTREAM"])
-scheme = (u.scheme or "http").lower()
-connector = {"socks5h": "socks5", "socks5": "socks5", "socks": "socks5",
-             "http": "http", "https": "http"}.get(scheme)
-if connector is None or not u.hostname or not u.port:
-    sys.stderr.write("unsupported EGRESS_PROXY_URL scheme/host/port\n"); sys.exit(2)
-q = json.dumps  # JSON strings are valid YAML scalars
-node_conn = ["        type: " + connector]
-if u.username is not None:
-    node_conn += ["        auth:",
-                  "          username: " + q(unquote(u.username)),
-                  "          password: " + q(unquote(u.password or ""))]
-dialer = ["        type: tcp"]
-if scheme == "https":
-    dialer += ["        tls:", "          serverName: " + q(u.hostname)]
-host = u.hostname if ":" not in u.hostname else "[" + u.hostname + "]"
-yaml_text = "\n".join([
-"services:",
-"- name: local-http",
-"  addr: 127.0.0.1:18080",
-"  handler:",
-"    type: http",
-"    chain: egress",
-"    metadata:",
-"      keepalive: true",
-"  listener:",
-"    type: tcp",
-"    metadata:",
-"      keepalive: true",
-"chains:",
-"- name: egress",
-"  hops:",
-"  - name: hop-0",
-"    nodes:",
-"    - name: upstream",
-"      addr: " + q("%s:%d" % (host, u.port)),
-"      connector:"] + node_conn + [
-"      dialer:"] + dialer + [
-"log:",
-"  level: " + os.environ["GOST_LOG_LEVEL"],
-"  format: json",
-"  output: /var/log/orca-proxy/gost-proxy.log",
-"  rotation:",
-"    maxSize: 10",
-"    maxBackups: 2",
-"    compress: true",
-]) + "\n"
+raw_upstream = os.environ["GOST_UPSTREAM"].strip()
+if raw_upstream.lower() in ("direct", "direct://"):
+    # Native residential ISP server direct-egress mode: local _proxy gost bridge on
+    # 127.0.0.1:18080 dials destinations directly over the host's native residential IP
+    # without an external third-party proxy hop, while keeping local-doh-dns.py (HTTPS DoH),
+    # NODE_USE_ENV_PROXY=1, orca-supervisor.py, and egress-guard.py 100% intact.
+    yaml_text = "\n".join([
+    "services:",
+    "- name: local-http",
+    "  addr: 127.0.0.1:18080",
+    "  handler:",
+    "    type: http",
+    "    metadata:",
+    "      keepalive: true",
+    "  listener:",
+    "    type: tcp",
+    "    metadata:",
+    "      keepalive: true",
+    "log:",
+    "  level: " + os.environ["GOST_LOG_LEVEL"],
+    "  format: json",
+    "  output: /var/log/orca-proxy/gost-proxy.log",
+    "  rotation:",
+    "    maxSize: 10",
+    "    maxBackups: 2",
+    "    compress: true",
+    ]) + "\n"
+else:
+    u = urlsplit(raw_upstream)
+    scheme = (u.scheme or "http").lower()
+    connector = {"socks5h": "socks5", "socks5": "socks5", "socks": "socks5",
+                 "http": "http", "https": "http"}.get(scheme)
+    if connector is None or not u.hostname or not u.port:
+        sys.stderr.write("unsupported EGRESS_PROXY_URL scheme/host/port\n"); sys.exit(2)
+    q = json.dumps  # JSON strings are valid YAML scalars
+    node_conn = ["        type: " + connector]
+    if u.username is not None:
+        node_conn += ["        auth:",
+                      "          username: " + q(unquote(u.username)),
+                      "          password: " + q(unquote(u.password or ""))]
+    dialer = ["        type: tcp"]
+    if scheme == "https":
+        dialer += ["        tls:", "          serverName: " + q(u.hostname)]
+    host = u.hostname if ":" not in u.hostname else "[" + u.hostname + "]"
+    yaml_text = "\n".join([
+    "services:",
+    "- name: local-http",
+    "  addr: 127.0.0.1:18080",
+    "  handler:",
+    "    type: http",
+    "    chain: egress",
+    "    metadata:",
+    "      keepalive: true",
+    "  listener:",
+    "    type: tcp",
+    "    metadata:",
+    "      keepalive: true",
+    "chains:",
+    "- name: egress",
+    "  hops:",
+    "  - name: hop-0",
+    "    nodes:",
+    "    - name: upstream",
+    "      addr: " + q("%s:%d" % (host, u.port)),
+    "      connector:"] + node_conn + [
+    "      dialer:"] + dialer + [
+    "log:",
+    "  level: " + os.environ["GOST_LOG_LEVEL"],
+    "  format: json",
+    "  output: /var/log/orca-proxy/gost-proxy.log",
+    "  rotation:",
+    "    maxSize: 10",
+    "    maxBackups: 2",
+    "    compress: true",
+    ]) + "\n"
 cfg_path = os.environ["GOST_CFG_PATH"]
 parts = [p for p in cfg_path.split("/") if p]
 if not os.path.isabs(cfg_path) or ".." in cfg_path.split("/") or "." in cfg_path.split("/") or len(parts) < 2:
@@ -491,19 +519,139 @@ if [ "${ORCA_READONLY_ROOT:-0}" != 1 ] && [ -f /usr/local/share/orca/egress-prob
   install -m 755 /usr/local/share/orca/egress-probe.sh /usr/local/bin/orca-egress-probe
 fi
 
+# 3b. Optional embedded UsageHub (single-container mode; default OFF -> 0 impact on docker-fleet)
+if [ "${ORCA_ENABLE_EMBEDDED_USAGE_HUB:-0}" = "1" ]; then
+  if [ ! -f /opt/usage-hub/src/server.mjs ]; then
+    echo "[ERROR] ORCA_ENABLE_EMBEDDED_USAGE_HUB=1 but /opt/usage-hub/src/server.mjs not found in image" >&2
+    exit 1
+  fi
+  if [ -n "${USAGE_HUB_DATA_DIR:-}" ]; then
+    HUB_DATA_DIR="${USAGE_HUB_DATA_DIR}"
+  elif [ -d /usage-hub-data ] && [ ! -L /usage-hub-data ]; then
+    HUB_DATA_DIR="/usage-hub-data"
+  else
+    HUB_DATA_DIR="/var/lib/orca-usage-hub"
+  fi
+  _assert_safe_path_nofollow "${HUB_DATA_DIR}" "${WS_DIR}"
+  if [ ! -d "${HUB_DATA_DIR}" ]; then
+    mkdir -p "${HUB_DATA_DIR}"
+  fi
+  # P0-2: Recursively converge /usage-hub-data (dir 0700, regular DB / *-wal / *-shm files 0600,
+  # owned by coder:coder) strictly via component-pinned dirfd + O_NOFOLLOW (zero symlink traversal).
+  /usr/bin/python3 -I - "${HUB_DATA_DIR}" coder <<'PY'
+import os, pwd, stat, sys
+
+hub_dir, owner = sys.argv[1], sys.argv[2]
+pw = pwd.getpwnam(owner)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+
+def open_dir_nofollow(abs_path):
+    parts = [p for p in abs_path.split("/") if p]
+    if not os.path.isabs(abs_path) or ".." in abs_path.split("/") or "." in abs_path.split("/") or not parts:
+        sys.stderr.write("[ERROR] refusing unsafe HUB_DATA_DIR: %r\n" % (abs_path,))
+        sys.exit(1)
+    cur = os.open("/", dir_flags)
+    try:
+        for comp in parts:
+            nxt = os.open(comp, dir_flags, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except Exception:
+        os.close(cur)
+        raise
+
+def converge_dir(dir_fd):
+    os.fchown(dir_fd, pw.pw_uid, pw.pw_gid)
+    os.fchmod(dir_fd, 0o700)
+    for name in os.listdir(dir_fd):
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                converge_dir(sub_fd)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(st.st_mode):
+            try:
+                f_fd = os.open(name, file_flags, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                fst = os.fstat(f_fd)
+                if stat.S_ISREG(fst.st_mode):
+                    os.fchown(f_fd, pw.pw_uid, pw.pw_gid)
+                    os.fchmod(f_fd, 0o600)
+            finally:
+                os.close(f_fd)
+
+root_fd = open_dir_nofollow(hub_dir)
+try:
+    converge_dir(root_fd)
+finally:
+    os.close(root_fd)
+PY
+  chmod 700 "${WS_DIR}"
+
+  HUB_ENV_FILE=""
+  if [ -n "${USAGE_HUB_ENV_FILE:-}" ]; then
+    _assert_safe_path_nofollow "${USAGE_HUB_ENV_FILE}"
+    if [ ! -f "${USAGE_HUB_ENV_FILE}" ] || [ -L "${USAGE_HUB_ENV_FILE}" ]; then
+      echo "[ERROR] USAGE_HUB_ENV_FILE is not a regular file: ${USAGE_HUB_ENV_FILE}" >&2
+      exit 1
+    fi
+    HUB_ENV_FILE="${USAGE_HUB_ENV_FILE}"
+  elif [ -f /run/secrets/usage_hub_env ] && [ ! -L /run/secrets/usage_hub_env ]; then
+    _assert_safe_path_nofollow /run/secrets/usage_hub_env
+    HUB_ENV_FILE="/run/secrets/usage_hub_env"
+  fi
+
+  _ensure_safe_file_nofollow root 0600 /var/log/orca-usage-hub.log
+  HUB_PORT="${USAGE_HUB_PORT:-18790}"
+  SUPERVISOR_ARGS+=(
+    --enable-usage-hub
+    --usage-hub-host 0.0.0.0
+    --usage-hub-port "${HUB_PORT}"
+    --usage-hub-data-dir "${HUB_DATA_DIR}"
+    --usage-hub-workspace-root "${WS_DIR}"
+    --usage-hub-session-lock-file "${USAGE_HUB_SESSION_LOCK_FILE:-/run/fleet-control/session.lock}"
+    --usage-hub-claude-bin "${USAGE_HUB_CLAUDE_BIN:-/opt/claude-code/claude}"
+  )
+  if [ -n "${HUB_ENV_FILE}" ]; then
+    SUPERVISOR_ARGS+=(--usage-hub-env-file "${HUB_ENV_FILE}")
+  fi
+  if [ -n "${HTTP_PROXY:-}" ]; then
+    SUPERVISOR_ARGS+=(--usage-hub-proxy "${HTTP_PROXY}")
+  fi
+  echo "[orca-node] Embedded UsageHub enabled on 0.0.0.0:${HUB_PORT} (user=coder, data=${HUB_DATA_DIR}, env=${HUB_ENV_FILE:-env-fallback})"
+fi
+
 # Support GHCR public base image: unpack read-only mounted headless Orca Server tarball if needed.
 if [ "${ORCA_READONLY_ROOT:-0}" = 1 ] && [ ! -x /opt/orca-server/bin/orca-ide ]; then
   echo "Read-only nodes require a prepared server image." >&2
   exit 1
 fi
+HAS_ORCA_IDE=1
 if [ ! -x /opt/orca-server/bin/orca-ide ]; then
   if [ -f /opt/orca-cache/orca-server-linux-x64.tar.gz ]; then
     install -d -m 755 /opt/orca-server
     ( umask 022; tar -xzf /opt/orca-cache/orca-server-linux-x64.tar.gz --strip-components=1 -C /opt/orca-server )
     ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide
     echo "[orca-node] Installed headless Orca Server from /opt/orca-cache/orca-server-linux-x64.tar.gz"
+  elif [ "${ORCA_ENABLE_EMBEDDED_USAGE_HUB:-0}" = "1" ] && [ "${ORCA_REQUIRE_IDE:-0}" != "1" ]; then
+    HAS_ORCA_IDE=0
+    echo "[orca-node] WARNING: /opt/orca-server/bin/orca-ide not installed; running embedded UsageHub-only mode (mount /opt/orca-cache/orca-server-linux-x64.tar.gz to enable Orca desktop pairing)" >&2
   else
-    echo "[ERROR] /opt/orca-server/bin/orca-ide not found. Mount /opt/orca-fleet/cache:/opt/orca-cache:ro with orca-server-linux-x64.tar.gz or build locally." >&2
+    echo "[ERROR] /opt/orca-server/bin/orca-ide not found (ORCA_REQUIRE_IDE=${ORCA_REQUIRE_IDE:-0}). Package server/cache/orca-server-linux-x64.tar.gz or mount /opt/orca-cache:ro." >&2
     exit 1
   fi
 fi
@@ -557,13 +705,21 @@ SUP_CAP_WRAPPER=()
 if /usr/bin/setpriv --bounding-set=-net_raw,-mknod,-sys_chroot,-audit_write,-setfcap,-fsetid -- /usr/bin/true >/dev/null 2>&1; then
   SUP_CAP_WRAPPER=(/usr/bin/setpriv --bounding-set=-net_raw,-mknod,-sys_chroot,-audit_write,-setfcap,-fsetid --)
 fi
-exec "${SUP_CAP_WRAPPER[@]}" /usr/bin/python3 -I /usr/local/bin/orca-supervisor.py \
-  "${SUPERVISOR_ARGS[@]}" \
-  -- /usr/bin/setpriv --reuid=coder --regid=coder --init-groups \
-     --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
-     -- /usr/bin/env PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        SHELL=/bin/bash \
-     /opt/orca-server/bin/orca-ide serve \
-       --bind 0.0.0.0 \
-       --port "${PORT}" \
-       --pairing-address 127.0.0.1
+if [ "${HAS_ORCA_IDE}" = "1" ]; then
+  exec "${SUP_CAP_WRAPPER[@]}" /usr/bin/python3 -I /usr/local/bin/orca-supervisor.py \
+    "${SUPERVISOR_ARGS[@]}" \
+    -- /usr/bin/setpriv --reuid=coder --regid=coder --init-groups \
+       --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+       -- /usr/bin/env PATH="/usr/local/bin:/home/coder/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+          SHELL=/bin/bash \
+       /opt/orca-server/bin/orca-ide serve \
+         --bind 0.0.0.0 \
+         --port "${PORT}" \
+         --pairing-address 127.0.0.1
+else
+  exec "${SUP_CAP_WRAPPER[@]}" /usr/bin/python3 -I /usr/local/bin/orca-supervisor.py \
+    "${SUPERVISOR_ARGS[@]}" \
+    -- /usr/bin/setpriv --reuid=coder --regid=coder --init-groups \
+       --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+       -- /usr/bin/python3 -I -c "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); [time.sleep(3600) for _ in iter(int, 1)]"
+fi

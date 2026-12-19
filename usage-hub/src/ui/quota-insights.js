@@ -313,7 +313,7 @@ export function renderInsight(root, a, opts) {
           h("th", { scope: "row" }, label),
           h("td", { class: "tnum" }, r.pct == null ? "—" : `${Math.round(r.pct)}%`),
           h("td", { class: "tnum" }, r.resetsAt ? fmtLocalTime(r.resetsAt * 1000) : "—"),
-          h("td", { class: `qi-proj is-${proj.status}` }, projectionText(proj)),
+          h("td", { class: `qi-proj is-${proj.status} tnum` }, projectionText(proj)),
         ),
       );
     }

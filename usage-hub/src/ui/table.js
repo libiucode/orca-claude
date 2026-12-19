@@ -121,7 +121,7 @@ export function dataTable(columns, rows, opts = {}) {
         );
         inner = h("div", { class: "cell-toggle-wrap" }, btn, content);
       }
-      tr.appendChild(h("td", { class: [c.align === "r" ? "r" : "", c.cls || ""].join(" ").trim() || null }, inner));
+      tr.appendChild(h("td", { class: [c.align === "r" ? "r tnum" : "", c.cls || ""].join(" ").trim() || null }, inner));
     });
     tr._row = r;
     tr._detailId = detailId;

@@ -25,7 +25,8 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readCappedText, redactSecrets } from "../src/quotas.mjs";
+import { claudeReadingToQuotaEntry, claudeStreamJsonToQuotaEntry, readCappedText, redactSecrets } from "../src/quotas.mjs";
+export { claudeReadingToQuotaEntry, claudeStreamJsonToQuotaEntry };
 
 function safeEqual(a, b) {
   const sa = String(a || "");
@@ -34,28 +35,6 @@ function safeEqual(a, b) {
   const ha = crypto.createHash("sha256").update(sa, "utf8").digest();
   const hb = crypto.createHash("sha256").update(sb, "utf8").digest();
   return crypto.timingSafeEqual(ha, hb);
-}
-
-/** Map one container's `orca-ide account list --json` to a quota.json entry (numbers only). */
-export function claudeReadingToQuotaEntry(json, nowMs = Date.now()) {
-  const root = json && json.result ? json.result : json || {};
-  const c = root.rateLimits && root.rateLimits.claude;
-  if (!c || c.status !== "ok") return null;
-  const pct = (w) => (w && Number.isFinite(Number(w.usedPercent)) ? Math.max(0, Math.min(100, Number(w.usedPercent))) : null);
-  const sec = (w) => (w && Number(w.resetsAt) > 0 ? Math.floor(Number(w.resetsAt) > 1e11 ? Number(w.resetsAt) / 1000 : Number(w.resetsAt)) : 0);
-  const st = (p) => (p == null ? "" : p >= 100 ? "rejected" : p >= 80 ? "allowed_warning" : "allowed");
-  const five = pct(c.session);
-  const seven = pct(c.weekly);
-  return {
-    five_hour_pct: five,
-    five_hour_resets_at: sec(c.session),
-    five_hour_status: st(five),
-    seven_day_pct: seven,
-    seven_day_resets_at: sec(c.weekly),
-    seven_day_status: st(seven),
-    plan_type: typeof c.planType === "string" ? c.planType.slice(0, 40) : "",
-    updated_at: Math.floor((Number(c.updatedAt) || nowMs) / 1000),
-  };
 }
 
 export function safeExecError(err) {
@@ -106,98 +85,6 @@ export function splitExecTemplate(template) {
   }
   if (inTok) out.push(cur);
   return out;
-}
-
-/**
- * Parse live 5H/7D rate_limit_event lines from `claude -p ... --output-format stream-json --verbose`.
- * Offline parser for historic captures only. The bridge never runs an inference command.
- */
-export function claudeStreamJsonToQuotaEntry(stdout, { planType = "", nowMs = Date.now() } = {}) {
-  const lines = String(stdout || "").split(/\r?\n/);
-  let five = null;
-  let fiveReset = 0;
-  let fiveStatus = "";
-  let seven = null;
-  let sevenReset = 0;
-  let sevenStatus = "";
-  let found = false;
-
-  const pctFromUtil = (u) => {
-    const n = Number(u);
-    if (!Number.isFinite(n)) return null;
-    // stream-json utilization is a 0..1 fraction (e.g. 0.31 -> 31%).
-    const scaled = n >= 0 && n <= 1 ? n * 100 : n;
-    return Math.max(0, Math.min(100, Math.round(scaled * 10) / 10));
-  };
-  const secOf = (v) => {
-    const n = Number(v);
-    if (!Number.isFinite(n) || n <= 0) return 0;
-    return Math.floor(n > 1e11 ? n / 1000 : n);
-  };
-  const stOf = (raw, p) => {
-    const s = String(raw || "").trim().toLowerCase();
-    if (s === "allowed" || s === "allowed_warning" || s === "rejected") return s;
-    return p == null ? "" : p >= 100 ? "rejected" : p >= 80 ? "allowed_warning" : "allowed";
-  };
-
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line || line[0] !== "{") continue;
-    let obj;
-    try {
-      obj = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    const info = obj && (obj.rate_limit_info || (obj.type === "rate_limit_event" ? obj : null));
-    if (!info || typeof info !== "object") continue;
-    const uw = info.unifiedWindows && typeof info.unifiedWindows === "object" ? info.unifiedWindows : null;
-    if (uw) {
-      if (uw.five_hour && typeof uw.five_hour === "object") {
-        const p = pctFromUtil(uw.five_hour.utilization);
-        if (p != null) {
-          five = p;
-          fiveReset = secOf(uw.five_hour.resetsAt);
-          fiveStatus = stOf(uw.five_hour.status, p);
-          found = true;
-        }
-      }
-      if (uw.seven_day && typeof uw.seven_day === "object") {
-        const p = pctFromUtil(uw.seven_day.utilization);
-        if (p != null) {
-          seven = p;
-          sevenReset = secOf(uw.seven_day.resetsAt);
-          sevenStatus = stOf(uw.seven_day.status, p);
-          found = true;
-        }
-      }
-    } else if (info.rateLimitType === "five_hour" || info.rateLimitType === "seven_day") {
-      const p = pctFromUtil(info.utilization);
-      if (p != null) {
-        if (info.rateLimitType === "five_hour") {
-          five = p;
-          fiveReset = secOf(info.resetsAt);
-          fiveStatus = stOf(info.status, p);
-        } else {
-          seven = p;
-          sevenReset = secOf(info.resetsAt);
-          sevenStatus = stOf(info.status, p);
-        }
-        found = true;
-      }
-    }
-  }
-  if (!found) return null;
-  return {
-    five_hour_pct: five,
-    five_hour_resets_at: fiveReset,
-    five_hour_status: fiveStatus,
-    seven_day_pct: seven,
-    seven_day_resets_at: sevenReset,
-    seven_day_status: sevenStatus,
-    plan_type: typeof planType === "string" ? planType.slice(0, 40) : "",
-    updated_at: Math.floor(nowMs / 1000),
-  };
 }
 
 function execTemplateOnce(template, node, timeoutMs) {

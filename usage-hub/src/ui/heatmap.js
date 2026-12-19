@@ -104,29 +104,46 @@ export function createHeatmap({ svg, tip, legend, onPick }) {
     if (next) state = { ...state, ...next };
     if (!state) return;
     const { days = [], metric = "cost", cur = "USD", rate = 7.25, selected = null } = state;
-    const geo = layoutDays(days);
+    const cell = 18;
+    const gap = 4;
+    const step = cell + gap;
+    const left = 24;
+    const top = 20;
+    const geo = layoutDays(days, { cell, gap, left, top });
     const scale = levelScale(days.map((d) => (metric === "tokens" ? d.tokens : d.cost)));
     svg.replaceChildren();
-    const vbW = Math.max(geo.width, 60);
-    const scalePx = 1.35;
-    svg.setAttribute("viewBox", `0 0 ${vbW} ${geo.height}`);
-    // Intrinsic size keeps labels (~12px) and day tiles (~16px) crisp instead of stretching to full column width.
-    svg.setAttribute("width", String(Math.round(vbW * scalePx)));
-    svg.setAttribute("height", String(Math.round(geo.height * scalePx)));
-    for (const m of geo.months) svg.appendChild(s("text", { class: "hm-month", x: m.x, y: 10 }, m.label));
-    for (const r of [0, 2, 4]) svg.appendChild(s("text", { class: "hm-wd", x: 0, y: 16 + r * 15 + 10 }, t(`wdShort.${r}`)));
+    // 1:1 user units to CSS px keeps 11px labels and 18px tiles crisp within [260,380] x [130,200].
+    const vbW = Math.max(geo.width + 4, 60);
+    const vbH = geo.height;
+    svg.setAttribute("viewBox", `0 0 ${vbW} ${vbH}`);
+    svg.setAttribute("width", String(vbW));
+    svg.setAttribute("height", String(vbH));
+    for (const m of geo.months) {
+      svg.appendChild(s("text", { class: "hm-month", x: m.x, y: 12, style: { fontSize: "11px" } }, m.label));
+    }
+    for (const r of [0, 2, 4]) {
+      svg.appendChild(
+        s(
+          "text",
+          { class: "hm-wd", x: left - 8, y: top + r * step + cell / 2 + 4, "text-anchor": "end", style: { fontSize: "11px" } },
+          t(`wdShort.${r}`),
+        ),
+      );
+    }
     cells = geo.cells.map((c) => {
       const v = metric === "tokens" ? c.tokens : c.cost;
       const lv = scale.levelOf(v);
+      const isSel = c.day === selected;
       const rect = s("rect", {
-        class: `hm-cell l${lv}${c.day === selected ? " sel" : ""}`,
+        class: `hm-cell l${lv}${isSel ? " sel" : ""}`,
         x: c.x,
         y: c.y,
-        width: 12,
-        height: 12,
-        rx: 2,
+        width: cell,
+        height: cell,
+        rx: 2.5,
         "data-day": c.day,
         "data-level": lv,
+        style: isSel ? { strokeWidth: "1.5" } : null,
       });
       rect.addEventListener("pointerenter", () => show(c.i));
       rect.addEventListener("click", () => pick(c.i));
@@ -174,7 +191,7 @@ export function createHeatmap({ svg, tip, legend, onPick }) {
     const w = svg.clientWidth || vb;
     const left = (c.x / vb) * w;
     tip.style.left = `${Math.max(0, Math.min(left - 40, w - (tip.offsetWidth || 160)))}px`;
-    tip.style.top = `${((c.y + 18) / vb) * w}px`;
+    tip.style.top = `${((c.y + 24) / vb) * w}px`;
   }
 
   function hideTip() {

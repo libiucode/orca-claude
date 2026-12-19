@@ -81,9 +81,9 @@ fi
 
 run_as_coder() {
   if [ "$(id -u)" -eq 0 ] && id "${SINGLE_USER}" >/dev/null 2>&1; then
-    runuser -u "${SINGLE_USER}" -- env DISABLE_AUTOUPDATER=1 HOME="${HOME_DIR}" "$@"
+    runuser -u "${SINGLE_USER}" -- env DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 NODE_USE_ENV_PROXY=1 HOME="${HOME_DIR}" "$@"
   else
-    env DISABLE_AUTOUPDATER=1 "$@"
+    env DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 NODE_USE_ENV_PROXY=1 "$@"
   fi
 }
 

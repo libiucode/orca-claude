@@ -1,22 +1,32 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import { collectSummaries } from "./isolated-summary.mjs";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { can, createAuditLog, createBurstTracker, createTokenStore, principalFromToken, validateTokenRequest } from "./auth-tokens.mjs";
 import { decodeEventCursor, openUsageDb } from "./db.mjs";
 import { createHttpMetrics, createLoopMonitor, OPENMETRICS_CONTENT_TYPE, renderOpenMetrics } from "./metrics.mjs";
-import { collectFleetQuotas, collectUsFleet } from "./fleet-collector.mjs";
-import { formatDayCst, sanitizeIngestedEvent } from "./parser.mjs";
+import { collectFleetQuotas, collectLocalClaudeProjects, collectUsFleet } from "./fleet-collector.mjs";
+import { buildEventKey, formatDayCst, sanitizeIngestedEvent } from "./parser.mjs";
 import { createReadPool, defaultReadWorkers } from "./read-pool.mjs";
 import { createResponseCache } from "./response-cache.mjs";
 import { createSseHub } from "./sse.mjs";
 import { normalizeProvider, pricingCatalog, pricingFor, USD_TO_CNY_DEFAULT } from "./pricing.mjs";
 import { applyNonce, htmlCsp, isHttpsRequest, newCspNonce, parseCookieSecure, parseTrustProxy, resolveClientIp } from "./net-trust.mjs";
-import { callRefreshSource, redactSecrets, resolveRefreshSources, sanitizeQuotaRecord } from "./quotas.mjs";
+import {
+  callRefreshSource,
+  claudeReadingToQuotaEntry,
+  readClaudeAccountMeta,
+  redactSecrets,
+  resolveRefreshSources,
+  sanitizeQuotaRecord,
+} from "./quotas.mjs";
 import { periodProgress, previousPeriod } from "./ui/analytics.js";
+import { buildSafeChildEnv, computeTotalTokens, createWorkspaceEngine } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -76,7 +86,7 @@ function verifySession(secret, rawCookie) {
   return safeEqual(rawCookie, expected);
 }
 
-/** Session bound to a DB token (read/admin): revocation and expiry apply on every request. */
+/** Session bound to a DB token (read/workspace/admin): revocation and expiry apply on every request. */
 function signTokenSession(secret, expSec, tokenId) {
   const payload = `v2.${expSec}.${tokenId}`;
   return `${payload}.${crypto.createHmac("sha256", secret).update(payload).digest("hex")}`;
@@ -88,6 +98,22 @@ function verifyTokenSession(secret, rawCookie) {
   const expSec = Number(parts[1]);
   if (!Number.isFinite(expSec) || expSec < Math.floor(Date.now() / 1000)) return "";
   return safeEqual(rawCookie, signTokenSession(secret, expSec, parts[2])) ? parts[2] : "";
+}
+
+/** Session bound to a legacy non-admin role (e.g. WORKSPACE_TOKEN -> role "workspace"). */
+function signRoleSession(secret, expSec, role) {
+  const payload = `v3.${expSec}.${role}`;
+  return `${payload}.${crypto.createHmac("sha256", secret).update(payload).digest("hex")}`;
+}
+
+function verifyRoleSession(secret, rawCookie) {
+  const parts = String(rawCookie || "").split(".");
+  if (parts.length !== 4 || parts[0] !== "v3") return "";
+  const expSec = Number(parts[1]);
+  const role = parts[2];
+  if (!Number.isFinite(expSec) || expSec < Math.floor(Date.now() / 1000)) return "";
+  if (role !== "workspace") return "";
+  return safeEqual(rawCookie, signRoleSession(secret, expSec, role)) ? role : "";
 }
 
 function parseCookies(req) {
@@ -301,6 +327,8 @@ export const ROUTE_METHODS = new Map([
   ["/api/auth/status", "GET"],
   ["/api/auth/login", "POST"],
   ["/api/auth/logout", "POST"],
+  ["/api/auth/one-time-code", "POST"],
+  ["/api/auth/redeem", "GET"],
   ["/api/v1/ingest", "POST"],
   ["/api/v1/quotas/ingest", "POST"],
   ["/api/dashboard", "GET"],
@@ -325,23 +353,49 @@ export const ROUTE_METHODS = new Map([
   ["/api/v1/audit/verify", "GET"],
   ["/metrics", "GET"],
   ["/api/v1/diagnostics", "GET"],
+  ["/api/v1/workspace/status", "GET"],
+  ["/api/v1/workspace/projects", "GET, POST"],
+  ["/api/v1/workspace/sessions", "GET, POST"],
+  ["/api/v1/workspace/upload", "POST"],
+  ["/api/v1/workspace/chat", "POST"],
+  ["/api/v1/workspace/abort", "POST"],
 ]);
 
 // Parameterised routes: [pattern, OpenAPI template, allowed methods].
 export const ROUTE_PATTERNS = [
   [/^\/api\/v1\/tokens\/([^/]+)$/, "/api/v1/tokens/{id}", "DELETE"],
+  [/^\/api\/v1\/workspace\/sessions\/([^/]+)$/, "/api/v1/workspace/sessions/{id}", "GET, PATCH, DELETE"],
+  [/^\/api\/v1\/workspace\/sessions\/([^/]+)\/stream$/, "/api/v1/workspace/sessions/{id}/stream", "GET"],
+  [/^\/api\/v1\/workspace\/sessions\/([^/]+)\/attachments\/([^/]+)$/, "/api/v1/workspace/sessions/{id}/attachments/{name}", "GET"],
+  [/^\/api\/v1\/workspace\/projects\/([^/]+)\/files$/, "/api/v1/workspace/projects/{project}/files", "GET"],
+  [/^\/api\/v1\/workspace\/projects\/([^/]+)\/file-preview$/, "/api/v1/workspace/projects/{project}/file-preview", "GET"],
+  [/^\/api\/v1\/workspace\/projects\/([^/]+)\/download$/, "/api/v1/workspace/projects/{project}/download", "GET"],
+  [/^\/api\/v1\/workspace\/projects\/([^/]+)\/archive\.zip$/, "/api/v1/workspace/projects/{project}/archive.zip", "GET"],
 ];
 
-/** Minimum role permission per authenticated /api/v1 route (admin implies read + ingest). */
+/** Minimum role permission per authenticated /api/v1 route (admin implies read + ingest + workspace; workspace implies read + workspace). */
 export const ROUTE_PERMS = new Map([
   ["/api/v1/sync-fleet", "admin"],
   ["/api/v1/rescan", "admin"],
-  ["/api/v1/quotas/refresh", "admin"],
+  ["/api/v1/quotas/refresh", "workspace"],
   ["/api/v1/onboarding", "admin"],
   ["/api/v1/tokens", "admin"],
   ["/api/v1/tokens/{id}", "admin"],
   ["/api/v1/audit", "admin"],
   ["/api/v1/audit/verify", "admin"],
+  ["/api/v1/workspace/status", "workspace"],
+  ["/api/v1/workspace/projects", "workspace"],
+  ["/api/v1/workspace/projects/{project}/files", "workspace"],
+  ["/api/v1/workspace/projects/{project}/file-preview", "workspace"],
+  ["/api/v1/workspace/projects/{project}/download", "workspace"],
+  ["/api/v1/workspace/projects/{project}/archive.zip", "workspace"],
+  ["/api/v1/workspace/sessions", "workspace"],
+  ["/api/v1/workspace/sessions/{id}", "workspace"],
+  ["/api/v1/workspace/sessions/{id}/stream", "workspace"],
+  ["/api/v1/workspace/sessions/{id}/attachments/{name}", "workspace"],
+  ["/api/v1/workspace/upload", "workspace"],
+  ["/api/v1/workspace/chat", "workspace"],
+  ["/api/v1/workspace/abort", "workspace"],
   ["/api/v1/events/stream", "read"],
   ["/api/v1/diagnostics", "read"],
   ["/api/v1/summary", "read"],
@@ -387,16 +441,37 @@ function resolveUiAssetPath(reqPath) {
 export function createUsageHubServer(opts = {}) {
   const dbPath = opts.dbPath || process.env.DB_PATH || "/data/usage-hub.db";
   const ingestToken = String(opts.ingestToken ?? process.env.INGEST_TOKEN ?? "").trim();
-  const dashboardToken = String(opts.dashboardToken ?? process.env.DASHBOARD_TOKEN ?? ingestToken).trim();
+  const rawDashboardToken = String(opts.dashboardToken ?? process.env.DASHBOARD_TOKEN ?? "").trim();
+  const rawWorkspaceToken = String(opts.workspaceToken ?? process.env.WORKSPACE_TOKEN ?? "").trim();
+  const workspaceToken = rawWorkspaceToken.length >= 16 ? rawWorkspaceToken : "";
+  const singleTokenMode = (!rawDashboardToken || rawDashboardToken === ingestToken) && !workspaceToken;
+  const dashboardToken = rawDashboardToken || (singleTokenMode ? ingestToken : "");
   const sessionSecret =
     String(opts.sessionSecret ?? process.env.SESSION_SECRET ?? "").trim() ||
-    crypto.createHash("sha256").update(`session:${dashboardToken}:${ingestToken}`).digest("hex");
+    crypto.createHash("sha256").update(`session:${dashboardToken}:${ingestToken}:${workspaceToken}`).digest("hex");
   const summaryDir = opts.summaryDir ?? process.env.FLEET_SUMMARY_DIR ?? "";
   const fleetInstancesDir = summaryDir ? "" : opts.fleetInstancesDir ?? process.env.FLEET_INSTANCES_DIR ?? "";
   const fleetStateDir = summaryDir ? "" : opts.fleetStateDir ?? process.env.FLEET_STATE_DIR ?? "";
   const scanIntervalMs = Number(opts.scanIntervalMs ?? process.env.FLEET_SCAN_INTERVAL_MS ?? 60000);
+  const envFlag = (v) => /^(1|true|yes|on)$/i.test(String(v ?? "").trim());
+  const singleNodeMode = envFlag(opts.singleNodeMode ?? process.env.SINGLE_NODE_MODE);
+  const singleNodeHomeDir = String(opts.claudeHomeDir ?? process.env.HOME ?? os.homedir() ?? "").trim();
+  const localClaudeProjectsDir = String(
+    opts.localClaudeProjectsDir ??
+      process.env.LOCAL_CLAUDE_PROJECTS_DIR ??
+      (singleNodeMode && singleNodeHomeDir ? path.join(singleNodeHomeDir, ".claude", "projects") : ""),
+  ).trim();
+  const singleNodeAccountId = String(opts.singleNodeAccountId ?? process.env.SINGLE_NODE_ACCOUNT_ID ?? "claude-node").trim() || "claude-node";
+  const singleNodeAccountLabel =
+    String(opts.singleNodeAccountLabel ?? process.env.SINGLE_NODE_ACCOUNT_LABEL ?? "Claude 独享工作站").trim() || "Claude 独享工作站";
+  const orcaIdeBin = String(opts.orcaIdeBin ?? process.env.ORCA_IDE_BIN ?? "orca-ide").trim();
+  const orcaUserDataPath = String(opts.orcaUserDataPath ?? process.env.ORCA_USER_DATA_PATH ?? "").trim();
+  const configuredPublicUrl = String(opts.publicUrl ?? process.env.PUBLIC_URL ?? "").trim();
   // US fleet nodes that are always listed (placeholders until their first quota report).
-  const rawExpected = String(opts.fleetExpectedNodes ?? process.env.FLEET_EXPECTED_NODES ?? (fleetInstancesDir ? "5" : "0")).trim();
+  // In single-node mode, default to 0 so no phantom "us-claude-1" pending placeholder is injected.
+  const rawExpected = String(
+    opts.fleetExpectedNodes ?? process.env.FLEET_EXPECTED_NODES ?? (singleNodeMode ? "0" : fleetInstancesDir ? "5" : "0"),
+  ).trim();
   const expectedFleetNodes = /^\d+$/.test(rawExpected)
     ? Array.from({ length: Math.min(64, Number(rawExpected)) }, (_, i) => `claude-${i + 1}`)
     : rawExpected.split(",").map((x) => x.trim()).filter((x) => /^claude-[A-Za-z0-9_-]+$/.test(x));
@@ -426,22 +501,64 @@ export function createUsageHubServer(opts = {}) {
 
   const dbBusyTimeoutMs = Number(opts.dbBusyTimeoutMs ?? process.env.DB_BUSY_TIMEOUT_MS ?? 5000);
   const store = openUsageDb(dbPath, { busyTimeoutMs: dbBusyTimeoutMs });
+  let onWsQuotaUpdated = () => {};
+  let onWsTurnCompleted = () => {};
+  const workspace = createWorkspaceEngine({
+    store,
+    dbPath,
+    workspaceRoot: opts.workspaceRoot,
+    sessionLockFile: opts.sessionLockFile,
+    egressLockFiles: opts.egressLockFiles,
+    claudeBin: opts.claudeBin,
+    pythonBin: opts.pythonBin,
+    permissionMode: opts.workspacePermissionMode,
+    turnTimeoutMs: opts.workspaceTurnTimeoutMs ?? opts.turnTimeoutMs,
+    abortGraceMs: opts.workspaceAbortGraceMs,
+    singleNodeAccountId,
+    singleNodeAccountLabel,
+    claudeHomeDir: singleNodeHomeDir,
+    onQuotaUpdated: () => onWsQuotaUpdated(),
+    onTurnCompleted: (turn) => onWsTurnCompleted(turn),
+  });
 
   // ---------------- RBAC tokens + append-only audit log ----------------
-  // Legacy INGEST_TOKEN / DASHBOARD_TOKEN keep full (admin) power unless INGEST_TOKEN_ROLE=ingest.
-  const legacyIngestRole = summaryDir ? "ingest" : String(opts.ingestTokenRole ?? process.env.INGEST_TOKEN_ROLE ?? "admin").trim().toLowerCase();
+  // Least-privilege default: an independent INGEST_TOKEN defaults to role "ingest" whenever a
+  // separate DASHBOARD_TOKEN or WORKSPACE_TOKEN is configured (unless INGEST_TOKEN_ROLE=admin).
+  // Isolated summaryDir deployments always lock INGEST_TOKEN to role "ingest".
+  // Legacy single-token deployments (only INGEST_TOKEN configured, or DASHBOARD_TOKEN===INGEST_TOKEN
+  // with no WORKSPACE_TOKEN and no explicit INGEST_TOKEN_ROLE) keep admin compatibility.
+  const rawIngestTokenRole = opts.ingestTokenRole ?? process.env.INGEST_TOKEN_ROLE;
+  const legacyIngestRole = summaryDir ? "ingest" : String(rawIngestTokenRole ?? "ingest").trim().toLowerCase();
   if (!["admin", "ingest"].includes(legacyIngestRole)) throw new Error("INGEST_TOKEN_ROLE must be admin or ingest");
+  const effectiveIngestRole = summaryDir
+    ? "ingest"
+    : singleTokenMode && rawIngestTokenRole === undefined
+      ? "admin"
+      : legacyIngestRole;
   const tokens = createTokenStore(store.db);
   const audit = createAuditLog(store.db, {
     key: String(opts.auditKey ?? process.env.AUDIT_HMAC_KEY ?? "").trim() || sessionSecret,
-    secrets: [ingestToken, dashboardToken, sessionSecret, String(opts.auditKey ?? process.env.AUDIT_HMAC_KEY ?? "")],
+    secrets: [ingestToken, dashboardToken, workspaceToken, sessionSecret, String(opts.auditKey ?? process.env.AUDIT_HMAC_KEY ?? "")],
   });
   const authBurst = createBurstTracker({ windowMs: 60000, threshold: Math.max(1, Number(opts.auditAuthBurstThreshold ?? process.env.AUDIT_AUTH_BURST_THRESHOLD ?? 5)) });
   const auditOnce = createBurstTracker({ windowMs: 60000, threshold: 1 }); // first event per key per minute
   const authFailures = Object.create(null);
   const LEGACY_DASH = Object.freeze({ kind: "legacy", role: "admin", actor: "legacy:dashboard", scopes: null });
-  const LEGACY_INGEST = Object.freeze({ kind: "legacy", role: legacyIngestRole, actor: "legacy:ingest", scopes: null });
+  const LEGACY_WORKSPACE = Object.freeze({ kind: "legacy", role: "workspace", actor: "legacy:workspace", scopes: null });
+  const LEGACY_INGEST = Object.freeze({ kind: "legacy", role: effectiveIngestRole, actor: "legacy:ingest", scopes: null });
   const LEGACY_SESSION = Object.freeze({ kind: "session", role: "admin", actor: "session:legacy", scopes: null });
+  const LEGACY_WORKSPACE_SESSION = Object.freeze({ kind: "session", role: "workspace", actor: "session:workspace", scopes: null });
+
+  // Ephemeral in-memory one-time redeem codes (30 s TTL, capped at 64 unexpired entries, never persisted).
+  const otcTtlMs = Math.max(50, Number(opts.otcTtlMs ?? process.env.OTC_TTL_MS ?? 30000));
+  const OTC_MAX_CODES = 64;
+  const OTC_CODE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+  const otcStore = new Map();
+  function sweepOtc(now = Date.now()) {
+    for (const [k, v] of otcStore) {
+      if (v.expiresAt <= now) otcStore.delete(k);
+    }
+  }
 
   // ---------------- read layer: data versions, response cache, worker pool, SSE ----------------
   // Monotonic data versions. Every write path bumps them synchronously *before* its response is
@@ -450,7 +567,6 @@ export function createUsageHubServer(opts = {}) {
   const bootId = crypto.randomBytes(8).toString("hex"); // ETags never survive a restart
   let eventsVersion = 0;
   let quotasVersion = 0;
-  const envFlag = (v) => /^(1|true|yes|on)$/i.test(String(v ?? "").trim());
   const responseCache = createResponseCache({
     maxEntries: Number(opts.cacheMaxEntries ?? process.env.CACHE_MAX_ENTRIES ?? 256),
     maxBytes: Number(opts.cacheMaxBytes ?? process.env.CACHE_MAX_BYTES ?? 64 * 1024 * 1024),
@@ -572,7 +688,12 @@ export function createUsageHubServer(opts = {}) {
     let failure = "missing";
     let prefix = "";
     if (tok) {
-      if (dashboardToken !== ingestToken && safeEqual(tok, dashboardToken)) return { principal: LEGACY_DASH };
+      if (dashboardToken && (dashboardToken !== ingestToken || effectiveIngestRole === "admin") && safeEqual(tok, dashboardToken)) {
+        return { principal: dashboardToken === ingestToken ? LEGACY_INGEST : LEGACY_DASH };
+      }
+      if (workspaceToken && workspaceToken !== ingestToken && safeEqual(tok, workspaceToken)) {
+        return { principal: LEGACY_WORKSPACE };
+      }
       if (safeEqual(tok, ingestToken)) return { principal: LEGACY_INGEST };
       if (tok.startsWith("cuh_")) {
         const v = tokens.verify(tok);
@@ -586,6 +707,8 @@ export function createUsageHubServer(opts = {}) {
       const raw = parseCookies(req).cuh_session;
       if (raw) {
         if (verifySession(sessionSecret, raw)) return { principal: LEGACY_SESSION };
+        const legacyRole = verifyRoleSession(sessionSecret, raw);
+        if (legacyRole === "workspace" && workspaceToken) return { principal: LEGACY_WORKSPACE_SESSION };
         const id = verifyTokenSession(sessionSecret, raw);
         const row = id ? tokens.byIdActive(id) : null;
         if (row && row.role !== "ingest") return { principal: principalFromToken(row, "session") };
@@ -593,6 +716,69 @@ export function createUsageHubServer(opts = {}) {
       }
     }
     return { failure, prefix };
+  }
+
+  /** Validate a token for interactive web session creation (admin / workspace / read; never ingest-only). */
+  function resolveLoginCredential(supplied) {
+    const tok = String(supplied || "").trim();
+    if (!tok) return { ok: false, status: 401, reason: "missing", prefix: "" };
+    if (dashboardToken && safeEqual(tok, dashboardToken) && (dashboardToken !== ingestToken || effectiveIngestRole === "admin")) {
+      return {
+        ok: true,
+        kind: "legacy-admin",
+        role: "admin",
+        actor: dashboardToken === ingestToken ? "legacy:ingest" : "legacy:dashboard",
+      };
+    }
+    if (workspaceToken && workspaceToken !== ingestToken && safeEqual(tok, workspaceToken)) {
+      return { ok: true, kind: "legacy-workspace", role: "workspace", actor: "legacy:workspace" };
+    }
+    if (safeEqual(tok, ingestToken)) {
+      if (effectiveIngestRole === "admin") {
+        return { ok: true, kind: "legacy-admin", role: "admin", actor: "legacy:ingest" };
+      }
+      return { ok: false, status: 403, reason: "ingest_only", actor: "legacy:ingest", role: "ingest", prefix: "" };
+    }
+    if (tok.startsWith("cuh_")) {
+      const v = tokens.verify(tok);
+      if (v.ok) {
+        if (v.row.role === "ingest") {
+          return { ok: false, status: 403, reason: "ingest_only", actor: `token:${v.row.prefix}`, role: "ingest", prefix: v.row.prefix };
+        }
+        return {
+          ok: true,
+          kind: "db-token",
+          role: v.row.role,
+          actor: `token:${v.row.prefix}`,
+          tokenId: v.row.id,
+          tokenExpiresAt: v.row.expires_at,
+        };
+      }
+      return { ok: false, status: 401, reason: v.reason, prefix: v.row?.prefix || "" };
+    }
+    return { ok: false, status: 401, reason: "invalid", prefix: "" };
+  }
+
+  /** Mint a signed `cuh_session` cookie value for an already-validated credential. */
+  function buildSessionCookieValue(cred, maxAgeSec = 30 * 86400) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expSec = nowSec + maxAgeSec;
+    if (cred.kind === "legacy-admin") {
+      return { cookieVal: signSession(sessionSecret, expSec), maxAge: maxAgeSec };
+    }
+    if (cred.kind === "legacy-workspace") {
+      if (!workspaceToken) return null;
+      return { cookieVal: signRoleSession(sessionSecret, expSec, "workspace"), maxAge: maxAgeSec };
+    }
+    if (cred.kind === "db-token") {
+      const row = tokens.byIdActive(cred.tokenId);
+      if (!row || row.role === "ingest") return null;
+      const tokenExpSec = row.expires_at ? Math.floor(row.expires_at / 1000) : expSec;
+      const finalExp = Math.min(expSec, tokenExpSec);
+      const effectiveMaxAge = Math.max(1, finalExp - nowSec);
+      return { cookieVal: signTokenSession(sessionSecret, finalExp, row.id), maxAge: effectiveMaxAge };
+    }
+    return null;
   }
 
   function noteAuthFailure(ip, reason, prefix = "") {
@@ -658,6 +844,36 @@ export function createUsageHubServer(opts = {}) {
 
   function requireUnscoped(p) {
     if (hasScopes(p)) throw Object.assign(httpError(403, "scope_not_supported"), { principal: p });
+  }
+
+  /** Same-origin Origin/Referer/Sec-Fetch-Site CSRF guard for mutating endpoints. */
+  function verifySameOriginCsrf(req) {
+    const fetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+    if (fetchSite === "cross-site") return false;
+    const reqHost = String(req.headers.host || "").trim().toLowerCase();
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      const raw = String(origin || "").trim();
+      if (!raw || raw.toLowerCase() === "null") return false;
+      try {
+        const u = new URL(raw);
+        return Boolean(reqHost) && u.host.toLowerCase() === reqHost;
+      } catch {
+        return false;
+      }
+    }
+    const referer = req.headers.referer;
+    if (referer !== undefined) {
+      const raw = String(referer || "").trim();
+      if (!raw) return true;
+      try {
+        const u = new URL(raw);
+        return Boolean(reqHost) && u.host.toLowerCase() === reqHost;
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   function setSecurityHeaders(res, isHtml = false, nonce = "") {
@@ -921,6 +1137,129 @@ export function createUsageHubServer(opts = {}) {
     return res.end(body);
   }
 
+  function runLocalProjectsScan(fullRescan = false) {
+    if (!localClaudeProjectsDir) return { skipped: true, events_ingested: 0 };
+    try {
+      const rep = collectLocalClaudeProjects(store, {
+        projectsDir: localClaudeProjectsDir,
+        homeDir: singleNodeHomeDir,
+        deviceId: "local-workstation",
+        deviceName: singleNodeAccountLabel,
+        accountId: singleNodeAccountId,
+        fullRescan,
+      });
+      if (rep.events_ingested > 0) bumpVersions({ events: true }, "ingest");
+      return rep;
+    } catch (err) {
+      return { error: redactSecrets(err?.message || err, 200), events_ingested: 0 };
+    }
+  }
+
+  onWsQuotaUpdated = () => {
+    bumpVersions({ quotas: true }, "quota_ingest");
+  };
+
+  onWsTurnCompleted = (turn) => {
+    if (!turn) return;
+    if (localClaudeProjectsDir) {
+      runLocalProjectsScan(false);
+    }
+    const alreadyRecorded = store.hasUsageEventForTurn?.({
+      sessionId: turn.claudeSessionId || "",
+      requestIds: turn.seenRequestIds || [],
+      messageIds: turn.seenMessageIds || [],
+    });
+    if (alreadyRecorded) return;
+    const u = turn.usage || {};
+    if (computeTotalTokens(u) <= 0) return;
+    const meta = singleNodeHomeDir ? readClaudeAccountMeta(singleNodeHomeDir) : { email: "", plan: "" };
+    const acctId = meta.email || singleNodeAccountId;
+    const ev = sanitizeIngestedEvent(
+      {
+        event_key: buildEventKey({ material: `ws:${turn.assistantMsgId}` }),
+        ts: turn.finishedAt || Date.now(),
+        device_id: "local-workstation",
+        device_name: singleNodeAccountLabel,
+        source_type: "workspace",
+        client: "claude-code",
+        account_id: acctId,
+        project: turn.session?.project || "default",
+        session_id: turn.claudeSessionId || turn.session?.id || "",
+        request_id: `ws:${turn.assistantMsgId}`,
+        message_id: turn.assistantMsgId,
+        raw_model: turn.model || "claude-sonnet-4-5",
+        provider: "claude",
+        input_tokens: u.input_tokens || 0,
+        output_tokens: u.output_tokens || 0,
+        cache_read_tokens: u.cache_read_input_tokens || 0,
+        cache_create_5m_tokens: u.cache_creation_input_tokens || 0,
+        cache_create_1h_tokens: 0,
+        thinking_tokens: u.thinking_tokens || 0,
+      },
+      {
+        device_id: "local-workstation",
+        device_name: singleNodeAccountLabel,
+        source_type: "workspace",
+        account_id: acctId,
+      },
+    );
+    if (!ev) return;
+    if (Number.isFinite(Number(turn.costUsd)) && Number(turn.costUsd) > 0 && ev.cost_usd === 0) {
+      ev.cost_usd = Number(turn.costUsd);
+    }
+    store.ingestBatch([ev], {
+      device_id: "local-workstation",
+      device_name: singleNodeAccountLabel,
+      source_type: "workspace",
+      platform: process.platform || "linux",
+    });
+    bumpVersions({ events: true }, "ingest");
+  };
+
+  function probeLocalOrcaQuota() {
+    if (!orcaIdeBin) return Promise.resolve({ ok: false, available: false, ms: 0 });
+    const started = Date.now();
+    return new Promise((resolve) => {
+      const orcaEnv = buildSafeChildEnv();
+      if (orcaUserDataPath) orcaEnv.ORCA_USER_DATA_PATH = orcaUserDataPath;
+      execFile(orcaIdeBin, ["account", "list", "--json"], { timeout: 5000, maxBuffer: 4 * 1024 * 1024, env: orcaEnv }, (err, stdout) => {
+        const ms = Date.now() - started;
+        if (err) {
+          return resolve({ ok: false, available: err.code !== "ENOENT", ms });
+        }
+        try {
+          const parsed = JSON.parse(String(stdout || ""));
+          const entry = claudeReadingToQuotaEntry(parsed);
+          if (!entry) return resolve({ ok: false, available: true, ms });
+          const meta = singleNodeHomeDir ? readClaudeAccountMeta(singleNodeHomeDir) : { email: "", plan: "" };
+          const acctId = meta.email || singleNodeAccountId;
+          const rec = sanitizeQuotaRecord({
+            quota_key: `local:claude:${acctId}`,
+            provider: "claude",
+            source: "local_orca",
+            group_label: "本机 Claude",
+            account_id: acctId,
+            account_label: singleNodeAccountLabel || acctId,
+            node_name: singleNodeAccountId,
+            device_id: "local-workstation",
+            plan_type: entry.plan_type || meta.plan || "",
+            status: /reject/i.test(`${entry.five_hour_status} ${entry.seven_day_status}`) ? "cooldown" : "ok",
+            five_hour_pct: entry.five_hour_pct,
+            five_hour_resets_at: entry.five_hour_resets_at,
+            seven_day_pct: entry.seven_day_pct,
+            seven_day_resets_at: entry.seven_day_resets_at,
+            aliases: [...new Set([acctId, singleNodeAccountId, singleNodeAccountLabel, meta.email].filter(Boolean))],
+            updated_at_ms: Date.now(),
+          });
+          if (rec) store.upsertAccountQuotas([rec]);
+          resolve({ ok: Boolean(rec), available: true, ms });
+        } catch {
+          resolve({ ok: false, available: true, ms });
+        }
+      });
+    });
+  }
+
   // Live quota refresh: fan out to configured bridges in parallel, then re-read caches.
   let refreshInFlight = null;
   let lastRefresh = null;
@@ -933,6 +1272,38 @@ export function createUsageHubServer(opts = {}) {
       return { ...lastRefresh.result, debounced: true };
     }
     refreshInFlight = (async () => {
+      // Single-node turnkey mode when no multi-node bridge is configured:
+      // try local orca-ide probe if installed, otherwise return live stream-synced cached quotas cleanly.
+      if (singleNodeMode && refreshSources.length === 0) {
+        const probe = await probeLocalOrcaQuota();
+        if (localClaudeProjectsDir) runLocalProjectsScan(false);
+        const existingCount = store.listAccountQuotas().length;
+        const refreshedAt = Date.now();
+        const sources = [
+          {
+            id: "local",
+            kind: "local",
+            transport: "",
+            target: probe.ok ? "local:orca-ide" : "local:live-stream",
+            ok: true,
+            status: "refreshed",
+            accounts: probe.ok ? Math.max(1, existingCount) : existingCount,
+            error: "",
+            ms: probe.ms,
+          },
+        ];
+        const result = {
+          refreshedAt,
+          partial: false,
+          sources,
+          rescan: { ok: true },
+          ...(probe.ok ? {} : { hint: "live_stream" }),
+        };
+        lastRefresh = { finishedAt: Date.now(), refreshedAt, result };
+        bumpVersions({ quotas: true }, "quota_refresh");
+        return result;
+      }
+
       const sources = await Promise.all(
         refreshSources.map((src) => callRefreshSource(src, { timeoutMs: refreshTimeoutMs, secret: refreshSecret, force })),
       );
@@ -957,11 +1328,15 @@ export function createUsageHubServer(opts = {}) {
     }
   }
 
-  // Initial host fleet scan + periodic timer
+  // Initial host fleet / local single-node scan + periodic timer
   runFleetSync(false);
+  runLocalProjectsScan(false);
   let scanTimer = null;
-  if ((summaryDir || fleetInstancesDir) && scanIntervalMs > 0) {
-    scanTimer = setInterval(() => runFleetSync(false), scanIntervalMs);
+  if ((summaryDir || fleetInstancesDir || localClaudeProjectsDir) && scanIntervalMs > 0) {
+    scanTimer = setInterval(() => {
+      if (summaryDir || fleetInstancesDir) runFleetSync(false);
+      if (localClaudeProjectsDir) runLocalProjectsScan(false);
+    }, scanIntervalMs);
     scanTimer.unref();
   }
 
@@ -987,7 +1362,15 @@ export function createUsageHubServer(opts = {}) {
         route = routeTemplate(new URL(String(req.url || "/"), "http://localhost").pathname);
       } catch {}
       const status = res.writableFinished ? res.statusCode : "aborted";
-      httpMetrics.observe(route, String(req.method || "").toUpperCase(), status, Number(process.hrtime.bigint() - t0) / 1e9, route !== "/api/v1/events/stream");
+      httpMetrics.observe(
+        route,
+        String(req.method || "").toUpperCase(),
+        status,
+        Number(process.hrtime.bigint() - t0) / 1e9,
+        route !== "/api/v1/events/stream" &&
+          route !== "/api/v1/workspace/chat" &&
+          route !== "/api/v1/workspace/sessions/{id}/stream",
+      );
     });
     handleRequest(req, res);
   });
@@ -1099,7 +1482,9 @@ export function createUsageHubServer(opts = {}) {
 
       // Auth endpoints
       if (pathname === "/api/auth/status" && method === "GET") {
-        return sendJson(res, 200, { ok: true, authenticated: Boolean(authenticate(req).principal) });
+        const p = authenticate(req).principal;
+        const authed = Boolean(p && p.role !== "ingest");
+        return sendJson(res, 200, { ok: true, authenticated: authed, role: authed ? p.role : null });
       }
 
       if (pathname === "/api/auth/login" && method === "POST") {
@@ -1108,38 +1493,119 @@ export function createUsageHubServer(opts = {}) {
         }
         const body = await readJsonBody(req, 16 * 1024);
         const supplied = String(body.token || "").trim();
-        const maxAge = 30 * 86400;
-        const expSec = Math.floor(Date.now() / 1000) + maxAge;
-        let cookieVal = "";
-        let actor = "";
-        if (safeEqual(supplied, dashboardToken) && (dashboardToken !== ingestToken || legacyIngestRole === "admin")) {
-          cookieVal = signSession(sessionSecret, expSec);
-          actor = dashboardToken === ingestToken ? "legacy:ingest" : "legacy:dashboard";
-        } else if (safeEqual(supplied, ingestToken) && legacyIngestRole === "admin") {
-          cookieVal = signSession(sessionSecret, expSec);
-          actor = "legacy:ingest";
-        } else if (supplied.startsWith("cuh_")) {
-          // Read/admin tokens may open a dashboard session; it dies with the token (revoke/expiry).
-          const v = tokens.verify(supplied);
-          if (v.ok && v.row.role !== "ingest") {
-            const tokenExpSec = v.row.expires_at ? Math.floor(v.row.expires_at / 1000) : expSec;
-            cookieVal = signTokenSession(sessionSecret, Math.min(expSec, tokenExpSec), v.row.id);
-            actor = `token:${v.row.prefix}`;
-          } else if (!v.ok) noteAuthFailure(ip, v.reason, v.row?.prefix);
-        }
-        if (!cookieVal) {
-          if (!supplied.startsWith("cuh_")) noteAuthFailure(ip, "invalid_login");
+        const cred = resolveLoginCredential(supplied);
+        const sess = cred.ok ? buildSessionCookieValue(cred) : null;
+        if (!cred.ok || !sess) {
+          if (cred.reason && cred.reason !== "missing" && cred.reason !== "ingest_only") {
+            noteAuthFailure(ip, supplied.startsWith("cuh_") ? cred.reason : "invalid_login", cred.prefix);
+          } else {
+            noteAuthFailure(ip, "invalid_login", cred.prefix);
+          }
           return sendJson(res, 401, { ok: false, error: "invalid_token" });
         }
-        audit.record({ actor, action: "auth.login", ip, status: 200 });
+        audit.record({ actor: cred.actor, role: cred.role, action: "auth.login", ip, status: 200 });
         return sendJson(
           res,
           200,
-          { ok: true, authenticated: true },
+          { ok: true, authenticated: true, role: cred.role },
           {
-            "Set-Cookie": `cuh_session=${encodeURIComponent(cookieVal)}; ${cookieAttrs(req)}; Max-Age=${maxAge}`,
+            "Set-Cookie": `cuh_session=${encodeURIComponent(sess.cookieVal)}; ${cookieAttrs(req)}; Max-Age=${sess.maxAge}`,
           },
         );
+      }
+
+      if (pathname === "/api/auth/one-time-code" && method === "POST") {
+        if (!allowRate(ip, "otc", 30, 5 * 60 * 1000)) {
+          return sendJson(res, 429, { ok: false, error: "too_many_attempts" });
+        }
+        const body = await readJsonBody(req, 16 * 1024);
+        const supplied = extractBearer(req) || String(body.token || "").trim();
+        const cred = resolveLoginCredential(supplied);
+        if (!cred.ok) {
+          if (cred.status === 403) {
+            return forbidden(res, ip, { actor: cred.actor, role: cred.role }, "/api/auth/one-time-code", "read");
+          }
+          return unauthorized(res, ip, { failure: cred.reason || "invalid", prefix: cred.prefix || "" });
+        }
+        const rawTab = String(body.tab || urlObj.searchParams.get("tab") || "workspace").trim().toLowerCase();
+        const safeTab = rawTab === "dashboard" ? "dashboard" : "workspace";
+        const now = Date.now();
+        sweepOtc(now);
+        while (otcStore.size >= OTC_MAX_CODES) {
+          const oldest = otcStore.keys().next().value;
+          if (oldest === undefined) break;
+          otcStore.delete(oldest);
+        }
+        const code = crypto.randomBytes(24).toString("base64url");
+        otcStore.set(code, {
+          kind: cred.kind,
+          role: cred.role,
+          actor: cred.actor,
+          tokenId: cred.tokenId || "",
+          tokenExpiresAt: cred.tokenExpiresAt || 0,
+          expiresAt: now + otcTtlMs,
+        });
+        const expiresInSec = Math.max(1, Math.ceil(otcTtlMs / 1000));
+        audit.record({ actor: cred.actor, role: cred.role, action: "auth.otc_issue", ip, status: 200, details: { tab: safeTab } });
+        return sendJson(res, 200, {
+          ok: true,
+          code,
+          expiresInSec,
+          redeemPath: `/api/auth/redeem?code=${code}&tab=${safeTab}`,
+        });
+      }
+
+      if (pathname === "/api/auth/redeem" && method === "GET") {
+        if (!allowRate(ip, "redeem", 60, 5 * 60 * 1000)) {
+          return sendJson(res, 429, { ok: false, error: "too_many_attempts" });
+        }
+        const sendRedeemRejected = () => {
+          const accept = String(req.headers.accept || "").toLowerCase();
+          if (accept.includes("text/html")) {
+            const nonce = newCspNonce();
+            setSecurityHeaders(res, true, nonce);
+            const html =
+              '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>UsageHub</title></head><body><main><h1>401</h1><p>One-time sign-in link is invalid or expired.</p><p><a href="/">Return to UsageHub sign-in</a></p></main></body></html>';
+            res.writeHead(401, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Length": Buffer.byteLength(html),
+              "Cache-Control": "no-store",
+              "Referrer-Policy": "no-referrer",
+            });
+            return res.end(html);
+          }
+          return sendJson(
+            res,
+            401,
+            { ok: false, error: "invalid_or_expired_code" },
+            { "WWW-Authenticate": 'Bearer realm="usagehub"' },
+          );
+        };
+
+        const code = String(urlObj.searchParams.get("code") || "").trim();
+        const entry = code && OTC_CODE_RE.test(code) ? otcStore.get(code) : null;
+        if (entry) otcStore.delete(code); // Atomic single-use burn before any async work.
+        if (!entry || entry.expiresAt <= Date.now()) {
+          noteAuthFailure(ip, entry ? "otc_expired" : "otc_invalid");
+          return sendRedeemRejected();
+        }
+        const sess = buildSessionCookieValue(entry);
+        if (!sess) {
+          noteAuthFailure(ip, "otc_token_inactive");
+          return sendRedeemRejected();
+        }
+        const rawTab = String(urlObj.searchParams.get("tab") || "workspace").trim().toLowerCase();
+        const safeTab = rawTab === "dashboard" ? "dashboard" : "workspace";
+        audit.record({ actor: entry.actor, role: entry.role, action: "auth.otc_redeem", ip, status: 302, details: { tab: safeTab } });
+        setSecurityHeaders(res, false);
+        res.writeHead(302, {
+          Location: `/#tab=${safeTab}`,
+          "Set-Cookie": `cuh_session=${encodeURIComponent(sess.cookieVal)}; ${cookieAttrs(req)}; Max-Age=${sess.maxAge}`,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+          "Content-Length": 0,
+        });
+        return res.end();
       }
 
       if (pathname === "/api/auth/logout" && method === "POST") {
@@ -1336,6 +1802,189 @@ export function createUsageHubServer(opts = {}) {
           return sendJson(res, 200, diagnostics());
         }
 
+        // ---------------- Native Claude Web Workspace API (workspace or admin) ----------------
+        if (pathname.startsWith("/api/v1/workspace/")) {
+          if (method !== "GET" && ROUTE_METHOD_OK(route, method) && !verifySameOriginCsrf(req)) {
+            return forbidden(res, ip, principal, route, "workspace", "csrf_origin_mismatch");
+          }
+
+          if (pathname === "/api/v1/workspace/status" && method === "GET") {
+            return sendJson(res, 200, workspace.getStatus());
+          }
+
+          if (pathname === "/api/v1/workspace/projects" && method === "GET") {
+            return sendJson(res, 200, { ok: true, workspaceRoot: workspace.rootDir, projects: workspace.listProjects() });
+          }
+
+          if (pathname === "/api/v1/workspace/projects" && method === "POST") {
+            const body = await readJsonBody(req, 16 * 1024);
+            const project = workspace.createProject(body.name);
+            audit.record({ actor: principal.actor, role: principal.role, action: "workspace.project_create", target: project.name, ip, status: 201 });
+            return sendJson(res, 201, { ok: true, project });
+          }
+
+          const wsProjFilesPath = /^\/api\/v1\/workspace\/projects\/([^/]+)\/files$/.exec(pathname);
+          if (wsProjFilesPath && method === "GET") {
+            let proj = wsProjFilesPath[1];
+            try { proj = decodeURIComponent(proj); } catch { return sendJson(res, 400, { ok: false, error: "invalid_project_name" }); }
+            const subpath = urlObj.searchParams.get("subpath") || "";
+            return sendJson(res, 200, workspace.listProjectFiles(proj, subpath));
+          }
+
+          const wsProjPreviewPath = /^\/api\/v1\/workspace\/projects\/([^/]+)\/file-preview$/.exec(pathname);
+          if (wsProjPreviewPath && method === "GET") {
+            let proj = wsProjPreviewPath[1];
+            try { proj = decodeURIComponent(proj); } catch { return sendJson(res, 400, { ok: false, error: "invalid_project_name" }); }
+            const rel = urlObj.searchParams.get("path") || "";
+            return sendJson(res, 200, workspace.previewProjectFile(proj, rel));
+          }
+
+          const wsProjDownloadPath = /^\/api\/v1\/workspace\/projects\/([^/]+)\/download$/.exec(pathname);
+          if (wsProjDownloadPath && method === "GET") {
+            let proj = wsProjDownloadPath[1];
+            try { proj = decodeURIComponent(proj); } catch { return sendJson(res, 400, { ok: false, error: "invalid_project_name" }); }
+            const rel = urlObj.searchParams.get("path") || "";
+            const dl = workspace.openProjectFileDownload(proj, rel);
+            setSecurityHeaders(res, false);
+            res.writeHead(200, {
+              "Content-Type": dl.mimeType,
+              "Content-Length": dl.size,
+              "Content-Disposition": dl.contentDisposition,
+              "Cache-Control": "private, no-store",
+            });
+            dl.stream.on("error", () => {
+              if (!res.destroyed) res.destroy();
+            });
+            res.on("close", () => dl.stream.destroy());
+            dl.stream.pipe(res);
+            return;
+          }
+
+          const wsProjArchivePath = /^\/api\/v1\/workspace\/projects\/([^/]+)\/archive\.zip$/.exec(pathname);
+          if (wsProjArchivePath && method === "GET") {
+            let proj = wsProjArchivePath[1];
+            try { proj = decodeURIComponent(proj); } catch { return sendJson(res, 400, { ok: false, error: "invalid_project_name" }); }
+            const subpath = urlObj.searchParams.get("subpath") || "";
+            const arch = workspace.buildProjectArchiveZip(proj, subpath);
+            setSecurityHeaders(res, false);
+            res.writeHead(200, {
+              "Content-Type": "application/zip",
+              "Content-Length": arch.size,
+              "Content-Disposition": arch.contentDisposition,
+              "Cache-Control": "private, no-store",
+            });
+            const rs = fs.createReadStream(arch.zipPath);
+            let cleaned = false;
+            const clean = () => {
+              if (cleaned) return;
+              cleaned = true;
+              arch.cleanup();
+            };
+            rs.on("close", clean);
+            rs.on("error", () => {
+              clean();
+              if (!res.destroyed) res.destroy();
+            });
+            res.on("close", () => {
+              rs.destroy();
+              clean();
+            });
+            rs.pipe(res);
+            return;
+          }
+
+          if (pathname === "/api/v1/workspace/sessions" && method === "GET") {
+            return sendJson(res, 200, { ok: true, sessions: workspace.listSessions() });
+          }
+
+          if (pathname === "/api/v1/workspace/sessions" && method === "POST") {
+            const body = await readJsonBody(req, 32 * 1024);
+            const session = workspace.createSession({ title: body.title, project: body.project, model: body.model });
+            audit.record({ actor: principal.actor, role: principal.role, action: "workspace.session_create", target: session.id, ip, status: 201, details: { project: session.project } });
+            return sendJson(res, 201, { ok: true, session });
+          }
+
+          const wsStreamPath = /^\/api\/v1\/workspace\/sessions\/([^/]+)\/stream$/.exec(pathname);
+          if (wsStreamPath && method === "GET") {
+            let sid = wsStreamPath[1];
+            try { sid = decodeURIComponent(sid); } catch { return sendJson(res, 400, { ok: false, error: "invalid_session_id" }); }
+            setSecurityHeaders(res, false);
+            await workspace.attachSessionStream(req, res, sid);
+            return;
+          }
+
+          const wsAttPath = /^\/api\/v1\/workspace\/sessions\/([^/]+)\/attachments\/([^/]+)$/.exec(pathname);
+          if (wsAttPath && method === "GET") {
+            let sid = wsAttPath[1];
+            let fname = wsAttPath[2];
+            try {
+              sid = decodeURIComponent(sid);
+              fname = decodeURIComponent(fname);
+            } catch {
+              return sendJson(res, 400, { ok: false, error: "invalid_attachment_name" });
+            }
+            const { buf, mimeType } = workspace.readAttachmentImage(sid, fname);
+            setSecurityHeaders(res, false);
+            res.writeHead(200, {
+              "Content-Type": mimeType,
+              "Content-Length": buf.length,
+              "Cache-Control": "private, no-store",
+            });
+            return res.end(buf);
+          }
+
+          const wsSessPath = /^\/api\/v1\/workspace\/sessions\/([^/]+)$/.exec(pathname);
+          if (wsSessPath) {
+            let sid = wsSessPath[1];
+            try {
+              sid = decodeURIComponent(sid);
+            } catch {
+              return sendJson(res, 400, { ok: false, error: "invalid_session_id" });
+            }
+            if (method === "GET") {
+              const detail = workspace.getSessionDetail(sid);
+              return sendJson(res, 200, { ok: true, ...detail });
+            }
+            if (method === "PATCH") {
+              const body = await readJsonBody(req, 16 * 1024);
+              const session = workspace.updateSession(sid, { title: body.title, model: body.model });
+              return sendJson(res, 200, { ok: true, session });
+            }
+            if (method === "DELETE") {
+              const removed = workspace.deleteSession(sid);
+              audit.record({ actor: principal.actor, role: principal.role, action: "workspace.session_delete", target: removed.id, ip, status: 200 });
+              return sendJson(res, 200, { ok: true, deleted: removed.id });
+            }
+          }
+
+          if (pathname === "/api/v1/workspace/upload" && method === "POST") {
+            const body = await readJsonBody(req, 30 * 1024 * 1024);
+            const attachment = workspace.uploadAttachment({
+              sessionId: body.sessionId,
+              filename: body.filename,
+              mimeType: body.mimeType,
+              dataBase64: body.dataBase64,
+            });
+            return sendJson(res, 201, { ok: true, attachment });
+          }
+
+          if (pathname === "/api/v1/workspace/chat" && method === "POST") {
+            const body = await readJsonBody(req, 1024 * 1024);
+            setSecurityHeaders(res, false);
+            await workspace.streamChat(req, res, body);
+            return;
+          }
+
+          if (pathname === "/api/v1/workspace/abort" && method === "POST") {
+            const body = await readJsonBody(req, 16 * 1024).catch((err) => {
+              if (err?.statusCode === 413) throw err;
+              return {};
+            });
+            const out = await workspace.abortChat(body.sessionId || "");
+            return sendJson(res, 200, { ok: true, ...out });
+          }
+        }
+
         if (pathname === "/api/v1/audit/verify" && method === "GET") {
           return sendJson(res, 200, { ok: true, ...audit.verify() });
         }
@@ -1420,7 +2069,7 @@ export function createUsageHubServer(opts = {}) {
         if (pathname === "/api/v1/onboarding" && method === "GET") {
           const reqHost = String(req.headers.host || "");
           const publicBase =
-            String(process.env.PUBLIC_URL || "").trim() ||
+            configuredPublicUrl ||
             `http://${SAFE_HOST_RE.test(reqHost) ? reqHost : "127.0.0.1:18790"}`;
           return sendJson(res, 200, {
             ok: true,
@@ -1544,10 +2193,13 @@ export function createUsageHubServer(opts = {}) {
           res.socket?.setNoDelay?.(true);
         } catch {}
       }
+      const errCode = status === 500 ? "internal_error" : busy ? "database_busy" : redactSecrets(err?.code || err?.message || "request_error", 160);
+      const errBody = { ok: false, error: errCode };
+      if (status !== 500 && !busy && err?.userMessage) errBody.message = redactSecrets(err.userMessage, 240);
       return sendJson(
         res,
         status,
-        { ok: false, error: status === 500 ? "internal_error" : busy ? "database_busy" : redactSecrets(err?.message || "request_error", 160) },
+        errBody,
         status === 413 || status === 400 ? { Connection: "close" } : status === 503 ? { "Retry-After": String(err?.retryAfter || 1) } : {},
       );
     }
@@ -1645,6 +2297,7 @@ export function createUsageHubServer(opts = {}) {
   }
 
   function shutdown() {
+    workspace.shutdown();
     loopMonitor.stop();
     if (scanTimer) clearInterval(scanTimer);
     clearInterval(rateSweepTimer);
@@ -1659,6 +2312,7 @@ export function createUsageHubServer(opts = {}) {
   /** Graceful stop: refuse new connections, drop idle keep-alives, force-close after graceMs. */
   function close(graceMs = 5000) {
     // SSE streams are long-lived by design: end them first so they cannot hold the drain open.
+    workspace.shutdown();
     sse.close();
     return new Promise((resolve) => {
       const force = setTimeout(() => server.closeAllConnections?.(), graceMs);
@@ -1694,7 +2348,44 @@ export function createUsageHubServer(opts = {}) {
     };
   }
 
-  return { server, store, runFleetSync, shutdown, close, stats, readPool, sse, responseCache, tokens, audit, metricsText, diagnostics, loopMonitor };
+  return { server, store, workspace, runFleetSync, shutdown, close, stats, readPool, sse, responseCache, tokens, audit, metricsText, diagnostics, loopMonitor };
+}
+
+// Strip sensitive management/control/session variables from standalone process.env once
+// createUsageHubServer() has latched them into private closure state (P0-1 defense-in-depth).
+export const STANDALONE_SCRUB_ENV_KEYS = Object.freeze([
+  "INGEST_TOKEN",
+  "INGEST_TOKEN_ROLE",
+  "WORKSPACE_TOKEN",
+  "DASHBOARD_TOKEN",
+  "SESSION_SECRET",
+  "QUOTA_REFRESH_SECRET",
+  "AUDIT_HMAC_KEY",
+  "DB_PATH",
+  "FLEET_SUMMARY_DIR",
+  "FLEET_INSTANCES_DIR",
+  "FLEET_STATE_DIR",
+  "FLEET_EXPECTED_NODES",
+  "SINGLE_NODE_MODE",
+  "SINGLE_NODE_ACCOUNT_ID",
+  "SINGLE_NODE_ACCOUNT_LABEL",
+  "LOCAL_CLAUDE_PROJECTS_DIR",
+  "PUBLIC_URL",
+  "ORCA_IDE_BIN",
+  "TRUST_PROXY",
+  "COOKIE_SECURE",
+]);
+
+export function scrubStandaloneProcessEnv(targetEnv = process.env) {
+  if (!targetEnv || typeof targetEnv !== "object") return;
+  for (const key of STANDALONE_SCRUB_ENV_KEYS) {
+    delete targetEnv[key];
+  }
+  for (const key of Object.keys(targetEnv)) {
+    if (key.startsWith("USAGE_HUB_")) {
+      delete targetEnv[key];
+    }
+  }
 }
 
 // Start directly when executed as main entry
@@ -1702,7 +2393,9 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const host = process.env.HOST || "0.0.0.0";
   const port = Number(process.env.PORT || 18790);
+  const shutdownGraceMs = Number(process.env.SHUTDOWN_GRACE_MS || 5000);
   const { server, close } = createUsageHubServer();
+  scrubStandaloneProcessEnv(process.env);
   server.listen(port, host, () => {
     console.log(`[usage-hub] listening on http://${host}:${server.address().port}`);
   });
@@ -1710,7 +2403,7 @@ if (isMain) {
   const stop = () => {
     if (stopping) return;
     stopping = true;
-    close(Number(process.env.SHUTDOWN_GRACE_MS || 5000)).then(() => process.exit(0));
+    close(shutdownGraceMs).then(() => process.exit(0));
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);

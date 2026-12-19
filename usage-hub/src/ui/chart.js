@@ -140,9 +140,6 @@ export function createTrendChart({ svg, tip, legend, wrap }) {
     });
     if (isolated && !providers.includes(isolated)) isolated = null;
 
-    const pad = { top: 12, right: 4, bottom: 26, left: 60 };
-    const iw = width - pad.left - pad.right;
-    const ih = height - pad.top - pad.bottom;
     // Lines are not stacked, so their axis tops out at the largest single provider value.
     const maxV = Math.max(0, ...series.map((d) => (type === "line" ? Math.max(0, ...d.parts.map((p) => p.v)) : d.total)));
     const kindWord = t(`chart.kind.${bucket === "hour" || bucket === "week" ? bucket : "day"}`);
@@ -161,14 +158,33 @@ export function createTrendChart({ svg, tip, legend, wrap }) {
     }
 
     const { top, ticks } = axisTicks(maxV, metric, cur);
+    const maxLabelW = ticks.reduce((m, tk) => {
+      let w = 0;
+      for (const ch of String(tk.label || "")) w += ch.charCodeAt(0) > 127 ? 11 : 6.4;
+      return Math.max(m, w);
+    }, 0);
+    const pad = { top: 12, right: 6, bottom: 26, left: Math.max(48, Math.min(54, Math.ceil(maxLabelW + 10))) };
+    const iw = width - pad.left - pad.right;
+    const ih = height - pad.top - pad.bottom;
     const yScale = (v) => pad.top + ih - (v / top) * ih;
 
     const grid = s("g", { class: "grid" });
     const axis = s("g", { class: "axis" });
-    for (const t of ticks) {
-      const y = Math.round(yScale(t.v)) + 0.5;
-      grid.appendChild(s("line", { x1: pad.left, x2: width - pad.right, y1: y, y2: y, class: t.v === 0 ? "base" : "" }));
-      axis.appendChild(s("text", { x: pad.left - 10, y: y + 4, "text-anchor": "end" }, t.label));
+    for (const tk of ticks) {
+      const y = Math.round(yScale(tk.v)) + 0.5;
+      const isBase = tk.v === 0;
+      grid.appendChild(
+        s("line", {
+          x1: pad.left,
+          x2: width - pad.right,
+          y1: y,
+          y2: y,
+          class: isBase ? "base" : "grid-line",
+          "stroke-dasharray": isBase ? null : "2 3",
+          style: { strokeDasharray: isBase ? "none" : "2 3" },
+        }),
+      );
+      axis.appendChild(s("text", { x: pad.left - 8, y: y + 4, "text-anchor": "end" }, tk.label));
     }
     svg.appendChild(grid);
 
@@ -184,28 +200,55 @@ export function createTrendChart({ svg, tip, legend, wrap }) {
     series.forEach((d, i) => {
       const cx = pad.left + band * i + band / 2;
       const hr = bucket === "hour" ? hourOf(d.bucket) : NaN;
+      const isNow = bucket === "hour" && Number.isInteger(nowHour) && hr === nowHour;
       const future = bucket === "hour" && Number.isInteger(nowHour) && hr > nowHour;
-      const hlRect = s("rect", { x: cx - band / 2, y: pad.top, width: band, height: ih, class: `col-hl${hr === nowHour ? " now" : ""}` });
+      const hlRect = s("rect", {
+        x: cx - band / 2,
+        y: pad.top,
+        width: band,
+        height: ih,
+        class: `col-hl${isNow ? " now" : ""}`,
+        style: { opacity: isNow ? "0.28" : "0" },
+      });
       hl.appendChild(hlRect);
+      if (isNow) {
+        const nx = Math.round(cx) + 0.5;
+        hl.appendChild(
+          s("line", {
+            class: "now-line",
+            x1: nx,
+            x2: nx,
+            y1: pad.top,
+            y2: pad.top + ih,
+            "stroke-dasharray": "2 3",
+            style: { stroke: "var(--focus)", strokeWidth: "1", opacity: "0.55" },
+          }),
+        );
+      }
       if (type === "bar") {
-        for (const seg of d.parts) {
-          if (seg.v <= 0) continue;
-          const y1 = yScale(seg.y1);
-          const y0 = yScale(seg.y0);
-          const hgt = Math.max(1, y0 - y1 - (seg.y0 > 0 ? 1 : 0));
+        const activeSegs = d.parts.filter((seg) => seg.v > 0);
+        let prevTop = Math.round(yScale(0));
+        activeSegs.forEach((seg, si) => {
+          const isTop = si === activeSegs.length - 1;
+          const gap = si > 0 ? 1 : 0;
+          const bot = si > 0 ? prevTop - gap : Math.round(yScale(seg.y0));
+          const rawTop = Math.round(yScale(seg.y1));
+          const hgt = Math.max(1, bot - rawTop);
+          const y = Math.max(pad.top, bot - hgt);
+          prevTop = y;
           bars.appendChild(
             s("rect", {
               class: `bar${isolated && seg.provider !== isolated ? " dim" : ""}`,
               "data-p": seg.provider,
-              x: cx - barW / 2,
-              y: y1,
-              width: barW,
+              x: Math.round((cx - barW / 2) * 100) / 100,
+              y,
+              width: Math.round(barW * 100) / 100,
               height: hgt,
-              rx: Math.min(2, barW / 4),
+              rx: isTop ? Math.min(2, barW / 4) : 0,
               style: { fill: providerColor(seg.provider) },
             }),
           );
-        }
+        });
       }
       const showLabel = bucket === "hour" ? (Number.isInteger(hr) ? hr : i) % stride === 0 : (n - 1 - i) % stride === 0;
       if (showLabel) {
@@ -215,7 +258,7 @@ export function createTrendChart({ svg, tip, legend, wrap }) {
       hit.addEventListener("pointerenter", () => show(i));
       hit.addEventListener("pointermove", () => show(i));
       hits.appendChild(hit);
-      cols.push({ cx, hlRect, d });
+      cols.push({ cx, hlRect, isNow, d });
     });
 
     if (type === "line") {
@@ -226,10 +269,28 @@ export function createTrendChart({ svg, tip, legend, wrap }) {
         const pts = cols.map((c) => [Math.round(c.cx * 100) / 100, Math.round(yScale(c.d.parts[pi].v) * 100) / 100]);
         if (!cols.some((c) => c.d.parts[pi].v > 0)) continue;
         const dim = isolated && p !== isolated ? " dim" : "";
-        bars.appendChild(s("polyline", { class: `line${dim}`, "data-p": p, points: pts.map((x) => x.join(",")).join(" "), style: { stroke: providerColor(p) } }));
+        bars.appendChild(
+          s("polyline", {
+            class: `line${dim}`,
+            "data-p": p,
+            points: pts.map((x) => x.join(",")).join(" "),
+            style: { stroke: providerColor(p), strokeWidth: "1.75" },
+          }),
+        );
         if (n <= 40) {
           cols.forEach((c, i) => {
-            if (c.d.parts[pi].v > 0) bars.appendChild(s("circle", { class: `pt${dim}`, "data-p": p, cx: pts[i][0], cy: pts[i][1], r: 2.5, style: { fill: providerColor(p) } }));
+            if (c.d.parts[pi].v > 0) {
+              bars.appendChild(
+                s("circle", {
+                  class: `pt${dim}`,
+                  "data-p": p,
+                  cx: pts[i][0],
+                  cy: pts[i][1],
+                  r: 2.5,
+                  style: { fill: "var(--sheet)", stroke: providerColor(p), strokeWidth: "1.5" },
+                }),
+              );
+            }
           });
         }
       }
@@ -284,10 +345,14 @@ export function createTrendChart({ svg, tip, legend, wrap }) {
   function show(i) {
     if (!cols.length) return;
     i = Math.max(0, Math.min(cols.length - 1, i));
-    if (active >= 0 && cols[active]) cols[active].hlRect.classList.remove("on");
+    if (active >= 0 && cols[active]) {
+      cols[active].hlRect.classList.remove("on");
+      cols[active].hlRect.style.opacity = cols[active].isNow ? "0.28" : "0";
+    }
     active = i;
     const { cx, hlRect, d } = cols[i];
     hlRect.classList.add("on");
+    hlRect.style.opacity = "0.45";
     const { metric, cur, bucket } = state;
     const rows = d.parts
       .filter((p) => p.v > 0)
@@ -326,7 +391,10 @@ export function createTrendChart({ svg, tip, legend, wrap }) {
 
   function hideTip() {
     tip.hidden = true;
-    if (active >= 0 && cols[active]) cols[active].hlRect.classList.remove("on");
+    if (active >= 0 && cols[active]) {
+      cols[active].hlRect.classList.remove("on");
+      cols[active].hlRect.style.opacity = cols[active].isNow ? "0.28" : "0";
+    }
     active = -1;
   }
 

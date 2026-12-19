@@ -146,6 +146,12 @@ export const PAIRS = [
   ...each(["graphite", "focus"], ["wash", "sheet"], GRAPHIC, "graphic", "成本模拟对比条"),
   // Account insight view: table text, projection warning, share values (dialogs sit on --sheet).
   ...each(["ink", "graphite", "warn-text"], ["sheet"], TEXT, "text", "账号洞察表格 / 预测警示 / 占比数值"),
+  // Web Agent Workspace (.ws-*) surfaces, status badges, banners, tool cards, file drawer & delete confirm.
+  ...each(["ink", "graphite", "faint"], ["sheet", "fog", "wash"], TEXT, "text", "工作台侧栏 / 消息 / 文件抽屉文字"),
+  ...each(["ok", "warn-text", "danger", "focus"], ["fog", "sheet"], TEXT, "text", "工作台状态徽章 / 工具状态 / 预览操作"),
+  ...each(["focus"], ["mix(sheet 94%, focus)"], TEXT, "text", "工作台拖拽上传提示层"),
+  ...each(["warn-text"], ["mix(warn 16%, sheet)"], TEXT, "text", "工作台告警横幅"),
+  ...each(["danger", "ink"], ["mix(danger 8%, fog)"], TEXT, "text", "工作台报错横幅 / 删除确认条"),
   // Focus ring and form-control boundaries.
   ...each(["focus"], [...SURFACES, "wash"], GRAPHIC, "graphic", "焦点框"),
   ...each(["ctl-border"], SURFACES, GRAPHIC, "graphic", "输入框 / 下拉框边框"),

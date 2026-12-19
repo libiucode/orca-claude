@@ -179,21 +179,28 @@ export function styleFor(kind, el) {
   const inl = inlineStyle(el);
   if (kind === "trend") {
     if (tag === "rect" && c.has("hit")) return null;
-    if (tag === "rect" && c.has("col-hl")) return c.has("now") ? { fill: "var(--wash)", opacity: 0.45 } : null;
-    if (tag === "line") return { stroke: c.has("base") ? "var(--rule)" : "var(--rule-soft)", "stroke-width": 1 };
+    if (tag === "rect" && c.has("col-hl")) return c.has("now") ? { fill: "var(--wash)", opacity: 0.28 } : null;
+    if (tag === "line") {
+      if (c.has("now-line")) return { stroke: "var(--focus)", "stroke-width": 1, "stroke-dasharray": "2 3", opacity: 0.55 };
+      if (c.has("base")) return { stroke: "var(--rule)", "stroke-width": 1 };
+      return { stroke: "var(--rule-soft)", "stroke-width": 1, "stroke-dasharray": "2 3" };
+    }
     if (tag === "rect" && c.has("bar")) return { fill: inl.fill || "var(--p-other)", ...(c.has("dim") ? { opacity: 0.15 } : {}) };
-    if (tag === "polyline") return { fill: "none", stroke: inl.stroke || "var(--p-other)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", ...(c.has("dim") ? { opacity: 0.15 } : {}) };
-    if (tag === "circle") return { fill: inl.fill || "var(--p-other)", ...(c.has("dim") ? { opacity: 0.15 } : {}) };
+    if (tag === "polyline") return { fill: "none", stroke: inl.stroke || "var(--p-other)", "stroke-width": 1.75, "stroke-linejoin": "round", "stroke-linecap": "round", ...(c.has("dim") ? { opacity: 0.15 } : {}) };
+    if (tag === "circle") {
+      const base = inl.stroke ? { fill: inl.fill || "var(--sheet)", stroke: inl.stroke, "stroke-width": 1.5 } : { fill: inl.fill || "var(--p-other)" };
+      return c.has("dim") ? { ...base, opacity: 0.15 } : base;
+    }
     if (tag === "text" && c.has("chart-empty")) return { fill: "var(--graphite)", "font-size": 13 };
     if (tag === "text") return { fill: "var(--faint)", "font-size": 11, ...(c.has("future") ? { opacity: 0.55 } : {}) };
     return {};
   }
   if (kind === "heatmap") {
-    if (tag === "text") return { fill: "var(--faint)", "font-size": 9 };
+    if (tag === "text") return { fill: "var(--faint)", "font-size": 11 };
     if (tag === "rect" && c.has("hm-cell")) {
       const lv = ["l1", "l2", "l3", "l4"].find((l) => c.has(l));
       const base = { fill: lv ? `var(--heat-${lv.slice(1)})` : "var(--wash)" };
-      return c.has("sel") ? { ...base, stroke: "var(--focus)", "stroke-width": 2 } : base;
+      return c.has("sel") ? { ...base, stroke: "var(--focus)", "stroke-width": 1.5 } : base;
     }
     return {};
   }
@@ -242,6 +249,9 @@ function paintAttrs(style, palette) {
       if (Number.isFinite(n)) out.push([k, String(n)]);
     } else if (k === "stroke-linejoin" || k === "stroke-linecap") {
       if (v === "round" || v === "butt" || v === "square" || v === "miter" || v === "bevel") out.push([k, v]);
+    } else if (k === "stroke-dasharray") {
+      const dash = String(v ?? "").trim();
+      if (/^\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?)*$/.test(dash)) out.push([k, dash]);
     }
   }
   return out;
@@ -328,7 +338,7 @@ export function buildSvgDocument(opts) {
     if (opts.legendPrefix) label(opts.legendPrefix);
     for (const it of legendItems) {
       const c = resolveColor(it.color, palette);
-      parts.push(`<rect x="${x}" y="${y - 9}" width="10" height="10" rx="2" fill="${c?.hex && c.hex !== "none" ? c.hex : col("var(--wash)")}"/>`);
+      parts.push(`<rect x="${x}" y="${y - 9}" width="10" height="10" rx="${kind === "heatmap" ? 2.5 : 2}" fill="${c?.hex && c.hex !== "none" ? c.hex : col("var(--wash)")}"/>`);
       x += 14;
       if (it.label) label(it.label, "var(--ink)");
       else x += 2;
@@ -344,7 +354,7 @@ export function buildSvgDocument(opts) {
     `<title>${escXml(opts.title)}</title>`,
     opts.desc ? `<desc>${escXml(opts.desc)}</desc>` : "",
     `<rect x="0" y="0" width="${width}" height="${height}" fill="${sheet}"/>`,
-    `<text x="${pad}" y="${pad + 15}" font-size="16" font-weight="600" fill="${col("var(--ink)")}">${escXml(opts.title)}</text>`,
+    `<text x="${pad}" y="${pad + 15}" font-size="16" font-weight="500" fill="${col("var(--ink)")}">${escXml(opts.title)}</text>`,
     opts.subtitle ? `<text x="${pad}" y="${pad + titleH + 12}" font-size="11" fill="${col("var(--graphite)")}">${escXml(opts.subtitle)}</text>` : "",
     `<g transform="translate(${pad} ${headH})">${serializeChildren(source, kind, palette)}</g>`,
     legend,

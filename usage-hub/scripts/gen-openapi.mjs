@@ -10,6 +10,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = path.join(ROOT, "docs", "openapi.json");
 
 const ref = (name) => ({ $ref: `#/components/schemas/${name}` });
+const reqBody = (name, required = true) => ({ required, content: { "application/json": { schema: ref(name) } } });
 const int = { type: "integer" };
 const num = { type: "number" };
 const str = { type: "string" };
@@ -44,9 +45,30 @@ const schemas = {
     { description: "Uniform error envelope for every non-2xx JSON response." },
   ),
   Health: obj({ ok: { const: true }, ts: int }),
-  AuthStatus: obj({ ok: { const: true }, authenticated: bool }),
+  AuthStatus: obj({
+    ok: { const: true },
+    authenticated: bool,
+    role: { type: ["string", "null"], enum: ["admin", "workspace", "read", null] },
+  }),
   LoginRequest: obj({ token: { type: "string", maxLength: 4096 } }, { additional: true }),
-  LoginResponse: obj({ ok: { const: true }, authenticated: { const: true } }),
+  LoginResponse: obj({
+    ok: { const: true },
+    authenticated: { const: true },
+    role: { type: "string", enum: ["admin", "workspace", "read"] },
+  }),
+  OneTimeCodeRequest: obj(
+    {
+      token: { type: "string", maxLength: 4096 },
+      tab: { type: "string", enum: ["workspace", "dashboard"] },
+    },
+    { optional: ["token", "tab"], additional: true },
+  ),
+  OneTimeCodeResponse: obj({
+    ok: { const: true },
+    code: { type: "string", minLength: 16, maxLength: 128 },
+    expiresInSec: { type: "integer", minimum: 1 },
+    redeemPath: { type: "string", pattern: "^/api/auth/redeem\\?code=" },
+  }),
   OkOnly: obj({ ok: { const: true } }),
   FiltersApplied: obj({
     range: str,
@@ -364,6 +386,7 @@ const schemas = {
       rescan: { anyOf: [obj({ ok: { const: true } }), obj({ error: str })] },
       debounced: { const: true },
       coalesced: { const: true },
+      hint: str,
       error: str,
       quotas: arr(ref("FleetQuota")),
       accounts: arr(ref("QuotaAccount")),
@@ -372,7 +395,7 @@ const schemas = {
       fleetQuotas: arr(ref("FleetQuota")),
       serverTime: int,
     },
-    { optional: ["rescan", "debounced", "coalesced", "error"] },
+    { optional: ["rescan", "debounced", "coalesced", "hint", "error"] },
   ),
   DashboardResponse: obj(
     {
@@ -590,7 +613,7 @@ const std = (extra = []) => Object.fromEntries(["Unauthorized", "Forbidden", "Me
 function codeOf(n) {
   return { BadRequest: "400", Unauthorized: "401", Forbidden: "403", NotFound: "404", MethodNotAllowed: "405", Conflict: "409", PayloadTooLarge: "413", TooManyRequests: "429", ServiceUnavailable: "503", InternalError: "500" }[n];
 }
-const ADMIN_NOTE = "Requires role `admin` (legacy INGEST_TOKEN / DASHBOARD_TOKEN are admin).";
+const ADMIN_NOTE = "Requires role `admin` (DASHBOARD_TOKEN or admin API token; independent INGEST_TOKEN defaults to role `ingest`).";
 
 function dashboardGet(operationId, summary) {
   return {
@@ -663,6 +686,54 @@ const paths = {
   },
   "/api/auth/logout": {
     post: { operationId: "logout", summary: "Clear the session cookie", tags: ["auth"], security: PUBLIC, responses: { 200: { ...json("OkOnly"), headers: { "Set-Cookie": { schema: str } } }, 405: R("MethodNotAllowed") } },
+  },
+  "/api/auth/one-time-code": {
+    post: {
+      operationId: "issueOneTimeCode",
+      summary: "Issue a 30-second single-use sign-in redeem code (workspace, admin, or read token)",
+      tags: ["auth"],
+      security: INGEST,
+      description:
+        "Accepts `Authorization: Bearer <token>`, `X-Usage-Token`, or JSON `{ token }`. Requires role `workspace`, `admin`, or `read` (`ingest`-only tokens receive 403). Keeps at most 64 unexpired codes in memory (never written to SQLite). Rate limit 30/5 min per client.",
+      requestBody: { required: false, content: { "application/json": { schema: ref("OneTimeCodeRequest") } } },
+      responses: {
+        200: json("OneTimeCodeResponse"),
+        400: R("BadRequest"),
+        401: R("Unauthorized"),
+        403: R("Forbidden"),
+        405: R("MethodNotAllowed"),
+        413: R("PayloadTooLarge"),
+        429: R("TooManyRequests"),
+      },
+    },
+  },
+  "/api/auth/redeem": {
+    get: {
+      operationId: "redeemOneTimeCode",
+      summary: "Atomically redeem a 30-second single-use code, set cuh_session cookie, and redirect (302)",
+      tags: ["auth"],
+      security: PUBLIC,
+      description:
+        "Consumes and deletes `code` atomically on first use. Replays or expired codes return 401 without setting any cookie. Redirects only to whitelisted `/#tab=workspace` or `/#tab=dashboard` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.",
+      parameters: [
+        { name: "code", in: "query", required: true, schema: str },
+        { name: "tab", in: "query", required: false, schema: { type: "string", enum: ["workspace", "dashboard"], default: "workspace" } },
+      ],
+      responses: {
+        302: {
+          description: "Redirect to `/#tab=workspace` or `/#tab=dashboard` with HttpOnly `cuh_session` cookie.",
+          headers: {
+            Location: { schema: str },
+            "Set-Cookie": { schema: str },
+            "Cache-Control": { schema: { type: "string", const: "no-store" } },
+            "Referrer-Policy": { schema: { type: "string", const: "no-referrer" } },
+          },
+        },
+        401: R("Unauthorized"),
+        405: R("MethodNotAllowed"),
+        429: R("TooManyRequests"),
+      },
+    },
   },
   "/api/v1/ingest": ingestPost("ingestEvents", "Ingest usage events"),
   "/api/v1/events/ingest": ingestPost("ingestEventsAlias", "Ingest usage events (alias of /api/v1/ingest)"),
@@ -909,6 +980,203 @@ const paths = {
       responses: { 200: { description: "Asset" }, 404: R("NotFound") },
     },
   },
+  "/api/v1/workspace/status": {
+    get: {
+      operationId: "workspaceStatus",
+      summary: "Check Claude Code Web Workspace availability and single-concurrency flock status (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      responses: { 200: json("WorkspaceStatusResponse"), ...std() },
+    },
+  },
+  "/api/v1/workspace/projects": {
+    get: {
+      operationId: "workspaceProjectsList",
+      summary: "List project directories under the workspace root (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      responses: { 200: json("WorkspaceProjectsResponse"), ...std() },
+    },
+    post: {
+      operationId: "workspaceProjectsCreate",
+      summary: "Create a new project directory under the workspace root (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      requestBody: reqBody("WorkspaceProjectCreateRequest"),
+      responses: { 201: json("WorkspaceProjectCreateResponse"), 409: json("Error", "Project already exists"), ...std(["BadRequest", "PayloadTooLarge"]) },
+    },
+  },
+  "/api/v1/workspace/projects/{project}/files": {
+    get: {
+      operationId: "workspaceProjectFiles",
+      summary: "List files and directories inside a workspace project (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [
+        { name: "project", in: "path", required: true, schema: str },
+        { name: "subpath", in: "query", required: false, schema: str },
+      ],
+      responses: { 200: json("WorkspaceProjectFilesResponse"), 404: R("NotFound"), ...std(["BadRequest"]) },
+    },
+  },
+  "/api/v1/workspace/projects/{project}/file-preview": {
+    get: {
+      operationId: "workspaceProjectFilePreview",
+      summary: "Preview a safe text/code (<= 256 KiB) or verified image file inside a workspace project (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [
+        { name: "project", in: "path", required: true, schema: str },
+        { name: "path", in: "query", required: true, schema: str },
+      ],
+      responses: { 200: json("WorkspaceFilePreviewResponse"), 404: R("NotFound"), ...std(["BadRequest", "PayloadTooLarge"]) },
+    },
+  },
+  "/api/v1/workspace/projects/{project}/download": {
+    get: {
+      operationId: "workspaceProjectFileDownload",
+      summary: "Download a single file from a workspace project (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [
+        { name: "project", in: "path", required: true, schema: str },
+        { name: "path", in: "query", required: true, schema: str },
+      ],
+      responses: {
+        200: { description: "File binary stream", headers: { "Content-Disposition": { schema: str } }, content: { "application/octet-stream": { schema: str } } },
+        404: R("NotFound"),
+        ...std(["BadRequest"]),
+      },
+    },
+  },
+  "/api/v1/workspace/projects/{project}/archive.zip": {
+    get: {
+      operationId: "workspaceProjectArchiveZip",
+      summary: "Download a workspace project or subdirectory as a safe deflated ZIP archive (<= 100 MiB, workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [
+        { name: "project", in: "path", required: true, schema: str },
+        { name: "subpath", in: "query", required: false, schema: str },
+      ],
+      responses: {
+        200: { description: "ZIP archive", headers: { "Content-Disposition": { schema: str } }, content: { "application/zip": { schema: str } } },
+        404: R("NotFound"),
+        ...std(["BadRequest", "PayloadTooLarge"]),
+      },
+    },
+  },
+  "/api/v1/workspace/sessions": {
+    get: {
+      operationId: "workspaceSessionsList",
+      summary: "List workspace chat sessions ordered by updated_at DESC (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      responses: { 200: json("WorkspaceSessionsResponse"), ...std() },
+    },
+    post: {
+      operationId: "workspaceSessionsCreate",
+      summary: "Create a new workspace chat session (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      requestBody: reqBody("WorkspaceSessionCreateRequest"),
+      responses: { 201: json("WorkspaceSessionResponse"), 404: R("NotFound"), ...std(["BadRequest", "PayloadTooLarge"]) },
+    },
+  },
+  "/api/v1/workspace/sessions/{id}": {
+    get: {
+      operationId: "workspaceSessionGet",
+      summary: "Get a workspace session and its message history (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [{ name: "id", in: "path", required: true, schema: str }],
+      responses: { 200: json("WorkspaceSessionDetailResponse"), 404: R("NotFound"), ...std(["BadRequest"]) },
+    },
+    patch: {
+      operationId: "workspaceSessionUpdate",
+      summary: "Rename a workspace session or change its default model (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [{ name: "id", in: "path", required: true, schema: str }],
+      requestBody: reqBody("WorkspaceSessionUpdateRequest"),
+      responses: { 200: json("WorkspaceSessionResponse"), 404: R("NotFound"), ...std(["BadRequest", "PayloadTooLarge"]) },
+    },
+    delete: {
+      operationId: "workspaceSessionDelete",
+      summary: "Delete a workspace session and its uploaded attachments (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [{ name: "id", in: "path", required: true, schema: str }],
+      responses: { 200: json("WorkspaceSessionDeleteResponse"), 404: R("NotFound"), 409: json("Error", "Session currently running"), ...std(["BadRequest"]) },
+    },
+  },
+  "/api/v1/workspace/sessions/{id}/stream": {
+    get: {
+      operationId: "workspaceSessionStream",
+      summary: "Reconnect to a running workspace session SSE stream with snapshot catch-up (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [{ name: "id", in: "path", required: true, schema: str }],
+      responses: {
+        200: { description: "SSE stream (snapshot, thinking, text, tool_use, tool_result, done, aborted, timeout, error)", content: { "text/event-stream": { schema: str } } },
+        404: R("NotFound"),
+        ...std(["BadRequest"]),
+      },
+    },
+  },
+  "/api/v1/workspace/sessions/{id}/attachments/{name}": {
+    get: {
+      operationId: "workspaceAttachmentGet",
+      summary: "Fetch a verified uploaded image attachment for a workspace session (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      parameters: [
+        { name: "id", in: "path", required: true, schema: str },
+        { name: "name", in: "path", required: true, schema: str },
+      ],
+      responses: {
+        200: { description: "Image binary", content: { "image/png": { schema: str }, "image/jpeg": { schema: str }, "image/gif": { schema: str }, "image/webp": { schema: str } } },
+        404: R("NotFound"),
+        ...std(["BadRequest"]),
+      },
+    },
+  },
+  "/api/v1/workspace/upload": {
+    post: {
+      operationId: "workspaceUpload",
+      summary: "Upload a magic-byte verified image or safe text/code attachment via Base64 JSON (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      requestBody: reqBody("WorkspaceUploadRequest"),
+      responses: { 201: json("WorkspaceUploadResponse"), 404: R("NotFound"), ...std(["BadRequest", "PayloadTooLarge"]) },
+    },
+  },
+  "/api/v1/workspace/chat": {
+    post: {
+      operationId: "workspaceChat",
+      summary: "Stream a native Claude CLI conversation turn over Server-Sent Events under a POSIX flock (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      requestBody: reqBody("WorkspaceChatRequest"),
+      responses: {
+        200: { description: "SSE stream (start, init, thinking, text, tool_use, tool_result, done, aborted, error)", content: { "text/event-stream": { schema: str } } },
+        404: R("NotFound"),
+        409: json("WorkspaceBusyError", "Exclusive account is busy in another session"),
+        503: json("Error", "Claude CLI not available"),
+        ...std(["BadRequest", "PayloadTooLarge"]),
+      },
+    },
+  },
+  "/api/v1/workspace/abort": {
+    post: {
+      operationId: "workspaceAbort",
+      summary: "Abort the currently running Claude CLI workspace turn and release the session lock (workspace or admin)",
+      tags: ["workspace"],
+      security: DASH,
+      requestBody: reqBody("WorkspaceAbortRequest", false),
+      responses: { 200: json("WorkspaceAbortResponse"), ...std(["BadRequest", "PayloadTooLarge"]) },
+    },
+  },
 };
 
 // Versioned, cacheable reads: ETag (weak for JSON with serverTime, strong for byte-stable
@@ -931,7 +1199,7 @@ schemas.SseVersion = obj({
 });
 schemas.SseShutdown = obj({ reconnectMs: int });
 
-const ROLE = { type: "string", enum: ["read", "ingest", "admin"] };
+const ROLE = { type: "string", enum: ["read", "ingest", "workspace", "admin"] };
 schemas.TokenRecord = obj({
   id: { type: "string", pattern: "^[a-f0-9]{8}$" },
   prefix: { type: "string", pattern: "^cuh_[a-f0-9]{8}$", description: "Public identifier; safe to log." },
@@ -1006,7 +1274,7 @@ schemas.DiagnosticsResponse = obj({
 schemas.AuditEvent = obj({
   id: { type: "integer", minimum: 1 },
   ts: int,
-  actor: { type: "string", description: "legacy:ingest | legacy:dashboard | session:legacy | token:cuh_<id> | session:cuh_<id> | anonymous" },
+  actor: { type: "string", description: "legacy:ingest | legacy:workspace | legacy:dashboard | session:legacy | session:workspace | token:cuh_<id> | session:cuh_<id> | anonymous" },
   role: str,
   action: str,
   target: str,
@@ -1024,6 +1292,110 @@ schemas.AuditVerifyResponse = obj({
   first_invalid_id: nullable("integer"),
   head: { type: "string", pattern: "^[a-f0-9]{64}$" },
 });
+schemas.WorkspaceModelOption = obj({ id: str, label: str });
+schemas.WorkspaceStatusResponse = obj({
+  ok: { const: true },
+  claudeBinAvailable: bool,
+  lockBusy: bool,
+  egressBlocked: bool,
+  activeSessionId: str,
+  workspaceRoot: str,
+  models: arr(ref("WorkspaceModelOption")),
+  defaultPermissionMode: { type: "string", enum: ["bypassPermissions", "acceptEdits", "plan"] },
+  permissionModes: arr({ type: "string", enum: ["bypassPermissions", "acceptEdits", "plan"] }),
+});
+schemas.WorkspaceProject = obj({ name: str, updated_at: int });
+schemas.WorkspaceProjectsResponse = obj({ ok: { const: true }, workspaceRoot: str, projects: arr(ref("WorkspaceProject")) });
+schemas.WorkspaceProjectCreateRequest = obj({ name: str }, { additional: true });
+schemas.WorkspaceProjectCreateResponse = obj({ ok: { const: true }, project: ref("WorkspaceProject") });
+schemas.WorkspaceFileEntry = obj({
+  path: str,
+  name: str,
+  kind: { type: "string", enum: ["file", "dir"] },
+  size: int,
+  mtimeMs: int,
+  previewKind: { type: "string", enum: ["text", "image", "none"] },
+});
+schemas.WorkspaceProjectFilesResponse = obj({
+  ok: { const: true },
+  project: str,
+  subpath: str,
+  files: arr(ref("WorkspaceFileEntry")),
+  truncated: bool,
+});
+schemas.WorkspaceFilePreviewResponse = obj({
+  ok: { const: true },
+  project: str,
+  path: str,
+  name: str,
+  kind: { type: "string", enum: ["text", "image"] },
+  mimeType: str,
+  size: int,
+  content: str,
+  dataUrl: str,
+});
+schemas.WorkspaceSession = obj({
+  id: str,
+  title: str,
+  project: str,
+  model: str,
+  claude_session_id: str,
+  created_at: int,
+  updated_at: int,
+  total_cost_usd: num,
+  total_tokens: int,
+  turn_count: int,
+});
+schemas.WorkspaceAttachment = obj(
+  {
+    id: str,
+    sessionId: str,
+    filename: str,
+    safeName: str,
+    mimeType: str,
+    kind: { type: "string", enum: ["image", "text", "file"] },
+    sizeBytes: int,
+  },
+  { optional: ["sessionId"] },
+);
+schemas.WorkspaceToolEvent = obj({
+  id: str,
+  name: str,
+  summary: str,
+  input: str,
+  output: str,
+  isError: bool,
+  done: bool,
+});
+schemas.WorkspaceMessage = obj({
+  id: str,
+  session_id: str,
+  role: { type: "string", enum: ["user", "assistant"] },
+  content: str,
+  thinking: str,
+  tool_events: arr(ref("WorkspaceToolEvent")),
+  attachments: arr(ref("WorkspaceAttachment")),
+  usage: { type: "object" },
+  cost_usd: num,
+  duration_ms: int,
+  status: { type: "string", enum: ["streaming", "done", "aborted", "error", "timeout", "interrupted"] },
+  created_at: int,
+});
+schemas.WorkspaceSessionsResponse = obj({ ok: { const: true }, sessions: arr(ref("WorkspaceSession")) });
+schemas.WorkspaceSessionCreateRequest = obj({ title: str, project: str, model: str }, { optional: ["title", "project", "model"], additional: true });
+schemas.WorkspaceSessionUpdateRequest = obj({ title: str, model: str }, { optional: ["title", "model"], additional: true });
+schemas.WorkspaceSessionResponse = obj({ ok: { const: true }, session: ref("WorkspaceSession") });
+schemas.WorkspaceSessionDetailResponse = obj({ ok: { const: true }, session: ref("WorkspaceSession"), messages: arr(ref("WorkspaceMessage")) });
+schemas.WorkspaceSessionDeleteResponse = obj({ ok: { const: true }, deleted: str });
+schemas.WorkspaceUploadRequest = obj({ sessionId: str, filename: str, mimeType: str, dataBase64: str }, { optional: ["mimeType"], additional: true });
+schemas.WorkspaceUploadResponse = obj({ ok: { const: true }, attachment: ref("WorkspaceAttachment") });
+schemas.WorkspaceChatRequest = obj(
+  { sessionId: str, message: str, model: str, permissionMode: str, attachments: arr(ref("WorkspaceAttachment")) },
+  { optional: ["message", "model", "permissionMode", "attachments"], additional: true },
+);
+schemas.WorkspaceBusyError = obj({ ok: { const: false }, error: str, message: str }, { optional: ["message"] });
+schemas.WorkspaceAbortRequest = obj({ sessionId: str }, { optional: ["sessionId"], additional: true });
+schemas.WorkspaceAbortResponse = obj({ ok: { const: true }, aborted: bool, activeSessionId: str });
 
 const spec = {
   openapi: "3.1.0",
@@ -1035,7 +1407,7 @@ const spec = {
     license: { name: "Proprietary" },
   },
   servers: [{ url: "/" }],
-  tags: ["meta", "auth", "ingest", "dashboard", "quotas", "export", "admin", "observability", "ui"].map((name) => ({ name })),
+  tags: ["meta", "auth", "ingest", "dashboard", "quotas", "export", "admin", "observability", "ui", "workspace"].map((name) => ({ name })),
   security: DASH,
   paths,
   components: {
@@ -1043,7 +1415,7 @@ const spec = {
       bearerAuth: {
         type: "http",
         scheme: "bearer",
-        description: "INGEST_TOKEN / DASHBOARD_TOKEN (legacy, role admin unless INGEST_TOKEN_ROLE=ingest; constant-time compared) or a role-scoped `cuh_<id>_<secret>` API token (read | ingest | admin).",
+        description: "INGEST_TOKEN (defaults to role `ingest` when DASHBOARD_TOKEN or WORKSPACE_TOKEN is set separately), WORKSPACE_TOKEN (role `workspace`), DASHBOARD_TOKEN (role `admin`), or a role-scoped `cuh_<id>_<secret>` API token (read | ingest | workspace | admin).",
       },
       usageToken: { type: "apiKey", in: "header", name: "X-Usage-Token" },
       sessionCookie: { type: "apiKey", in: "cookie", name: "cuh_session", description: "HMAC-signed session from /api/auth/login (dashboard routes only). Sessions opened with an API token carry its role and end when it is revoked or expires." },
