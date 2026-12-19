@@ -83,7 +83,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ steps.owner.outputs.value }}/orca-claude-node
+          images: |
+            ghcr.io/${{ steps.owner.outputs.value }}/starcabin-node
+            ghcr.io/${{ steps.owner.outputs.value }}/orca-claude-node
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
@@ -131,7 +133,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ steps.owner.outputs.value }}/orca-usage-hub
+          images: |
+            ghcr.io/${{ steps.owner.outputs.value }}/starcabin-usage-hub
+            ghcr.io/${{ steps.owner.outputs.value }}/orca-usage-hub
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}

@@ -182,6 +182,6 @@ orca-claude run --stream "Reply only OK"
 ## 相关文档
 
 - **[../AGENT_INSTALL.md](../AGENT_INSTALL.md)** — AI Agent 一键自安装协议
-- **[ANTI-BAN.md](ANTI-BAN.md)** — 账号隔离、Kill-Switch、DoH 与防封红线清单
+- **[ANTI-BAN.md](ANTI-BAN.md)** — 独立工作站隔离、Kill-Switch、加密 DoH DNS 与最小权限规范
 - **[QUICKSTART.md](QUICKSTART.md)** — 小白从零搭建指南（免 Docker 单账号 + Docker 多账号）
 - **[DELIVERY.md](DELIVERY.md)** — 批量交钥匙交付 SOP

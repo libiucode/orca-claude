@@ -259,7 +259,7 @@ class TestV24CapabilitiesAndProtocol(unittest.TestCase):
             self.assertIn(needle, signin_md, msg="Missing checklist item in docs/SIGNIN_CHECKLIST.md: " + needle)
 
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("https://raw.githubusercontent.com/libiucode/orca-claude/main/AGENT_INSTALL.md", readme)
+        self.assertIn("https://raw.githubusercontent.com/libiucode/starcabin/main/AGENT_INSTALL.md", readme)
         self.assertIn("orca-claude capabilities --json", readme)
         self.assertIn("docs/SIGNIN_CHECKLIST.md", readme)
         self.assertIn("AGENT_INSTALL.md", readme)

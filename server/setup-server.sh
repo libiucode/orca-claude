@@ -30,7 +30,7 @@ RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
 PREFLIGHT_PROXY_URL="${PREFLIGHT_PROXY_URL:-}"
 ENABLE_BBR="${ENABLE_BBR:-0}"
 ENABLE_SSHD_TUNING="${ENABLE_SSHD_TUNING:-0}"
-ORCA_NODE_IMAGE="${ORCA_NODE_IMAGE:-ghcr.io/libiucode/orca-claude-node:latest}"
+ORCA_NODE_IMAGE="${ORCA_NODE_IMAGE:-ghcr.io/libiucode/starcabin-node:latest}"
 ORIG_ARGS=("$@")
 
 usage() {

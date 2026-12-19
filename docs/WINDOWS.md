@@ -65,8 +65,8 @@ wsl --install -d Ubuntu-24.04
 
 ```bash
 sudo apt update && sudo apt install -y openssh-client git python3
-git clone https://github.com/libiucode/orca-claude.git ~/orca-claude
-cd ~/orca-claude
+git clone https://github.com/libiucode/starcabin.git ~/starcabin
+cd ~/starcabin
 bash client/windows/install-wsl.sh
 ```
 
@@ -93,8 +93,8 @@ orca-claude status
 ### 第 2 步：克隆仓库并运行交互安装脚本
 
 ```powershell
-git clone https://github.com/libiucode/orca-claude.git $HOME\orca-claude
-cd $HOME\orca-claude
+git clone https://github.com/libiucode/starcabin.git $HOME\starcabin
+cd $HOME\starcabin
 powershell -ExecutionPolicy Bypass -File .\client\windows\install-windows.ps1
 ```
 

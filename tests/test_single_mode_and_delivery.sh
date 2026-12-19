@@ -286,7 +286,7 @@ except ModuleNotFoundError:
     # Fallback indentation/colon hygiene check if PyYAML is not installed
     for ln, line in enumerate(txt.splitlines(), 1):
         assert '\t' not in line, f'tab indentation at line {ln}'
-for needle in ('ghcr.io', 'GITHUB_TOKEN', 'linux/amd64', 'orca-claude-node', 'orca-usage-hub', 'workflow_dispatch', 'server/**', 'usage-hub/**', 'test-gate', 'bash tests/run-all.sh', 'bash scripts/secret-scan.sh', 'needs: [test-gate]'):
+for needle in ('ghcr.io', 'GITHUB_TOKEN', 'linux/amd64', 'starcabin-node', 'starcabin-usage-hub', 'orca-claude-node', 'orca-usage-hub', 'workflow_dispatch', 'server/**', 'usage-hub/**', 'test-gate', 'bash tests/run-all.sh', 'bash scripts/secret-scan.sh', 'needs: [test-gate]'):
     assert needle in txt, f'missing {needle} in publish-images.yml'
 PY"
 

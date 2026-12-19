@@ -23,8 +23,8 @@
 SSH 登录你的 Linux VPS（`root` 身份）：
 
 ```bash
-git clone https://github.com/libiucode/orca-claude.git
-cd orca-claude
+git clone https://github.com/libiucode/starcabin.git
+cd starcabin
 
 # 先上传 orca-server-linux-x64.tar.gz 到 /opt/orca-fleet/cache/
 mkdir -p /opt/orca-fleet/cache
@@ -108,8 +108,8 @@ orca-claude work . "阅读 README 并补充环境变量说明表格"
 ### B.2 初始化多账号隔离服务端
 
 ```bash
-git clone https://github.com/libiucode/orca-claude.git
-cd orca-claude
+git clone https://github.com/libiucode/starcabin.git
+cd starcabin
 sudo bash server/setup-server.sh --mode docker-fleet
 ```
 
@@ -118,9 +118,9 @@ sudo bash server/setup-server.sh --mode docker-fleet
 将 `orca-server-linux-x64.tar.gz` 放到 `/opt/orca-fleet/cache/`：
 
 ```bash
-# 方式 1（推荐）：直接拉取 GHCR 预构建基础镜像（零现场编译）
-docker pull ghcr.io/libiucode/orca-claude-node:latest
-docker tag ghcr.io/libiucode/orca-claude-node:latest orca-claude-node:v2
+# 方式 1（推荐）：直接拉取 GHCR 预构建基础镜像（零现场编译；兼容旧标签 ghcr.io/libiucode/orca-claude-node:latest）
+docker pull ghcr.io/libiucode/starcabin-node:latest
+docker tag ghcr.io/libiucode/starcabin-node:latest orca-claude-node:v2
 
 # 方式 2：在 VPS 现场构建镜像
 cd /opt/orca-fleet && docker build -t orca-claude-node:v2 .

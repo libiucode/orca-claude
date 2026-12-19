@@ -28,8 +28,8 @@ flowchart LR
 在目标 Linux VPS（Ubuntu 22.04/24.04 或 Debian 11/12）上，使用声明式清单 `server/stack.env` 完成非交互开服：
 
 ```bash
-git clone https://github.com/libiucode/orca-claude.git
-cd orca-claude
+git clone https://github.com/libiucode/starcabin.git
+cd starcabin
 
 cp server/stack.example.env server/stack.env
 chmod 600 server/stack.env
