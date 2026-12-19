@@ -1,5 +1,7 @@
 <div align="center">
 
+<p><img src="docs/assets/starcabin-logo.jpg" width="96" alt="StarCabin Logo" /></p>
+
 # StarCabin · 星舱
 
 **开箱即用的独立隔离远端 AI 编程工作站**
