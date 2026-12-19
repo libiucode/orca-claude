@@ -198,7 +198,6 @@ bash scripts/secret-scan.sh
 
 - **QQ 交流群**：`1109051183`
 - **星舱商城**：[https://tongjiai.icu/](https://tongjiai.icu/)
-- **微信联系**：`ihatetheworld408`
 
 ---
 
