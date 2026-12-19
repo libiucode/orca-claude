@@ -36,28 +36,39 @@ $Records = @()
 
 foreach ($Port in $script:OrcaFleetPorts) {
     $LogPath = Join-Path $LogDir "tunnel-$Port.log"
-    $WatchdogCode = @"
-`$ErrorActionPreference = 'Continue'
-while (`$true) {
-    `$ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -Path '$LogPath' -Value "[`$ts] starting ssh tunnel 127.0.0.1:$Port"
-    & '$SshExe' -N -T `
-        -o BatchMode=yes `
-        -o ExitOnForwardFailure=yes `
-        -o ConnectTimeout=10 `
-        -o ServerAliveInterval=15 `
-        -o ServerAliveCountMax=3 `
-        -o TCPKeepAlive=yes `
-        -o 'IPQoS=af21 af21' `
-        -o Compression=no `
-        -o StrictHostKeyChecking=yes `
-        -o 'UserKnownHostsFile=$($script:OrcaFleetKnownHosts)' `
-        -i '$($script:OrcaFleetSshKey)' `
-        -L "127.0.0.1:${Port}:127.0.0.1:${Port}" `
-        '$($script:OrcaFleetHost)' *>> '$LogPath'
+    if ([int]$Port -lt 1 -or [int]$Port -gt 65535) { throw "Invalid tunnel port" }
+    # Keep user paths (including spaces and quotes) as data in the child process.
+    $Parameters = @{
+        Ssh = $SshExe
+        Log = $LogPath
+        Port = [int]$Port
+        Target = $script:OrcaFleetHost
+        Key = $script:OrcaFleetSshKey
+        Known = $script:OrcaFleetKnownHosts
+    } | ConvertTo-Json -Compress
+    $Payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Parameters))
+    $WatchdogCode = @'
+$ErrorActionPreference = 'Continue'
+$settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PAYLOAD__')) | ConvertFrom-Json
+$exe = $settings.Ssh
+$log = $settings.Log
+$port = $settings.Port
+$forward = "127.0.0.1:$($port):127.0.0.1:$port"
+$sshArguments = @(
+    '-N','-T','-F','none','-o','IdentitiesOnly=yes','-o','ForwardAgent=no',
+    '-o','BatchMode=yes','-o','ExitOnForwardFailure=yes','-o','ConnectTimeout=10',
+    '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','TCPKeepAlive=yes',
+    '-o','IPQoS=af21 af21','-o','Compression=no','-o','StrictHostKeyChecking=yes',
+    '-o',('UserKnownHostsFile="' + $settings.Known.Replace('\','/') + '"'),
+    '-i',$settings.Key,'-L',$forward,$settings.Target
+)
+while ($true) {
+    Add-Content -LiteralPath $log -Value "[$(Get-Date -Format s)] starting SSH on 127.0.0.1:$port"
+    & $exe @sshArguments *>> $log
     Start-Sleep -Seconds 3
 }
-"@
+'@
+    $WatchdogCode = $WatchdogCode.Replace('__PAYLOAD__', $Payload)
     $Encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($WatchdogCode))
     $Proc = Start-Process -FilePath "powershell.exe" `
         -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", $Encoded) `

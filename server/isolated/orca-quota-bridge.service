@@ -1,0 +1,26 @@
+[Unit]
+Description=Orca numeric quota bridge
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=orcameter
+Group=orcameter
+WorkingDirectory=/opt/orca-fleet/isolation-v29/meter
+EnvironmentFile=/opt/orca-fleet/isolation-v29/meter.env
+Environment=FLEET_SUMMARY_EXPORT=1
+Environment=FLEET_BRIDGE_SOCK=/opt/orca-fleet/isolation-v29/hub-run/quota-refresh.sock
+Environment=FLEET_BRIDGE_TTL_MS=15000
+Environment=FLEET_EXEC_TIMEOUT_MS=16000
+# Enable only if the independent reverse tunnel and matching refresh client exist.
+# Environment=LOCAL_QUOTA_FORWARD_URL=http://127.0.0.1:18791/refresh
+ExecStart=/opt/orca-fleet/isolation-v29/meter/node /opt/orca-fleet/isolation-v29/meter/scripts/fleet-quota-bridge.mjs
+UMask=0077
+PrivateTmp=true
+LimitCORE=0
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

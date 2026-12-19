@@ -62,11 +62,29 @@ $script:OrcaCliCommand      = "orca"
 . $BundleConfig
 
 if (-not [string]::IsNullOrWhiteSpace($Mode)) {
-    $script:OrcaFleetMode = $Mode
+    if ($Mode -ne $script:OrcaFleetMode) { throw "Bundle mode mismatch" }
 }
 if ([string]::IsNullOrWhiteSpace($script:OrcaFleetHost)) {
     Write-Error "config.ps1 中未配置 OrcaFleetHost。"
     exit 1
+}
+
+if ($script:OrcaFleetMode -notin @("docker-fleet","single")) { throw "Unknown bundle mode" }
+if ($script:OrcaFleetMode -eq "docker-fleet") {
+    if ($script:OrcaFleetHost -cnotmatch '^orcatunnel@([a-zA-Z0-9][a-zA-Z0-9.-]*)$') { throw "Tunnel role required" }
+    $target = $script:OrcaFleetHost.Split("@")[1]
+    $opsHost = (Get-Content -Raw -LiteralPath (Join-Path $BundleDir "ops-endpoint")).Trim()
+    if ($opsHost -cne "orcaops@$target") { throw "Invalid operations endpoint" }
+    $opsKey = Join-Path $BundleDir "keys\ops"
+    if ((Get-FileHash $opsKey).Hash -eq (Get-FileHash $BundleKey).Hash) { throw "Separate keys required" }
+    $pinned = Join-Path $BundleDir "known_hosts"
+    & ssh-keygen.exe -F $target -f $pinned | & ssh-keygen.exe -l -f - | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Missing verified host key for this server" }
+    if (Get-Command py.exe -ErrorAction SilentlyContinue) { & py.exe -3 -I -c "import sys; assert sys.version_info >= (3,9)" }
+    else { & python.exe -I -c "import sys; assert sys.version_info >= (3,9)" }
+    if ($LASTEXITCODE -ne 0) { throw "Python 3.9+ required" }
+    if (-not (Get-Command icacls.exe -ErrorAction SilentlyContinue)) { throw "NTFS ACL support required" }
+    $SkipCusage = $true
 }
 
 $WinSrcDir = Join-Path $BundleDir "client\windows"
@@ -103,12 +121,17 @@ foreach ($tool in @("ssh.exe", "git.exe")) {
 # 1. Install private key & lock NTFS ACL via icacls
 Write-Host "[1/6] 安装 SSH 私钥并使用 icacls 加固 NTFS 权限..."
 New-Item -ItemType Directory -Force -Path $ConfigDir, $LogDir, $InstallDir | Out-Null
+if ($script:OrcaFleetMode -eq "docker-fleet") {
+    & icacls.exe $ConfigDir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Cannot protect configuration directory" }
+}
 Copy-Item -Force $BundleKey $KeyDst
 if (Test-Path "$BundleKey.pub") {
     Copy-Item -Force "$BundleKey.pub" "$KeyDst.pub"
 }
 if (Get-Command "icacls.exe" -ErrorAction SilentlyContinue) {
     & icacls.exe $KeyDst /inheritance:r /grant:r "$($env:USERNAME):(R)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Cannot protect tunnel key" }
 }
 
 $BundleKh = Join-Path $BundleDir "known_hosts"
@@ -120,6 +143,7 @@ if (Test-Path $BundleKh) {
         $HasHostKey = $true
     }
 }
+if (-not $HasHostKey -and $script:OrcaFleetMode -eq "docker-fleet") { throw "Host key required" }
 if (-not $HasHostKey) {
     $HostOnly = if ($script:OrcaFleetHost.Contains("@")) { $script:OrcaFleetHost.Split("@")[1] } else { $script:OrcaFleetHost }
     if ((-not $SkipTunnels) -and (Get-Command "ssh-keyscan.exe" -ErrorAction SilentlyContinue)) {
@@ -135,23 +159,44 @@ if (-not $HasHostKey) {
     }
 }
 
+if ($script:OrcaFleetMode -eq "docker-fleet") {
+    $ops = Join-Path $ConfigDir "ops"
+    Copy-Item -Force (Join-Path $BundleDir "keys\ops") $ops
+    & icacls.exe $ops /inheritance:r /grant:r "$($env:USERNAME):(R)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Cannot protect operations key" }
+    $profileJson = @{
+        endpoint = (Get-Content -Raw -LiteralPath (Join-Path $BundleDir "ops-endpoint")).Trim()
+        key = $ops
+        known_hosts = $KnownHosts
+        ports = @($script:OrcaFleetPorts)
+    } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText((Join-Path $ConfigDir "isolated.json"),$profileJson,[System.Text.UTF8Encoding]::new($false))
+    $SkipPair = $true
+}
+
 # 2. Write config.ps1 & install CLI scripts into User PATH
 Write-Host "[2/6] 写入配置 ($ConfigFile) 并安装 orca-claude CLI..."
-$PortsLiteral = ($script:OrcaFleetPorts -join ", ")
-$ConfigContent = @"
-# Installed by install-bundle.ps1
-`$script:OrcaFleetMode = "$($script:OrcaFleetMode)"
-`$script:OrcaFleetHost = "$($script:OrcaFleetHost)"
-`$script:OrcaFleetSshKey = "$KeyDst"
-`$script:OrcaFleetKnownHosts = "$KnownHosts"
-`$script:OrcaFleetRemoteDir = "$($script:OrcaFleetRemoteDir)"
-`$script:OrcaFleetPorts = @($PortsLiteral)
-`$script:OrcaSingleEnvName = "$($script:OrcaSingleEnvName)"
-`$script:OrcaUsageHubPort = "$($script:OrcaUsageHubPort)"
-`$script:OrcaCliCommand = "$($script:OrcaCliCommand)"
-"@
-[System.IO.File]::WriteAllText($ConfigFile, $ConfigContent, [System.Text.UTF8Encoding]::new($false))
+$PortsLiteral = (([int[]]$script:OrcaFleetPorts) -join ", ")
+$Fields = [ordered]@{
+    OrcaFleetMode = $script:OrcaFleetMode
+    OrcaFleetHost = $script:OrcaFleetHost
+    OrcaFleetSshKey = $KeyDst
+    OrcaFleetKnownHosts = $KnownHosts
+    OrcaFleetRemoteDir = $script:OrcaFleetRemoteDir
+    OrcaSingleEnvName = $script:OrcaSingleEnvName
+    OrcaUsageHubPort = $script:OrcaUsageHubPort
+    OrcaCliCommand = $script:OrcaCliCommand
+}
+$ConfigLines = foreach ($entry in $Fields.GetEnumerator()) {
+    '$script:' + $entry.Key + " = '" + ([string]$entry.Value).Replace("'","''") + "'"
+}
+$ConfigLines += '$script:OrcaFleetPorts = @(' + $PortsLiteral + ')'
+$ConfigContent = $ConfigLines -join [Environment]::NewLine
+[System.IO.File]::WriteAllText($ConfigFile, $ConfigContent, [System.Text.UTF8Encoding]::new($true))
 
+foreach ($f in @("fleet_client.py", "fleet_snapshot.py")) {
+    Copy-Item -Force (Join-Path (Split-Path -Parent $WinSrcDir) $f) (Join-Path $InstallDir $f)
+}
 foreach ($f in @("orca-claude.ps1", "orca-claude.cmd", "Start-Tunnels.ps1", "Stop-Tunnels.ps1")) {
     $src = Join-Path $WinSrcDir $f
     if (Test-Path $src) {
@@ -179,7 +224,7 @@ if ($SkipTunnels) {
     $TaskName = "OrcaClaudeFleetTunnels"
     $StartScript = Join-Path $InstallDir "Start-Tunnels.ps1"
     try {
-        $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartScript`""
+        $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartScript`" -ConfigPath `"$ConfigFile`""
         $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0)
         Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
@@ -264,9 +309,9 @@ if ($SkipDoctor) {
 
 Write-Host ""
 Write-Host "=== Windows 安装流程结束 ===" -ForegroundColor Cyan
-Write-Host "重要提示：请由使用者本人在自己的远端实例上完成一次 Claude 登录（或配置个人 API Key）：" -ForegroundColor Yellow
+Write-Host "账号授权请由本人完成，详见 docs/SIGNIN_CHECKLIST.md。"
 if ($script:OrcaFleetMode -eq "single") {
     Write-Host "  ssh $($script:OrcaFleetHost) `"su - coder -c 'claude auth login'`""
 } else {
-    Write-Host "  ssh $($script:OrcaFleetHost) `"docker exec -it -u coder orca-claude-1 bash -lc 'claude auth login'`""
+    Write-Host "  托管节点由管理员单独配置，日常设备无宿主机登录权限。"
 }

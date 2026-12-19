@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/orca-claude/config.env
-ExecStart=/usr/bin/ssh -N -T \
+ExecStart=/usr/bin/ssh -N -T -F none -o IdentitiesOnly=yes -o ForwardAgent=no \
   -o BatchMode=yes \
   -o ExitOnForwardFailure=yes \
   -o ConnectTimeout=10 \

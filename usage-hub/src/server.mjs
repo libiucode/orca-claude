@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { collectSummaries } from "./isolated-summary.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -133,10 +134,30 @@ function parseJsonObjectText(raw, resolve, reject) {
   resolve(parsed);
 }
 
+// A short drain window lets the client finish a bounded upload before
+// Connection: close. Otherwise a TCP reset can hide the 413 on a busy host.
+const rejectingUploads = new WeakSet();
+function rejectDeclaredUpload(req, declared, fail) {
+  if (req.socket) rejectingUploads.add(req.socket);
+  const finish = () => {
+    clearTimeout(timer);
+    req.off("end", finish);
+    req.off("aborted", finish);
+    req.off("error", finish);
+    fail(413, "Payload too large");
+  };
+  const timer = setTimeout(finish, 125);
+  if (declared > 2 * 1024 * 1024 || req.readableEnded) return finish();
+  req.once("end", finish);
+  req.once("aborted", finish);
+  req.once("error", finish);
+  req.resume();
+}
+
 /**
  * Read a bounded JSON object body. Supports `Content-Encoding: gzip` (streaming gunzip) with
  * independent `maxBytes` (wire) and `maxDecompressedBytes` (inflated) limits so gzip bombs
- * return 413 cleanly. Oversized Content-Length returns 413 up-front, corrupt gzip returns 400,
+ * return 413 cleanly. Oversized Content-Length returns 413 without parsing, corrupt gzip returns 400,
  * unsupported Content-Encoding returns 415, and non-object JSON returns 400 (never 500).
  */
 export function readJsonBody(req, maxBytes = 4 * 1024 * 1024, { maxDecompressedBytes = maxBytes } = {}) {
@@ -157,7 +178,7 @@ export function readJsonBody(req, maxBytes = 4 * 1024 * 1024, { maxDecompressedB
 
     const declared = Number(req.headers["content-length"]);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      fail(413, "Payload too large");
+      rejectDeclaredUpload(req, declared, fail);
       return;
     }
 
@@ -370,8 +391,9 @@ export function createUsageHubServer(opts = {}) {
   const sessionSecret =
     String(opts.sessionSecret ?? process.env.SESSION_SECRET ?? "").trim() ||
     crypto.createHash("sha256").update(`session:${dashboardToken}:${ingestToken}`).digest("hex");
-  const fleetInstancesDir = opts.fleetInstancesDir ?? process.env.FLEET_INSTANCES_DIR ?? "";
-  const fleetStateDir = opts.fleetStateDir ?? process.env.FLEET_STATE_DIR ?? "";
+  const summaryDir = opts.summaryDir ?? process.env.FLEET_SUMMARY_DIR ?? "";
+  const fleetInstancesDir = summaryDir ? "" : opts.fleetInstancesDir ?? process.env.FLEET_INSTANCES_DIR ?? "";
+  const fleetStateDir = summaryDir ? "" : opts.fleetStateDir ?? process.env.FLEET_STATE_DIR ?? "";
   const scanIntervalMs = Number(opts.scanIntervalMs ?? process.env.FLEET_SCAN_INTERVAL_MS ?? 60000);
   // US fleet nodes that are always listed (placeholders until their first quota report).
   const rawExpected = String(opts.fleetExpectedNodes ?? process.env.FLEET_EXPECTED_NODES ?? (fleetInstancesDir ? "5" : "0")).trim();
@@ -391,12 +413,23 @@ export function createUsageHubServer(opts = {}) {
     throw new Error("INGEST_TOKEN env var is required (at least 16 chars)");
   }
 
+  if (summaryDir && (dashboardToken.length < 16 || safeEqual(dashboardToken, ingestToken))) {
+    throw new Error("isolated dashboard requires distinct management credentials");
+  }
+  function reservedFleet(...rows) {
+    return summaryDir && rows.some(r => r && (
+      [r.source,r.source_type,r.sourceType].some(k=>String(k || "").toLowerCase()==="us_fleet") ||
+      /^us_fleet:/i.test(String(r.quota_key || "")) ||
+      [r.device_id,r.deviceId,r.node_name,r.account_id,r.device_name].some(k=>/^(us-)?claude-\d+$/i.test(String(k || "")))
+    ));
+  }
+
   const dbBusyTimeoutMs = Number(opts.dbBusyTimeoutMs ?? process.env.DB_BUSY_TIMEOUT_MS ?? 5000);
   const store = openUsageDb(dbPath, { busyTimeoutMs: dbBusyTimeoutMs });
 
   // ---------------- RBAC tokens + append-only audit log ----------------
   // Legacy INGEST_TOKEN / DASHBOARD_TOKEN keep full (admin) power unless INGEST_TOKEN_ROLE=ingest.
-  const legacyIngestRole = String(opts.ingestTokenRole ?? process.env.INGEST_TOKEN_ROLE ?? "admin").trim().toLowerCase();
+  const legacyIngestRole = summaryDir ? "ingest" : String(opts.ingestTokenRole ?? process.env.INGEST_TOKEN_ROLE ?? "admin").trim().toLowerCase();
   if (!["admin", "ingest"].includes(legacyIngestRole)) throw new Error("INGEST_TOKEN_ROLE must be admin or ingest");
   const tokens = createTokenStore(store.db);
   const audit = createAuditLog(store.db, {
@@ -674,14 +707,14 @@ export function createUsageHubServer(opts = {}) {
 
   let lastFleetReport = null;
   function runFleetSync(fullRescan = false) {
-    if (!fleetInstancesDir) return { skipped: true };
+    if (!fleetInstancesDir && !summaryDir) return { skipped: true };
     try {
       lastFleetReport = {
-        ...collectUsFleet(store, {
+        ...(summaryDir ? collectSummaries(store, summaryDir, expectedFleetNodes) : collectUsFleet(store, {
           instancesDir: fleetInstancesDir,
           stateDir: fleetStateDir,
           fullRescan,
-        }),
+        })),
         ran_at: Date.now(),
       };
       return lastFleetReport;
@@ -909,7 +942,7 @@ export function createUsageHubServer(opts = {}) {
       if (!refreshSources.some((x) => x.kind === "local")) {
         sources.push({ id: "local", kind: "local", transport: "", target: "", ok: false, status: "not_configured", accounts: null, error: "", ms: 0 });
       }
-      const rescan = fleetInstancesDir ? runFleetSync(false) : rescanFleetQuotas();
+      const rescan = (summaryDir || fleetInstancesDir) ? runFleetSync(false) : rescanFleetQuotas();
       const refreshedAt = Date.now();
       const partial = sources.some((x) => !x.ok);
       const result = { refreshedAt, partial, sources, rescan: rescan && rescan.error ? { error: redactSecrets(rescan.error, 200) } : { ok: true } };
@@ -927,7 +960,7 @@ export function createUsageHubServer(opts = {}) {
   // Initial host fleet scan + periodic timer
   runFleetSync(false);
   let scanTimer = null;
-  if (fleetInstancesDir && scanIntervalMs > 0) {
+  if ((summaryDir || fleetInstancesDir) && scanIntervalMs > 0) {
     scanTimer = setInterval(() => runFleetSync(false), scanIntervalMs);
     scanTimer.unref();
   }
@@ -941,6 +974,8 @@ export function createUsageHubServer(opts = {}) {
     connectionsCheckingInterval: Number(opts.connectionsCheckingIntervalMs ?? 2000),
     maxHeaderSize: 16 * 1024,
   }, (req, res) => {
+    // No side effects from a pipelined request queued behind a rejected upload.
+    if (rejectingUploads.has(req.socket)) return;
     // Instrumentation: one observation per request when the socket side is done (aborted
     // requests included), labelled by route template only.
     const t0 = process.hrtime.bigint();
@@ -1136,6 +1171,7 @@ export function createUsageHubServer(opts = {}) {
           if (ev) sanitized.push(ev);
           else skipped += 1;
         }
+        if (reservedFleet(deviceMeta, ...rawEvents, ...sanitized)) throw Object.assign(httpError(403,"reserved_fleet"), {principal});
         // Scoped ingest tokens: the whole batch is rejected if any event leaves the scope.
         if (principal.scopes?.devices) {
           const devs = new Set(sanitized.map((e) => e.device_id));
@@ -1187,6 +1223,7 @@ export function createUsageHubServer(opts = {}) {
           if (q) clean.push(q);
           else skipped += 1;
         }
+        if (reservedFleet(defaults, dev, ...raw, ...clean)) throw Object.assign(httpError(403,"reserved_fleet"), {principal});
         if ((principal.scopes?.devices && !principal.scopes.devices.has(deviceId)) || (principal.scopes?.providers && !clean.every((q) => principal.scopes.providers.has(q.provider)))) {
           throw Object.assign(httpError(403, "scope_violation"), { principal });
         }
@@ -1390,7 +1427,7 @@ export function createUsageHubServer(opts = {}) {
             publicBase,
             installCommand: `curl -fsSL ${publicBase}/install.sh | bash -s -- --url ${publicBase} --token <YOUR_INGEST_TOKEN> --device "$(hostname -s)"`,
             installCommandWindows: `$env:USAGE_HUB_TOKEN='<YOUR_INGEST_TOKEN>'; irm ${publicBase}/install.ps1 -OutFile $env:TEMP\\cusage-install.ps1; powershell -ExecutionPolicy Bypass -File $env:TEMP\\cusage-install.ps1 -Url ${publicBase}`,
-            tokenHint: `${ingestToken.slice(0, 6)}...${ingestToken.slice(-4)}`,
+            tokenHint: summaryDir ? "restricted" : `${ingestToken.slice(0, 6)}...${ingestToken.slice(-4)}`,
           });
         }
 

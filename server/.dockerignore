@@ -1,9 +1,13 @@
-# Exclude live state, credentials, container homes, and backups from Docker build context
-backups/
-git-relay/
-instances/
-mihomo/
-secrets/
-state/
-*.log
-__pycache__/
+# Allowlist the only files read by the provisioned base Dockerfile.
+*
+!Dockerfile
+!entrypoint.sh
+!cache/
+cache/*
+!cache/.gitkeep
+!cache/orca-server-linux-x64.tar.gz
+!bin/
+bin/*
+!bin/egress-probe.sh
+!bin/orca-supervisor.py
+!bin/local-doh-dns.py

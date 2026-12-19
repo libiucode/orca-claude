@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Offline tests for the Node-3 fleet-run.py / handoff-wip.sh proposal.
+Offline stream, signal and legacy entrypoint regression tests.
 
 Nothing here talks to real docker, a real container or the real Claude CLI:
   * tests/fakebin/docker  runs `docker exec` locally with path remapping into a temp dir
   * tests/fakebin/claude  replays scripted stream-json scenarios
   * tests/fakebin/fleet-pick.sh / fleet-cooldown.sh record their calls
-Run:  python3 -m unittest discover -s proposals/node3-runtime-streaming/tests -v
+Run with python3 -m unittest tests.test_fleet_run -v
 """
 import importlib.util
 import io
@@ -25,26 +25,6 @@ PROP = HERE.parent
 FAKEBIN = HERE / "fakebin"
 ENGINE = PROP / "server" / "bin" / "fleet-run.py"
 HANDOFF = PROP / "server" / "bin" / "handoff-wip.sh"
-
-LEGACY_SUCCESS_KEYS = {
-    "ok", "run_id", "final_env", "final_email", "model", "repo", "cwd", "handoff_branch",
-    "relay_sync", "failovers", "attempts", "quota_after", "result", "duration_sec",
-}
-LEGACY_ATTEMPT_KEYS = {
-    "attempt", "instance", "env_name", "email", "model", "cwd", "duration_sec", "num_turns",
-    "cost_usd", "status", "detail", "tools_used", "partial_text", "cooldown_until_iso",
-}
-LEGACY_HANDOFF_KEYS = {
-    "ok", "from_env", "to_env", "repo", "orig_branch", "base_sha", "wip_branch", "wip_sha",
-    "captured_uncommitted", "source_cooldown_min", "handoff_brief_in_container",
-    "target_checked_out", "target_repo_path",
-}
-
-
-def git(*args, cwd=None):
-    return subprocess.run(["git"] + list(args), cwd=cwd, check=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True).stdout.strip()
-
 
 class Sandbox:
     """Temp fleet layout: state/, bin/, relay/ (host + 'container' /git-relay), ws/ (container workspaces)."""
@@ -77,21 +57,6 @@ class Sandbox:
     def log(self, name):
         p = self.logs / name
         return p.read_text().splitlines() if p.exists() else []
-
-    def make_repo(self, name="demo"):
-        """bare relay with fleet/latest + a container working clone."""
-        bare = self.relay / "{}.git".format(name)
-        git("init", "-q", "--bare", str(bare))
-        seed = self.root / "seed"
-        git("init", "-q", str(seed))
-        (seed / "a.txt").write_text("one\n")
-        git("add", "-A", cwd=seed)
-        git("commit", "-qm", "init", cwd=seed)
-        git("push", "-q", str(bare), "HEAD:refs/heads/fleet/latest", "HEAD:refs/heads/main", cwd=seed)
-        work = self.ws / name
-        git("clone", "-q", str(bare), str(work))
-        git("checkout", "-q", "-B", "fleet-work", "origin/fleet/latest", cwd=work)
-        return bare, work, seed
 
     def cleanup(self):
         shutil.rmtree(str(self.root), ignore_errors=True)
@@ -198,14 +163,37 @@ class TestStreamState(EnvMixin, unittest.TestCase):
         self.assertEqual(self.aborts[0][0], "api_retry_exhausted")
         self.assertIn("overloaded_error", st.synthesized_stderr())
 
-    def test_api_retry_disabled_and_auth_ignored(self):
+    def test_api_retry_disabled_still_stops_on_auth(self):
         st = self.mk(retry_abort_after=0)
         for _ in range(8):
             st.feed(json.dumps({"type": "system", "subtype": "api_retry", "error_status": 529}))
         self.assertFalse(self.aborts)
         st2 = self.mk(retry_abort_after=1)
         st2.feed(json.dumps({"type": "system", "subtype": "api_retry", "error_status": 401}))
-        self.assertFalse(self.aborts)
+        self.assertEqual(st2.abort_reason,"auth_or_ban")
+        self.assertEqual(len(self.aborts),1)
+
+    def test_auth_signals_without_final_message(self):
+        for event, reason in [
+            ({"type":"system","subtype":"api_retry","error_status":403},"auth_or_ban"),
+            ({"type":"assistant","error":"authentication_failed","message":{}},"auth_or_ban"),
+            ({"type":"assistant","error":"billing_error","message":{}},"billing_exhausted"),
+        ]:
+            state=self.mk(retry_abort_after=0)
+            state.feed(json.dumps(event))
+            self.assertEqual(state.abort_reason,reason)
+
+    def test_stream_redacts_across_chunks(self):
+        for fmt in ("text","ndjson"):
+            buf=io.StringIO()
+            progress=self.m.Progress(stream=True,fmt=fmt,out=buf)
+            progress.text('demo {"access_token":"fake-')
+            progress.text('sensitive-value"}')
+            self.assertEqual(buf.getvalue(),"")
+            progress.end_text()
+            self.assertNotIn("sensitive",buf.getvalue())
+            self.assertIn("<REDACTED>",buf.getvalue())
+            self.assertIn("demo",buf.getvalue())
 
     def test_synthetic_limit_message_aborts(self):
         st = self.mk()
@@ -236,7 +224,7 @@ class TestClassifyFastAbort(EnvMixin, unittest.TestCase):
         now = int(time.time())
         v = self.m.classify_outcome(-9, None, None, "overloaded_error (api_retry status 529 x4) network error", False, "UTC", now)
         self.assertEqual(v["status"], "overloaded_transient")
-        self.assertTrue(v["failover"])
+        self.assertFalse(v["failover"])
 
     def test_api_retry_429_classifies_rate_limit(self):
         now = int(time.time())
@@ -258,80 +246,6 @@ class TestClassifyFastAbort(EnvMixin, unittest.TestCase):
 
 # ---------------------------------------------------------------------------
 # 3. Git fast path (real git, fake docker)
-# ---------------------------------------------------------------------------
-class TestGitFastPath(EnvMixin, unittest.TestCase):
-    def test_up_to_date_clean_is_single_exec_and_no_writes(self):
-        bare, work, _ = self.sb.make_repo()
-        reflog_before = git("reflog", "-n", "50", cwd=work)
-        ok, path, msg = self.m.ensure_repo_on_instance("claude-1", "demo", "")
-        self.assertTrue(ok)
-        self.assertEqual(path, "/home/coder/workspaces/demo")
-        self.assertTrue(msg.startswith("UP_TO_DATE:"), msg)
-        self.assertEqual(len(self.sb.log("docker-calls.log")), 1)          # was 3 execs before
-        self.assertEqual(git("reflog", "-n", "50", cwd=work), reflog_before)  # no checkout/fetch happened
-        self.assertNotIn("relay", git("remote", cwd=work))                   # no remote rewrite on fast path
-
-    def test_up_to_date_dirty_keeps_edits(self):
-        _, work, _ = self.sb.make_repo()
-        (work / "a.txt").write_text("edited\n")
-        ok, _, msg = self.m.ensure_repo_on_instance("claude-1", "demo", "")
-        self.assertTrue(msg.startswith("UP_TO_DATE_DIRTY:"), msg)
-        self.assertEqual((work / "a.txt").read_text(), "edited\n")
-
-    def test_behind_relay_syncs_and_backs_up_dirty(self):
-        bare, work, seed = self.sb.make_repo()
-        (seed / "b.txt").write_text("two\n")
-        git("add", "-A", cwd=seed)
-        git("commit", "-qm", "second", cwd=seed)
-        git("push", "-q", str(bare), "HEAD:refs/heads/fleet/latest", cwd=seed)
-        (work / "a.txt").write_text("local-dirty\n")
-        ok, _, msg = self.m.ensure_repo_on_instance("claude-1", "demo", "")
-        self.assertTrue(msg.startswith("SYNCED:"), msg)
-        self.assertEqual(git("rev-parse", "HEAD", cwd=work), git("rev-parse", "HEAD", cwd=seed))
-        self.assertEqual(git("rev-parse", "--abbrev-ref", "HEAD", cwd=work), "fleet-work")
-        backups = git("branch", "--list", "backup/pre-sync-*", cwd=work)
-        self.assertTrue(backups.strip(), "dirty edits must be preserved on a backup branch")
-        self.assertEqual(len(self.sb.log("docker-calls.log")), 1)
-
-    def test_missing_repo_falls_through_to_clone(self):
-        self.sb.make_repo("other")
-        shutil.rmtree(str(self.sb.ws / "other"))
-        ok, _, msg = self.m.ensure_repo_on_instance("claude-1", "other", "")
-        self.assertTrue(ok)
-        self.assertEqual(msg, "cloned_from_relay")
-        self.assertTrue((self.sb.ws / "other" / "a.txt").exists())
-
-    def test_not_git_and_no_relay(self):
-        (self.sb.ws / "plain").mkdir()
-        self.assertEqual(self.m.ensure_repo_on_instance("claude-1", "plain", "")[2], "already_present")
-        self.assertEqual(self.m.parse_prep_output("STATE:PRESENT\nSTATE:NO_RELAY\n"), (True, "STATE:NO_RELAY"))
-        self.assertEqual(self.m.parse_prep_output(""), (None, ""))
-        self.assertEqual(self.m.parse_prep_output("STATE:MISSING\n"), (False, "STATE:MISSING"))
-
-    def test_post_sync_single_exec_multi_refspec(self):
-        bare, work, _ = self.sb.make_repo()
-        (work / "new.txt").write_text("x\n")
-        info = self.m.sync_repo_to_relay("claude-1", "demo", "/home/coder/workspaces/demo", "run-T-1")
-        self.assertTrue(info["synced"] and info["changed"] and info["auto_committed"])
-        self.assertEqual(set(info), {"synced", "sha", "full_sha", "auto_committed", "changed", "branch", "subject"})
-        self.assertIn("auto-sync from us-claude-1", info["subject"])
-        self.assertEqual(git("--git-dir", str(bare), "rev-parse", "refs/heads/fleet/latest"), info["full_sha"])
-        self.assertEqual(git("--git-dir", str(bare), "rev-parse", "refs/heads/runs/run-T-1"), info["full_sha"])
-        self.assertEqual(len(self.sb.log("docker-calls.log")), 1)
-        meta = json.loads((self.sb.relay / "demo.sync.json").read_text())
-        self.assertEqual(meta["full_sha"], info["full_sha"])
-        # second call: nothing changed -> no push
-        info2 = self.m.sync_repo_to_relay("claude-1", "demo", "/home/coder/workspaces/demo", "run-T-2")
-        self.assertFalse(info2["changed"])
-
-    def test_post_sync_not_git_returns_none(self):
-        (self.sb.relay / "plain.git").mkdir()
-        (self.sb.ws / "plain").mkdir()
-        self.assertIsNone(self.m.sync_repo_to_relay("claude-1", "plain", "/home/coder/workspaces/plain", "r"))
-
-
-# ---------------------------------------------------------------------------
-# 4. run_claude_attempt end-to-end with fake docker + fake claude
 # ---------------------------------------------------------------------------
 class TestAttemptRunner(EnvMixin, unittest.TestCase):
     def attempt(self, scenario, **kw):
@@ -378,7 +292,7 @@ class TestAttemptRunner(EnvMixin, unittest.TestCase):
         self.assertFalse(r["_alive"], "claude process inside the container must be terminated")
         v = self.m.classify_outcome(r["returncode"], r["result_ev"], r["rate_ev"], r["stderr"], r["timed_out"], "UTC", int(time.time()))
         self.assertEqual(v["status"], "rate_limit_5h")
-        self.assertTrue(v["failover"])
+        self.assertFalse(v["failover"])
 
     def test_retry529_fast_abort(self):
         r = self.attempt("retry529")
@@ -417,132 +331,6 @@ class TestAttemptRunner(EnvMixin, unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 5. CLI end-to-end: --json contract, fail-over, pick reuse, ndjson progress
 # ---------------------------------------------------------------------------
-class TestCliEndToEnd(EnvMixin, unittest.TestCase):
-    def run_cli(self, *args, scenario="success"):
-        env = dict(self.sb.env)
-        env["FAKE_CLAUDE_SCENARIO"] = scenario
-        return subprocess.run([sys.executable, str(ENGINE)] + list(args), env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, timeout=60)
-
-    def test_json_contract_and_failover_pick_reuse(self):
-        p = self.run_cli("--prompt", "hi", "--json", "--simulate-rate-limit", "claude-1", "--progress", "ndjson")
-        self.assertEqual(p.returncode, 0, p.stderr)
-        out = json.loads(p.stdout)  # stdout must be pure JSON
-        self.assertTrue(LEGACY_SUCCESS_KEYS.issubset(out), LEGACY_SUCCESS_KEYS - set(out))
-        self.assertTrue(out["ok"])
-        self.assertEqual(out["failovers"], 1)
-        self.assertEqual(out["final_env"], "us-claude-2")
-        self.assertEqual(out["result"], "FINAL-ANSWER")
-        for a in out["attempts"]:
-            self.assertTrue(LEGACY_ATTEMPT_KEYS.issubset(a), LEGACY_ATTEMPT_KEYS - set(a))
-        self.assertEqual(out["attempts"][0]["status"], "rate_limit_5h")
-        # initial pick + concurrent pre-pick during fail-over; the successor is reused (legacy: 3 picks)
-        self.assertEqual(len(self.sb.log("pick-calls.log")), 2)
-        cds = self.sb.log("cooldown-calls.log")
-        self.assertEqual(len(cds), 1)
-        self.assertTrue(cds[0].startswith("set-until claude-1 "))
-        # ndjson progress on stderr: every line parses, includes key stages
-        stages = [json.loads(l)["stage"] for l in p.stderr.splitlines() if l.startswith("{")]
-        for s in ("start", "pick", "lock", "spawn", "cli_init", "first_token", "quota", "claude_done", "failover"):
-            self.assertIn(s, stages)
-        rec = json.loads(next((self.sb.state / "runs").glob("run-*.json")).read_text())
-        self.assertEqual(rec["failovers"], 1)
-
-    def test_text_mode_stdout_is_result_only(self):
-        p = self.run_cli("--prompt", "hi", "--stream")
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout.strip(), "FINAL-ANSWER")
-        self.assertIn("Hello world", p.stderr)
-        self.assertIn("[fleet-run +", p.stderr)
-        self.assertIn("DONE run_id=", p.stderr)
-
-    def test_quiet_suppresses_progress(self):
-        p = self.run_cli("--prompt", "hi", "--quiet")
-        self.assertEqual(p.returncode, 0)
-        self.assertEqual(p.stderr.strip(), "")
-        self.assertEqual(p.stdout.strip(), "FINAL-ANSWER")
-
-    def test_all_exhausted(self):
-        p = self.run_cli("--prompt", "hi", "--json", "--quiet", "--simulate-rate-limit", "claude-1,claude-2,claude-3")
-        self.assertEqual(p.returncode, 0)  # legacy: --json mode exits 0 and reports ok=false
-        out = json.loads(p.stdout)
-        self.assertFalse(out["ok"])
-        self.assertEqual(out["error"], "all_accounts_exhausted")
-        self.assertEqual(out["failovers"], 2)
-        # 1 initial pick + 1 concurrent pre-pick per fail-over; the empty last pre-pick is reused
-        self.assertEqual(len(self.sb.log("pick-calls.log")), 4)
-
-    def test_legacy_flags_still_parse(self):
-        ap = self.m.build_arg_parser()
-        a = ap.parse_args(["--prompt", "x", "--prompt-file", "f", "--prompt-stdin", "--repo", "r", "--git-url", "u",
-                           "--prefer", "claude-1", "--exclude", "a,b", "--model", "m", "--effort", "high",
-                           "--permission-mode", "plan", "--max-attempts", "2", "--timeout-sec", "5", "--json",
-                           "--quiet", "--simulate-rate-limit", "claude-1"])
-        self.assertEqual(a.max_attempts, 2)
-        self.assertFalse(a.stream)
-        self.assertEqual(a.progress, "text")
-
-
-# ---------------------------------------------------------------------------
-# 6. handoff-wip.sh (real git through fake docker)
-# ---------------------------------------------------------------------------
-class TestHandoff(EnvMixin, unittest.TestCase):
-    def test_handoff_snapshot_and_target_checkout(self):
-        bare, work, _ = self.sb.make_repo()
-        (work / "wip.txt").write_text("half done\n")
-        env = dict(self.sb.env)
-        p = subprocess.run([sys.executable, str(HANDOFF), "--from", "claude-1", "--to", "claude-2", "--repo", "demo",
-                            "--cooldown-min", "30", "--no-cooldown-write", "--note", "n", "--json"],
-                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        out = json.loads(p.stdout)
-        self.assertTrue(LEGACY_HANDOFF_KEYS.issubset(out), LEGACY_HANDOFF_KEYS - set(out))
-        self.assertTrue(out["captured_uncommitted"])
-        self.assertEqual(out["source_cooldown_min"], 30)
-        self.assertEqual(self.sb.log("cooldown-calls.log"), [])  # --no-cooldown-write honoured
-        wip = out["wip_branch"]
-        tip = git("--git-dir", str(bare), "rev-parse", "refs/heads/" + wip)
-        self.assertEqual(git("--git-dir", str(bare), "rev-parse", "refs/heads/fleet/latest"), tip)
-        self.assertTrue(out["target_checked_out"])
-        # same fake ws is shared by "both containers", so the target checkout reused local objects (FETCH=0 path)
-        self.assertEqual(git("rev-parse", "HEAD", cwd=work), tip)
-        brief = (self.sb.relay / pathlib.Path(out["handoff_brief_in_container"]).name).read_text()
-        self.assertIn("wip.txt", brief)          # diff stat round-tripped through base64
-        self.assertIn("Recent Commits", brief)
-
-    def test_handoff_writes_cooldown_by_default(self):
-        self.sb.make_repo()
-        p = subprocess.run([sys.executable, str(HANDOFF), "--from", "us-claude-1", "--repo", "demo",
-                            "--cooldown-min", "7", "--json"],
-                           env=self.sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(self.sb.log("cooldown-calls.log"), ["set claude-1 7 handoff_rate_limit"])
-        self.assertEqual(json.loads(p.stdout)["to_env"], "us-claude-2")
-
-    def test_handoff_rejects_path_traversal_and_redacts_note_stdin(self):
-        p = subprocess.run([sys.executable, str(HANDOFF), "--from", "claude-1", "--repo", "../etc", "--json"],
-                           env=self.sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("invalid --repo", p.stderr)
-
-        self.sb.make_repo()
-        fake_key = "sk-" + "ant-api03-test000000"
-        fake_proxy = "http://user:" + "pass@proxy.example.invalid:8080"
-        secret_note = "fail {} Bearer tok_abc123 {} /opt/orca-fleet/state/x".format(fake_proxy, fake_key)
-        p2 = subprocess.run([sys.executable, str(HANDOFF), "--from", "claude-1", "--to", "claude-2", "--repo", "demo",
-                             "--no-cooldown-write", "--note-stdin", "--json"],
-                            input=secret_note, env=self.sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-        self.assertEqual(p2.returncode, 0, p2.stderr)
-        out = json.loads(p2.stdout)
-        brief = (self.sb.relay / pathlib.Path(out["handoff_brief_in_container"]).name).read_text()
-        for bad in ("user:pass", "tok_abc123", fake_key, "/opt/orca-fleet/state/x"):
-            self.assertNotIn(bad, brief)
-        self.assertIn("<REDACTED>", brief)
-
-
-# ---------------------------------------------------------------------------
-# 6b. V2.1 Secrets Hygiene & Signal Orphan-Prevention
-# ---------------------------------------------------------------------------
 class TestV21HygieneAndSignals(EnvMixin, unittest.TestCase):
     def test_redact_secrets_and_scrub_exec_argv(self):
         fake_key = "sk-" + "ant-api03-xyz12345"
@@ -574,7 +362,20 @@ class TestV21HygieneAndSignals(EnvMixin, unittest.TestCase):
         env["FAKE_CLAUDE_SCENARIO"] = "hang"
         env["FAKE_CLAUDE_PIDFILE"] = str(pidfile)
         proc = subprocess.Popen(
-            [sys.executable, str(ENGINE), "--prompt", "hi", "--timeout-sec", "30"],
+            [sys.executable, "-c", """
+import sys,runpy,signal,pathlib
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
+import fleet_policy
+m = runpy.run_path(sys.argv[1])
+def interrupt(sig,frame):
+    raise m["InterruptedBySignal"](sig)
+signal.signal(signal.SIGTERM, interrupt)
+try:
+    with fleet_policy.lock(m["STATE_DIR"], "claude-1"):
+        m["run_claude_attempt"]("claude-1",sys.argv[2],"hi","","","acceptEdits",30,quiet=True)
+except m["InterruptedBySignal"] as e:
+    sys.exit(128 + e.signum)
+""",str(ENGINE),str(self.sb.ws)],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
         )
         # Wait until fake claude inside container has started and written its PID
@@ -596,27 +397,15 @@ class TestV21HygieneAndSignals(EnvMixin, unittest.TestCase):
             alive = False
         self.assertFalse(alive, "SIGTERM leaked in-container child process")
         # Per-account flock must be cleanly released
-        lk = self.m.InstanceLock("claude-1", "verify-after-sigterm")
-        self.assertTrue(lk.acquire(), "flock was not released after SIGTERM")
-        lk.release()
+        sys.path.insert(0, str(ENGINE.parent))
+        import fleet_policy
+        with fleet_policy.lock(self.sb.state, "claude-1"):
+            self.assertFalse(alive)
 
 
-# ---------------------------------------------------------------------------
-# 7. Embedded shell scripts must pass `bash -n`
-# ---------------------------------------------------------------------------
 class TestEmbeddedShellSyntax(EnvMixin, unittest.TestCase):
     def test_bash_n(self):
-        import importlib.machinery
-        loader = importlib.machinery.SourceFileLoader("handoff_n3", str(HANDOFF))
-        ho = importlib.util.module_from_spec(importlib.util.spec_from_loader("handoff_n3", loader))
-        loader.exec_module(ho)
-        scripts = {
-            "PREP_SYNC_SCRIPT": self.m.PREP_SYNC_SCRIPT,
-            "POST_SYNC_SCRIPT": self.m.POST_SYNC_SCRIPT,
-            "KILL_IN_CONTAINER": self.m.KILL_IN_CONTAINER,
-            "SNAP_SCRIPT": ho.SNAP_SCRIPT,
-            "FETCH_SCRIPT": ho.FETCH_SCRIPT,
-        }
+        scripts = {"KILL_IN_CONTAINER": self.m.KILL_IN_CONTAINER}
         for name, body in scripts.items():
             p = subprocess.run(["bash", "-n"], input=body, text=True, stderr=subprocess.PIPE)
             self.assertEqual(p.returncode, 0, "{}: {}".format(name, p.stderr))
@@ -657,30 +446,16 @@ class TestV25CircuitBreakersAndReadOnlyRelay(EnvMixin, unittest.TestCase):
         self.assertEqual(len(aborts2), 1)
         self.assertEqual(aborts2[0][0], "account_restricted")
 
-    def test_read_only_relay_detection_fleet_run_and_handoff(self):
-        # 1. parse_post_sync maps STATE=READ_ONLY_RELAY cleanly
-        ro = self.m.parse_post_sync("STATE=READ_ONLY_RELAY\n", run_id="run-1")
-        self.assertEqual(ro["synced"], False)
-        self.assertEqual(ro["error"], "read_only_relay")
-
-        # 2. Host-side read-only relay dir returns clean read_only_relay without crash
-        bare, work, _ = self.sb.make_repo("rotest")
-        os.chmod(str(self.sb.relay), 0o555)
-        try:
-            res = self.m.sync_repo_to_relay("claude-1", "rotest", "/home/coder/workspaces/rotest", "run-ro", quiet=True)
-            self.assertEqual(res["synced"], False)
-            self.assertEqual(res["error"], "read_only_relay")
-
-            p = subprocess.run(
-                [sys.executable, str(HANDOFF), "--from", "claude-1", "--repo", "rotest", "--json"],
-                env=self.sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
-            )
-            self.assertEqual(p.returncode, 2)
-            hd = json.loads(p.stdout)
-            self.assertFalse(hd["ok"])
-            self.assertEqual(hd["error"], "read_only_relay")
-        finally:
-            os.chmod(str(self.sb.relay), 0o755)
+    def test_legacy_entrypoints_do_not_dispatch_or_transfer(self):
+        for path, args, error in (
+            (ENGINE, ["--prompt","test","--repo","test","--json"],"use_isolated_client"),
+            (HANDOFF,["--from","claude-1","--repo","demo","--json"],"cross_node_handoff_disabled")):
+            p = subprocess.run([sys.executable,str(path),*args],env=self.sb.env,
+                               capture_output=True,text=True,timeout=10)
+            self.assertEqual(p.returncode,2,p.stderr)
+            self.assertEqual(json.loads(p.stdout)["error"],error)
+        self.assertFalse(self.sb.log("docker-calls.log"))
+        self.assertFalse(list(self.sb.relay.iterdir()))
 
 
 if __name__ == "__main__":

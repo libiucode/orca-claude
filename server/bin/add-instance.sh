@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# add-instance.sh — Create and start a new isolated Claude + Orca node container.
+# add-instance.sh — Stage a private home and secret. Never start a worker or modify Compose.
 #
 # Usage: add-instance.sh [options] <name> <port> [timezone] [proxy-url|-]
 #   Options:
@@ -102,7 +102,7 @@ if [[ ! "${RELAY_MOUNT_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
   exit 1
 fi
 if [ -z "${PROXY_VAL}" ]; then
-  echo "ERROR: proxy-url is required (fail-closed anti-ban rule). Example: http://mihomo:10011" >&2
+  echo "ERROR: verified service endpoint required. Example: http://mihomo:10011" >&2
   exit 1
 fi
 case "${PROXY_VAL}" in
@@ -146,7 +146,6 @@ ${extra_env}      - DISABLE_AUTOUPDATER=1
     volumes:
       - ./instances/${NAME}/home:/home/coder
       - ./instances/${NAME}/workspace:${CONTAINER_WORKSPACE_DIR}
-      - ./git-relay:${RELAY_MOUNT_DIR}
       - ./secrets/${NAME}.proxy:/run/secrets/egress_proxy_url:ro
     dns:
       - 1.1.1.1
@@ -168,13 +167,22 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   echo "  Container Name  : ${CONTAINER_NAME}"
   echo "  Hostname        : ${HOST_NAME}"
   echo "  Workspace Dir   : ${CONTAINER_WORKSPACE_DIR}"
-  echo "  Relay Mount Dir : ${RELAY_MOUNT_DIR}"
+  echo "  Preview only. Use the managed profile for deployment."
   echo "  Preflight       : $([ "${SKIP_PREFLIGHT}" = "1" ] && echo "skipped (--skip-preflight)" || echo "enabled (Fail-Closed)")"
   render_compose_block
   echo "DRY_RUN_OK"
   exit 0
 fi
 
+if [ -e "$FLEET_ROOT/isolation-v29" ] || [ -L "$FLEET_ROOT/isolation-v29" ]; then
+  echo "Existing managed deployment, use the maintenance procedure." >&2
+  exit 2
+fi
+if ! [[ "$NAME" =~ ^claude-[1-9][0-9]{0,2}$ ]] || [ "$INSTANCE_PREFIX" != orca ] ||
+   [ "$SKIP_PREFLIGHT" != 0 ]; then
+  echo "Managed nodes require orca, claude-N, a nonprivileged port and preflight." >&2
+  exit 2
+fi
 # Mandatory preflight before creating node (Fail-Closed on restricted region / DoH failure / SNI split routing)
 if [ "${SKIP_PREFLIGHT}" != "1" ]; then
   GUARD_PY="${SCRIPT_DIR}/egress-guard.py"
@@ -189,19 +197,23 @@ if [ "${SKIP_PREFLIGHT}" != "1" ]; then
     echo "=== Running mandatory egress preflight (DoH + geo + SNI split-routing) ===" >&2
     if ! printf '%s\n' "${PREFLIGHT_PROXY}" | python3 "${GUARD_PY}" --preflight --expected-tz "${TZ_VAL}" --proxy-url - --mask-ip; then
       echo "ERROR: egress preflight FAILED (Fail-Closed). Refusing to create node '${CONTAINER_NAME}'." >&2
-      echo "       Fix the proxy/DoH/split-routing issue first, or pass --skip-preflight for offline drills." >&2
+      echo "       Resolve preflight errors before staging this node." >&2
       exit 2
     fi
     unset PREFLIGHT_PROXY
+  else
+    echo "Missing preflight guard" >&2
+    exit 2
   fi
 fi
 
 DIR="${FLEET_ROOT}/instances/${NAME}"
-if [ -d "${DIR}" ]; then
+if [ -e "${DIR}" ] || [ -L "${DIR}" ]; then
   echo "Instance already exists: ${DIR}" >&2
   exit 1
 fi
 
+mkdir "$DIR"
 mkdir -p "${DIR}/home" "${DIR}/workspace" "${FLEET_ROOT}/secrets"
 chmod 700 "${FLEET_ROOT}/secrets"
 chown -h 1001:1001 "${DIR}/home" "${DIR}/workspace"
@@ -218,10 +230,4 @@ ENV_EOF
 unset PROXY_VAL EGRESS_PROXY_URL
 chmod 600 "${DIR}/.env"
 
-render_compose_block >> "${FLEET_ROOT}/docker-compose.yml"
-
-cd "${FLEET_ROOT}"
-docker compose up -d "${NAME}"
-sleep 5
-# Filter the pairing code (a bearer credential) out of the echoed log tail.
-docker logs --tail 25 "${CONTAINER_NAME}" 2>&1 | sed -E 's#(orca://pair\?code=)[A-Za-z0-9._-]+#\1<redacted: use orca-claude pair>#g'
+echo "Staged $NAME without starting a worker. Continue with docs/ISOLATION.md."

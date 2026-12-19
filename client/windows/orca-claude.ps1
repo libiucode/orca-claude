@@ -5,7 +5,7 @@
     Zero WSL/bash dependency. Compatible with Windows PowerShell 5.1 and PowerShell 7+.
     Reads configuration from %USERPROFILE%\.config\orca-claude\config.ps1 (created by
     install-windows.ps1). Supports status, pick, board, repos, runs, run (--stream),
-    push, pull, work/go, dispatch, pair, cooldown, handoff, and tunnels start|stop|status.
+    push, pull, work/go, dispatch, result, and tunnels start|stop|status on managed nodes.
 #>
 [CmdletBinding()]
 param(
@@ -21,10 +21,11 @@ $OutputEncoding           = [System.Text.UTF8Encoding]::new($false)
 $ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ConfigDir   = Join-Path $env:USERPROFILE ".config\orca-claude"
 $ConfigFile  = if ($env:ORCA_CLAUDE_CONFIG) { $env:ORCA_CLAUDE_CONFIG } else { Join-Path $ConfigDir "config.ps1" }
+if ($env:ORCA_CLAUDE_CONFIG) { $ConfigDir = Split-Path -Parent ([IO.Path]::GetFullPath($ConfigFile)) }
 $JournalDir  = Join-Path $env:USERPROFILE ".orca-claude"
 $JournalFile = Join-Path $JournalDir "journal.tsv"
 
-$script:OrcaClaudeVersion   = "2.8.2"
+$script:OrcaClaudeVersion   = "2.9.0"
 $script:OrcaFleetMode       = if ($env:ORCA_FLEET_MODE) { $env:ORCA_FLEET_MODE } else { "docker-fleet" }
 $script:OrcaFleetHost       = $env:ORCA_FLEET_HOST
 $script:OrcaFleetSshKey     = Join-Path $ConfigDir "id_ed25519"
@@ -46,6 +47,10 @@ if ($script:OrcaFleetMode -eq "single" -and (-not (Test-Path $ConfigFile)) -and 
 }
 
 function Show-Usage {
+    if ($script:OrcaFleetMode -eq "docker-fleet") {
+        Write-Output "Managed CLI requires Python 3.9+. Use status, board, doctor, pick, run, dispatch, work, fanout, push, pull --run-id, result --run-id, repos, runs or tunnels. Results are never merged automatically."
+        return
+    }
     $msg = @"
 Usage: orca-claude <command> [args]
 
@@ -429,6 +434,13 @@ function Cmd-Capabilities([string[]]$SubArgs) {
             packager = "scripts/pack-client.sh"
         }
     }
+    if ($curMode -eq "docker-fleet") {
+        $payload.operations = @("capabilities","doctor","status","board","work","go","run","dispatch",
+            "egress-check","fanout","pick","push","pull","result","repos","runs","tunnels")
+        $payload.preflightChecks = @("firewall","sidecar","status","ready")
+        $payload["protocol"] = "isolated/1"
+        $payload["cross_account_handoff"] = $false
+    }
     if ($jsonMode) {
         Write-Output ($payload | ConvertTo-Json -Depth 5)
     } else {
@@ -549,17 +561,17 @@ function Cmd-Doctor([string[]]$SubArgs) {
             if (-not $stObj) {
                 Add-DocCheck "remote_runtime" "FAIL" "Remote runtime (docker-fleet)" "could not query fleet-status.sh on VPS" "Verify /opt/orca-fleet/bin/fleet-status.sh"
             } else {
-                $ksOk = ($stObj.killswitch -eq $true) -or ("$($stObj.killswitch)" -match "^(ON|ACTIVE|TRUE|1)$")
+                $ksOk = ($stObj.killswitch_active -is [bool]) -and $stObj.killswitch_active
                 $mihStr = if ($stObj.mihomo) { "$($stObj.mihomo)" } else { "$($stObj.mihomo_status)" }
                 $mihOk = $mihStr -match "^(running|up|ok|active)$"
                 $insts = @($stObj.instances)
                 $readyC = 0; $driftNames = @()
                 foreach ($it in $insts) {
-                    if ($it.ready -or "$($it.status)" -eq "READY") { $readyC++ }
+                    if ($it.eligible -isnot [bool]) { $ksOk = $false } elseif ($it.eligible) { $readyC++ }
                     if ("$($it.cooldown_reason)$($it.cooldown)" -match "egress_drift") { $driftNames += "$($it.instance)" }
                 }
                 $det = "KillSwitch=$(if($ksOk){'ON'}else{'OFF'}), Mihomo=$mihStr, Ready=$readyC/$($insts.Count), egress_drift=$($driftNames.Count)"
-                if ((-not $ksOk) -or (-not $mihOk) -or ($insts.Count -gt 0 -and $readyC -eq 0)) {
+                if ((-not $ksOk) -or (-not $mihOk) -or ($readyC -eq 0)) {
                     Add-DocCheck "remote_runtime" "FAIL" "Remote runtime (docker-fleet)" $det "Check orca-claude status and VPS killswitch/mihomo"
                 } elseif ($driftNames.Count -gt 0) {
                     Add-DocCheck "remote_runtime" "WARN" "Remote runtime (docker-fleet)" $det "Inspect drifted nodes with: orca-claude egress-check"
@@ -662,6 +674,24 @@ function Cmd-Doctor([string[]]$SubArgs) {
 if (-not $CliArgs -or $CliArgs.Count -eq 0) { $CliArgs = @("status") }
 $Cmd = $CliArgs[0]
 $Rest = if ($CliArgs.Count -gt 1) { $CliArgs[1..($CliArgs.Count - 1)] } else { @() }
+
+if ($script:OrcaFleetMode -notin @("single","docker-fleet")) { throw "Unknown fleet mode" }
+if ($script:OrcaFleetMode -eq "docker-fleet" -and $Cmd -notin @("capabilities","help","-h","--help")) {
+    $profilePath = if ($env:ORCA_ISOLATED_CONFIG) { $env:ORCA_ISOLATED_CONFIG } else { Join-Path $ConfigDir "isolated.json" }
+    if (($Cmd -eq "tunnels") -and ($Rest -contains "start" -or $Rest -contains "stop")) {
+        # Only the local Windows tunnel manager implements these lifecycle commands.
+    } elseif ((Test-Path -LiteralPath $profilePath) -or $CliArgs -contains "--dry-run" -or $Cmd -eq "handoff") {
+        $env:ORCA_ISOLATED_CONFIG = $profilePath
+        $driver = Join-Path $ScriptDir "fleet_client.py"
+        if (-not (Test-Path -LiteralPath $driver)) { $driver = Join-Path (Split-Path -Parent $ScriptDir) "fleet_client.py" }
+        if (-not (Test-Path -LiteralPath $driver)) { throw "Missing fleet_client.py" }
+        if (Get-Command py.exe -ErrorAction SilentlyContinue) { & py.exe -3 -I -B $driver @CliArgs }
+        else { & python.exe -I -B $driver @CliArgs }
+        exit $LASTEXITCODE
+    } else {
+        throw "Fleet commands require isolated.json. Legacy task submission is disabled."
+    }
+}
 
 switch ($Cmd) {
     { $_ -in @("-h","--help","help") } { Show-Usage; exit 0 }

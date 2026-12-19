@@ -76,30 +76,30 @@ def scan_text(source, text, findings):
         for kind, rx in HIGH_SIGNAL_PATTERNS + extra_patterns:
             m = rx.search(line)
             if m:
-                findings.append((source, lineno, kind, m.group(0)))
+                findings.append((source, lineno, kind))
         for m in CRED_URL_RE.finditer(line):
             user, pwd = m.group(1), m.group(2)
             if PLACEHOLDER_CRED_RE.match(user) and (PLACEHOLDER_CRED_RE.match(pwd) or pwd.lower() in ("pass", "password")):
                 continue
-            findings.append((source, lineno, "proxy_url_credentials", m.group(0)[:60]))
+            findings.append((source, lineno, "proxy_url_credentials"))
         for m in IPV4_RE.finditer(line):
             ip_s = m.group(1)
             # Ignore version strings like 0.0.1.0 inside OpenSSH capability names
             if "OpenSSH.Client" in line:
                 continue
             if not is_safe_ip(ip_s):
-                findings.append((source, lineno, "public_ipv4", ip_s))
+                findings.append((source, lineno, "public_ipv4"))
         for m in EMAIL_RE.finditer(line):
             dom = m.group(1).lower()
             if dom in SAFE_EMAIL_DOMAINS or dom.endswith(".service") or dom.endswith(".invalid"):
                 continue
-            findings.append((source, lineno, "email_address", m.group(0)))
+            findings.append((source, lineno, "email_address"))
 
 findings = []
 
 # 1. Scan working tree files (excluding .git and __pycache__)
 for p in sorted(root.rglob("*")):
-    if not p.is_file():
+    if p.is_symlink() or not p.is_file():
         continue
     rel = p.relative_to(root).as_posix()
     if rel == ".git" or rel.startswith(".git/") or "__pycache__" in p.parts:
@@ -114,8 +114,10 @@ for p in sorted(root.rglob("*")):
 has_head = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 if has_head:
-    log_p = subprocess.run(["git", "-C", str(root), "log", "-p", "--all"],
+    log_p = subprocess.run(["git", "-C", str(root), "log", "--no-ext-diff", "--no-textconv", "-p", "--all"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    if log_p.returncode:
+        sys.exit("SECRET_SCAN_FAILED: unable to verify history")
     cur_file = "git-history"
     for line in log_p.stdout.splitlines():
         if line.startswith("+++ b/"):
@@ -128,8 +130,8 @@ if has_head:
 
 if findings:
     print(f"SECRET_SCAN_FAILED: {len(findings)} finding(s) detected!", file=sys.stderr)
-    for src, ln, kind, sample in findings[:50]:
-        print(f"  [{kind}] {src}:{ln} -> {sample}", file=sys.stderr)
+    for src, ln, kind in findings[:50]:
+        print(f"  [{kind}] {src!r}:{ln} (value suppressed)", file=sys.stderr)
     sys.exit(1)
 
 print("SECRET_SCAN_PASSED: 0 findings across working tree" + (" and full git history." if has_head else " (no commits yet)."))

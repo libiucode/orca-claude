@@ -41,10 +41,10 @@ class TestV24Neutralization(unittest.TestCase):
         self.assertIn("/git-relay", ep)
 
         dc = (ROOT / "server" / "docker-compose.example.yml").read_text(encoding="utf-8")
-        self.assertIn("${INSTANCE_PREFIX:-dev}-claude-1", dc)
-        self.assertIn("${CONTAINER_WORKSPACE_DIR:-/workspace}", dc)
-        self.assertIn("${RELAY_MOUNT_DIR:-/srv/relay}", dc)
-        self.assertIn("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", dc)
+        self.assertIn("${INSTANCE_PREFIX:-orca}-mihomo", dc)
+        self.assertNotIn("  claude-1:", dc)
+        self.assertNotIn("./git-relay:", dc)
+        self.assertNotIn("/home/coder", dc)
         self.assertNotIn("ORCA_FLEET_", dc)
         self.assertNotIn("CLAUDE_FLEET_", dc)
 
@@ -73,7 +73,7 @@ class TestV24Neutralization(unittest.TestCase):
         self.assertIn("container_name: studio-claude-2", p.stdout)
         self.assertIn("hostname: studio-node-claude-2", p.stdout)
         self.assertIn("./instances/claude-2/workspace:/work", p.stdout)
-        self.assertIn("./git-relay:/srv/git-sync", p.stdout)
+        self.assertNotIn("./git-relay:", p.stdout)
         self.assertIn("DISABLE_AUTOUPDATER=1", p.stdout)
         self.assertIn("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", p.stdout)
         self.assertNotIn("ORCA_FLEET_", p.stdout)
@@ -86,7 +86,7 @@ class TestV24Neutralization(unittest.TestCase):
         )
         self.assertEqual(p2.returncode, 0, msg=p2.stderr)
         self.assertIn("container_name: dev-claude-3", p2.stdout)
-        self.assertIn("./git-relay:/srv/relay", p2.stdout)
+        self.assertNotIn("./git-relay:", p2.stdout)
         self.assertIn(":/workspace", p2.stdout)
 
         # 3. Backward compatibility: legacy positional args with unset INSTANCE_PREFIX -> orca-claude-1
@@ -125,10 +125,13 @@ class TestV24Neutralization(unittest.TestCase):
 
     def test_pack_client_renders_custom_prefix_and_paths(self):
         out_dir = self.tmp / "bundles"
+        key = self.tmp / "server-ed25519"
+        subprocess.run(["ssh-keygen","-q","-t","ed25519","-N","","-f",str(key)],check=True)
+        pinned = "203.0.113.10 " + key.with_suffix(".pub").read_text().strip()
         p = subprocess.run(
             [
                 "bash", str(ROOT / "scripts" / "pack-client.sh"),
-                "--name", "neutral-mac",
+                "--name", "neutral-mac", "--host-key", pinned,
                 "--host", "root@203.0.113.10",
                 "--mode", "docker-fleet",
                 "--nodes", "2",
@@ -177,12 +180,14 @@ class TestV24CapabilitiesAndProtocol(unittest.TestCase):
         self.assertEqual(p.returncode, 0, msg=p.stderr)
         d = json.loads(p.stdout)
         self.assertEqual(d["protocolVersion"], "1.0")
-        self.assertEqual(d["version"], "2.8.2")
+        self.assertEqual(d["version"], "2.9.0")
         self.assertIn(d["platform"], ("darwin", "linux", "wsl", "windows"))
         self.assertEqual(d["modes"], ["single", "docker-fleet"])
-        for op in ("capabilities", "doctor", "status", "board", "work", "run", "dispatch", "pair", "egress-check", "fanout", "pick", "push", "pull"):
+        for op in ("capabilities", "doctor", "status", "board", "work", "run", "dispatch", "result", "egress-check", "fanout", "pick", "push", "pull"):
             self.assertIn(op, d["operations"])
-        self.assertEqual(d["preflightChecks"], ["egress", "doh", "split-routing", "doctor"])
+        self.assertEqual(d["preflightChecks"], ["firewall", "sidecar", "status", "ready"])
+        self.assertFalse(set(d["operations"]) & {"handoff","pair","cooldown","mux","add-node"})
+        self.assertFalse(d["cross_account_handoff"])
         self.assertIs(d["usageHubSupported"], True)
         self.assertIn("installBundleScripts", d)
         self.assertEqual(d["installBundleScripts"]["unix"], "install-bundle.sh")

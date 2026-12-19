@@ -1,31 +1,6 @@
 #!/usr/bin/env python3
-"""
-US Orca Claude Fleet - Scheme A Auto-Router & Automatic Rate-Limit Failover Engine
-Runs on the remote Linux fleet host, strictly dispatching native `claude` inside
-each isolated container (orca-claude-N) with atomic per-account locking, live
-stream-json 5H/7D quota telemetry, exact reset-time cooldowns, and automatic
-cross-container Git WIP / context failover via /git-relay.
-
-Python 3.8+ stdlib only. Zero secrets stored or printed.
-
-Node-3 runtime/streaming revision (proposals/node3-runtime-streaming):
-  * Live stage progress on stderr (text or --progress ndjson) with elapsed timestamps:
-    pick / lock / repo-prep / CLI init / TTFB / tool calls / 5H-7D quota / heartbeat.
-  * --stream: assistant text (token deltas via --include-partial-messages) flushed live
-    to stderr; stdout stays reserved for the final result / --json document.
-  * Git fast path: pre-run alignment is ONE docker exec (was 3) and skips remote rewrite,
-    fetch, checkout and backup when HEAD == relay fleet/latest. Post-run sync is ONE
-    docker exec (was 2) with a single multi-refspec push and no in-container python.
-  * Fast fail-over: line-level detection of rejected rate_limit_event, synthetic
-    "hit your limit" messages and repeated api_retry (429/529/5xx/network) aborts the
-    attempt after a short grace instead of waiting for CLI back-off or --timeout-sec.
-    Abort/timeout now kill the claude process INSIDE the container (previously only the
-    host-side `docker exec` client was killed, which could leave a headless turn running
-    on the account after its flock was released).
-  * Fail-over pick + cooldown stamp run concurrently, cooldown is stamped before the
-    Git hand-off, and the pre-selected successor is reused (one fleet-pick less).
-"""
-
+"""Native stream parser and bounded attempt runner. The only production
+entry point for launching tasks is the locked fleet gateway. No cross-node retry."""
 import argparse
 import datetime
 import errno
@@ -33,7 +8,7 @@ import fcntl
 import json
 import os
 import pathlib
-import random
+import secrets
 import re
 import signal
 import string
@@ -42,14 +17,13 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 STATE_DIR = pathlib.Path(os.environ.get("FLEET_STATE_DIR") or "/opt/orca-fleet/state")
 LOCKS_DIR = STATE_DIR / "locks"
 RUNS_DIR = STATE_DIR / "runs"
 QUOTA_FILE = STATE_DIR / "quota.json"
 QUOTA_LOCK = STATE_DIR / "quota.lock"
-RELAY_HOST_DIR = pathlib.Path(os.environ.get("FLEET_RELAY_HOST_DIR") or "/opt/orca-fleet/git-relay")
-RELAY_MOUNT_DIR = (os.environ.get("RELAY_MOUNT_DIR") or "/git-relay").rstrip("/") or "/git-relay"
 BIN_DIR = pathlib.Path(os.environ.get("FLEET_BIN_DIR") or "/opt/orca-fleet/bin")
 
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -68,11 +42,147 @@ _REDACT_RULES = [
 ]
 
 
+_SENSITIVE_AUTH_HOSTS = frozenset({
+    "claude.ai",
+    "claude.com",
+    "console.anthropic.com",
+    "platform.claude.com",
+})
+_SENSITIVE_AUTH_PATHS = (
+    "/magic-link",
+    "/cai/magic-link",
+    "/api/challenge_redirect",
+    "/oauth",
+    "/login",
+    "/authorize",
+    "/auth",
+    "/api/auth",
+    "/api/oauth",
+    "/api/login",
+    "/sso",
+    "/callback",
+)
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "code", "state", "token", "key", "secret", "ticket", "session", "session_key",
+    "access_token", "refresh_token", "id_token", "api_key", "nonce", "verifier",
+    "code_verifier", "code_challenge", "sig", "signature", "auth", "password",
+})
+_LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_SENSITIVE_URL_RE = re.compile(
+    r"(?:https?://(?:\[[0-9a-fA-F:]+\]|[^\s\"'<>)\]]+)|about:(?:neterror|certerror)\b)[^\s\"'<>)\]]*",
+    re.I,
+)
+
+
+def _is_auth_host(host):
+    h = str(host or "").lower().rstrip(".")
+    return h in _SENSITIVE_AUTH_HOSTS or any(h.endswith("." + base) for base in _SENSITIVE_AUTH_HOSTS)
+
+
+def _path_matches_auth(path):
+    p = str(path or "/").lower()
+    for pfx in _SENSITIVE_AUTH_PATHS:
+        if p == pfx or p.startswith(pfx + "/"):
+            return True
+    return "/cai/magic-link" in p or "/api/challenge_redirect" in p
+
+
+def _query_has_sensitive_key(qs):
+    if not qs:
+        return False
+    for k, _ in parse_qsl(qs, keep_blank_values=True):
+        if str(k or "").strip().lower() in _SENSITIVE_QUERY_KEYS:
+            return True
+    return False
+
+
+def is_sensitive_auth_url(url_str, _depth=0):
+    """Return True if url_str is a sensitive auth/OAuth/challenge/local-callback URL
+    (including Firefox about:neterror / about:certerror wrappers carrying an encoded `u=` URL)."""
+    if not url_str or _depth > 2:
+        return False
+    s = str(url_str).strip()
+    low = s.lower()
+
+    if low.startswith(("about:neterror", "about:certerror")):
+        q_idx = s.find("?")
+        f_idx = s.find("#")
+        if q_idx < 0 and f_idx < 0:
+            return False
+        query_part = s[q_idx + 1:(f_idx if f_idx > q_idx else len(s))] if q_idx >= 0 else ""
+        frag_part = s[f_idx + 1:] if f_idx >= 0 else ""
+        for raw_qs in (query_part, frag_part):
+            if not raw_qs:
+                continue
+            for k, v in parse_qsl(raw_qs, keep_blank_values=True):
+                kl = str(k or "").strip().lower()
+                if kl in _SENSITIVE_QUERY_KEYS:
+                    return True
+                if kl == "u" or v.lower().startswith(("http://", "https://", "http%3a", "https%3a")):
+                    cand = v
+                    for _ in range(2):
+                        if is_sensitive_auth_url(cand, _depth=_depth + 1):
+                            return True
+                        decoded = unquote(cand)
+                        if decoded == cand:
+                            break
+                        cand = decoded
+        return False
+
+    try:
+        u = urlsplit(s)
+    except ValueError:
+        return False
+    if u.scheme.lower() not in ("http", "https"):
+        return False
+    if not (u.query or u.fragment):
+        return False
+    host = (u.hostname or "").lower().rstrip(".")
+    path = u.path or "/"
+    if host in _LOCALHOST_HOSTS:
+        return True
+    if _path_matches_auth(path) and (_is_auth_host(host) or "/cai/magic-link" in path.lower() or "/api/challenge_redirect" in path.lower()):
+        return True
+    if _is_auth_host(host) and (_query_has_sensitive_key(u.query) or _query_has_sensitive_key(u.fragment)):
+        return True
+    return False
+
+
+def _redact_one_url(raw_url):
+    tail = ""
+    core = raw_url
+    while core and core[-1] in ".,;:!":
+        tail = core[-1] + tail
+        core = core[:-1]
+    if not is_sensitive_auth_url(core):
+        return raw_url
+    q_idx = core.find("?")
+    f_idx = core.find("#")
+    if q_idx >= 0 and (f_idx < 0 or q_idx < f_idx):
+        return core[:q_idx] + "?<REDACTED>" + tail
+    if f_idx >= 0:
+        return core[:f_idx] + "#<REDACTED>" + tail
+    return raw_url
+
+
+def redact_sensitive_urls(text):
+    """Truncate/mask query and fragment parameters on sensitive auth, magic-link,
+    challenge_redirect, local OAuth callback, and wrapped about:neterror/certerror URLs."""
+    if text is None:
+        return ""
+    return _SENSITIVE_URL_RE.sub(lambda m: _redact_one_url(m.group(0)), str(text))
+
+
 def redact_secrets(text, max_len=0):
-    """Strip credentials, tokens, headers, and URL userinfo from logs/errors/records."""
+    """Strip credentials, tokens, headers, sensitive auth/challenge URLs, and URL userinfo from logs/errors/records."""
     if text is None:
         return ""
     s = str(text)
+    s = re.sub(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)",
+               "<REDACTED>",s,flags=re.S)
+    s = re.sub(r'(?i)(["\x27](?:access_token|refresh_token|token|api[_-]?key|password|client_secret)["\x27]\s*:\s*["\x27])[^"\x27\n]+',r'\1<REDACTED>',s)
+    s = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "",s)
+    s = redact_sensitive_urls(s)
     for rx, repl in _REDACT_RULES:
         s = rx.sub(repl, s)
     return s[:max_len] if max_len and len(s) > max_len else s
@@ -139,7 +249,7 @@ class Progress:
     Zero-latency progress channel on stderr.
       text   : "[fleet-run +12.3s] <stage> k=v ..."   (human, default)
       ndjson : {"ev":"stage","stage":..,"t":12.345,"run_id":..,...} one per line (Orca/machine)
-    Assistant text (--stream) is written raw in text mode, or as {"ev":"text","text":..} in ndjson.
+    Assistant messages are redacted as a unit before printing, including across token boundaries.
     --quiet suppresses stages/heartbeats but NOT an explicitly requested --stream.
     """
 
@@ -154,6 +264,7 @@ class Progress:
         self.pipe_broken = False
         self._lock = threading.Lock()
         self._mid_line = False
+        self._chunks = []
 
     def elapsed(self):
         return time.time() - self.t0
@@ -206,18 +317,19 @@ class Progress:
         self._write(prefix + line)
 
     def text(self, s):
-        if not self.stream or not s:
-            return
-        if self.fmt == "ndjson":
-            self._write(json.dumps({"ev": "text", "t": round(self.elapsed(), 3), "text": s}, ensure_ascii=False) + "\n")
-            return
-        self._mid_line = not s.endswith("\n")
-        self._write(s)
+        if self.stream and s:
+            self._chunks.append(s)
 
     def end_text(self):
-        if self.stream and self.fmt != "ndjson" and self._mid_line:
-            self._mid_line = False
-            self._write("\n")
+        if not self.stream or not self._chunks:
+            return
+        msg=redact_secrets("".join(self._chunks))
+        self._chunks.clear()
+        if self.fmt=="ndjson":
+            self._write(json.dumps({"ev":"text","t":round(self.elapsed(),3),"text":msg},ensure_ascii=False)+"\n")
+        else:
+            self._write(msg+("" if msg.endswith("\n") else "\n"))
+        self._mid_line=False
 
 
 def _ms(sec):
@@ -238,7 +350,7 @@ def utc_iso(ts):
 
 def make_run_id():
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    rnd = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(4))
+    rnd = secrets.token_hex(12)
     return "run-{}-{}".format(ts, rnd)
 
 
@@ -308,43 +420,6 @@ def log_err(msg, quiet=False):
             pass
 
 
-class InstanceLock:
-    """Atomic non-blocking per-account flock so 1 Claude account never runs >1 concurrent turn."""
-
-    def __init__(self, inst, run_id):
-        self.inst = inst
-        self.run_id = run_id
-        self.path = LOCKS_DIR / "{}.lock".format(inst)
-        self.fd = None
-
-    def acquire(self):
-        LOCKS_DIR.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        meta = json.dumps({"pid": os.getpid(), "run_id": self.run_id, "ts": int(time.time())})
-        os.write(fd, (meta + "\n").encode("utf-8"))
-        self.fd = fd
-        return True
-
-    def release(self):
-        if self.fd is not None:
-            try:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
-            except Exception:
-                pass
-            try:
-                os.close(self.fd)
-            except Exception:
-                pass
-            self.fd = None
-
-
 def update_quota_state(inst, rate_limit_info=None, touch_last_used=False):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
@@ -356,9 +431,9 @@ def update_quota_state(inst, rate_limit_info=None, touch_last_used=False):
             pass
         fcntl.flock(lfd, fcntl.LOCK_EX)
         try:
-            data = json.loads(QUOTA_FILE.read_text() or "{}") if QUOTA_FILE.exists() else {}
-        except Exception:
-            data = {}
+            data = json.loads(QUOTA_FILE.read_text()) if QUOTA_FILE.exists() else {}
+        except Exception as e:
+            raise ValueError("quota_unavailable") from e
         entry = data.get(inst, {})
         if touch_last_used:
             entry["last_used_at"] = now
@@ -395,9 +470,9 @@ def update_quota_state(inst, rate_limit_info=None, touch_last_used=False):
         atomic_write_text(
             QUOTA_FILE,
             json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-            mode=0o640,
+            mode=0o600,
             uid=0,
-            gid=1001,
+            gid=0,
         )
         return entry
     finally:
@@ -482,15 +557,6 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
       cooldown_reason: str
       detail: str
     """
-    if timed_out:
-        return {
-            "status": "timeout",
-            "failover": False,
-            "cooldown_until": 0,
-            "cooldown_reason": "",
-            "detail": "Execution timed out",
-        }
-
     is_error = False
     api_status = None
     result_text = ""
@@ -498,6 +564,8 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
     if isinstance(result_ev, dict):
         is_error = bool(result_ev.get("is_error"))
         api_status = result_ev.get("api_error_status")
+        if isinstance(api_status, str) and api_status.isdigit():
+            api_status = int(api_status)
         result_text = str(result_ev.get("result") or "")
         subtype = str(result_ev.get("subtype") or "")
 
@@ -529,7 +597,7 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
                 rl_resets_at = max(rl_resets_at, int(sd.get("resetsAt") or 0))
 
     # Clean success
-    if returncode == 0 and not is_error and result_ev is not None and not rl_rejected:
+    if not timed_out and returncode == 0 and not is_error and isinstance(result_ev, dict) and not rl_rejected and api_status not in (401, 403, 429) and subtype == "success":
         return {
             "status": "success",
             "failover": False,
@@ -538,22 +606,22 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
             "detail": "ok",
         }
 
-    # 0a. Account restricted / on hold (non-retryable fast circuit breaker, 24h quarantine)
+    # Restrictions require human review, separately from any quota window.
     if _ACCOUNT_RESTRICTED_RE.search(low):
         return {
             "status": "account_restricted",
-            "failover": True,
+            "failover": False,
             "retryable": False,
             "cooldown_until": now + 24 * 3600,
             "cooldown_reason": "account_restricted_manual_review",
             "detail": (redact_secrets(combined, 300) or "account_restricted"),
         }
 
-    # 0b. Explicit OAuth / login rejection (`sign_in_not_permitted`, 12h quarantine)
+    # Explicit login rejection (`sign_in_not_permitted`, 12h quarantine)
     if _SIGN_IN_NOT_PERMITTED_RE.search(low):
         return {
             "status": "auth_sign_in_not_permitted",
-            "failover": True,
+            "failover": False,
             "retryable": False,
             "cooldown_until": now + 12 * 3600,
             "cooldown_reason": "auth_sign_in_not_permitted",
@@ -564,14 +632,42 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
     if _BILLING_EXHAUSTED_RE.search(low):
         return {
             "status": "billing_exhausted",
-            "failover": True,
+            "failover": False,
             "retryable": False,
             "cooldown_until": now + 6 * 3600,
             "cooldown_reason": "billing_exhausted_check_credits",
             "detail": (redact_secrets(combined, 300) or "billing_exhausted"),
         }
 
-    # 1. Rate limit / quota exhaustion (highest priority for failover)
+    # A structured authentication error outranks incidental quota text.
+    auth_patterns = [
+        r"authentication_error",
+        r"please\s+run\s+/login",
+        r"not\s+logged\s+in",
+        r"oauth\s+token.*(?:expired|invalid|revoked)",
+        r"invalid\s+bearer\s+token",
+        r"account\s+has\s+been\s+(?:disabled|suspended|banned)",
+        r"organization\s+has\s+been\s+disabled",
+    ]
+    if (api_status in (401, 403)) or any(re.search(p, low) for p in auth_patterns):
+        return {
+            "status": "auth_or_ban",
+            "failover": False,
+            "cooldown_until": now + 12 * 3600,
+            "cooldown_reason": "auth_error_check_account",
+            "detail": (redact_secrets(combined, 300) or "auth_or_ban"),
+        }
+
+    if timed_out and not rl_rejected and api_status != 429:
+        return {
+            "status": "timeout",
+            "failover": False,
+            "cooldown_until": 0,
+            "cooldown_reason": "",
+            "detail": "Execution timed out",
+        }
+
+    # Usage limits never authorize replay on another account.
     rate_limit_patterns = RATE_LIMIT_PATTERNS
     is_rate_limit = rl_rejected or (api_status == 429) or any(re.search(p, low) for p in rate_limit_patterns)
     if is_rate_limit:
@@ -579,13 +675,10 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
         is_5h = (rl_type == "five_hour") or bool(re.search(r"5[- ]hour|usage\s+limit|hit\s+your\s+limit|reached\s+your", low))
         parsed_ts = rl_resets_at + 120 if rl_resets_at > now else parse_reset_timestamp(combined, container_tz, now)
         if parsed_ts and parsed_ts > now:
-            # Clamp sensibly: [10m, 24h]
-            min_ts = now + 600
-            max_ts = now + (86400 * 2 if is_weekly else 86400)
-            until_ts = max(min_ts, min(max_ts, parsed_ts))
+            until_ts = max(now + 60, parsed_ts)
         else:
             if is_weekly:
-                until_ts = now + 12 * 3600
+                until_ts = now + 7 * 86400
             elif is_5h:
                 until_ts = now + 300 * 60
             else:
@@ -593,7 +686,7 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
         st = "rate_limit_7d" if is_weekly else ("rate_limit_5h" if is_5h else "rate_limit_generic")
         return {
             "status": st,
-            "failover": True,
+            "failover": False,
             "cooldown_until": until_ts,
             "cooldown_reason": st,
             "detail": (redact_secrets(combined, 300) or st),
@@ -618,29 +711,10 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
     if (api_status in (502, 503, 504, 529)) or any(re.search(p, low) for p in overload_patterns):
         return {
             "status": "overloaded_transient",
-            "failover": True,
+            "failover": False,
             "cooldown_until": now + 5 * 60,
             "cooldown_reason": "overloaded_transient",
             "detail": (redact_secrets(combined, 300) or "overloaded_transient"),
-        }
-
-    # 3. Auth / account suspended
-    auth_patterns = [
-        r"authentication_error",
-        r"please\s+run\s+/login",
-        r"not\s+logged\s+in",
-        r"oauth\s+token.*(?:expired|invalid|revoked)",
-        r"invalid\s+bearer\s+token",
-        r"account\s+has\s+been\s+(?:disabled|suspended|banned)",
-        r"organization\s+has\s+been\s+disabled",
-    ]
-    if (api_status in (401, 403)) or any(re.search(p, low) for p in auth_patterns):
-        return {
-            "status": "auth_or_ban",
-            "failover": True,
-            "cooldown_until": now + 12 * 3600,
-            "cooldown_reason": "auth_error_check_account",
-            "detail": (redact_secrets(combined, 300) or "auth_or_ban"),
         }
 
     # 4. Non-retryable CLI / task error
@@ -651,392 +725,6 @@ def classify_outcome(returncode, result_ev, rate_ev, stderr_text, timed_out, con
         "cooldown_reason": "",
         "detail": (redact_secrets(combined, 400) or "exit_code={}".format(returncode)),
     }
-
-
-def pick_instance(repo, excludes, prefer, pick_mode=""):
-    cmd = [str(BIN_DIR / "fleet-pick.sh"), "--json"]
-    if repo:
-        cmd.extend(["--repo", repo])
-    if excludes:
-        cmd.extend(["--exclude", ",".join(sorted(excludes))])
-    if prefer:
-        cmd.extend(["--prefer", prefer])
-    if pick_mode:
-        cmd.extend(["--mode", pick_mode])
-    p = run_cmd(cmd, timeout=30)
-    try:
-        data = json.loads(p.stdout)
-    except Exception:
-        return None, {"ok": False, "error": "pick_parse_failed", "raw": redact_secrets(p.stdout, 300), "stderr": redact_secrets(p.stderr, 300)}
-    if p.returncode != 0 or not data.get("ok"):
-        return None, data
-    return data["selected"], data
-
-
-def is_relay_writable_host():
-    """Detect whether RELAY_HOST_DIR is writable before creating bare repos or writing sync metadata."""
-    try:
-        RELAY_HOST_DIR.mkdir(parents=True, exist_ok=True)
-        probe = RELAY_HOST_DIR / ".orca-relay-write-probe-{}".format(os.getpid())
-        fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        os.close(fd)
-        os.unlink(str(probe))
-        return True, ""
-    except OSError as e:
-        return False, str(e)
-
-
-def init_relay_bare(repo):
-    RELAY_HOST_DIR.mkdir(parents=True, exist_ok=True)
-    relay_bare_host = RELAY_HOST_DIR / "{}.git".format(repo)
-    if not relay_bare_host.exists():
-        run_cmd(["git", "init", "--bare", str(relay_bare_host)], timeout=15)
-        run_cmd(["git", "--git-dir", str(relay_bare_host), "symbolic-ref", "HEAD", "refs/heads/fleet/latest"], timeout=10)
-        # -P -h: never dereference symlinks planted in shared relay dir.
-        run_cmd(["chown", "-R", "-P", "-h", "1001:1001", str(relay_bare_host)], timeout=15)
-    return relay_bare_host
-
-
-def write_sync_meta(repo, meta):
-    try:
-        RELAY_HOST_DIR.mkdir(parents=True, exist_ok=True)
-        meta_path = RELAY_HOST_DIR / "{}.sync.json".format(repo)
-        atomic_write_text(
-            meta_path,
-            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
-            mode=0o640,
-            uid=1001,
-            gid=1001,
-        )
-    except Exception:
-        pass
-
-
-# One docker exec: probe dir/git/relay and align with relay fleet/latest.
-# stdout protocol (one token per line, parsed by parse_prep_output):
-#   STATE:MISSING                       -> dir absent (fall through to clone paths)
-#   STATE:PRESENT                       -> dir exists (always printed before any git work)
-#   STATE:NOT_GIT | STATE:NO_RELAY | NO_RELAY_LATEST
-#   UP_TO_DATE:<sha7> | UP_TO_DATE_DIRTY:<sha7>          (fast path: zero writes)
-#   SYNCED:<sha7> BACKUP:<branch|-> FETCH:<0|1>
-PREP_SYNC_SCRIPT = r"""
-set -uo pipefail
-if [ ! -d "$REPO_PATH" ]; then echo "STATE:MISSING"; exit 0; fi
-cd "$REPO_PATH" || { echo "STATE:MISSING"; exit 0; }
-echo "STATE:PRESENT"
-if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]; then echo "STATE:NOT_GIT"; exit 0; fi
-if [ "${RELAY_EXISTS:-0}" != "1" ] || [ ! -d "$RELAY_BARE" ]; then echo "STATE:NO_RELAY"; exit 0; fi
-set -e
-# Local object-store read of the relay ref (no upload-pack round trip like ls-remote).
-RELAY_SHA=$(git --git-dir="$RELAY_BARE" rev-parse -q --verify "refs/heads/fleet/latest^{commit}" 2>/dev/null || true)
-if [ -z "$RELAY_SHA" ]; then echo "NO_RELAY_LATEST"; exit 0; fi
-CUR_SHA=$(git rev-parse -q --verify HEAD 2>/dev/null || true)
-if [ "$CUR_SHA" = "$RELAY_SHA" ]; then
-  # FAST PATH: already aligned -> no remote rewrite, no fetch, no checkout, no backup.
-  if [ -z "$(git status --porcelain 2>/dev/null | head -c1)" ]; then
-    echo "UP_TO_DATE:${CUR_SHA:0:7}"
-  else
-    echo "UP_TO_DATE_DIRTY:${CUR_SHA:0:7}"
-  fi
-  exit 0
-fi
-if [ "$(git remote get-url relay 2>/dev/null || true)" != "$RELAY_BARE" ]; then
-  git remote set-url relay "$RELAY_BARE" >/dev/null 2>&1 || git remote add relay "$RELAY_BARE" >/dev/null 2>&1 || true
-fi
-BACKUP=""
-if [ -n "$(git status --porcelain)" ]; then
-  TS=$(date -u +%Y%m%d-%H%M%S)
-  BACKUP="backup/pre-sync-${TS}"
-  git checkout -b "$BACKUP" >/dev/null 2>&1 || true
-  git add -A
-  git -c user.name="Orca Sync" -c user.email="sync@local" commit -m "backup: pre-sync snapshot before pulling fleet/latest" >/dev/null 2>&1 || true
-fi
-FETCH=0
-if ! git cat-file -e "${RELAY_SHA}^{commit}" 2>/dev/null; then
-  git fetch -q --no-tags "$RELAY_BARE" refs/heads/fleet/latest >/dev/null 2>&1
-  FETCH=1
-fi
-git checkout -B fleet-work "$RELAY_SHA" >/dev/null 2>&1
-echo "SYNCED:${RELAY_SHA:0:7} BACKUP:${BACKUP:--} FETCH:${FETCH}"
-"""
-
-
-def docker_exec_script(cont, script, env, timeout):
-    cmd = ["docker", "exec", "-i", "-u", "coder"]
-    for k, v in env.items():
-        cmd.extend(["-e", "{}={}".format(k, v)])
-    cmd.extend([cont, "bash", "-s"])
-    return run_cmd(cmd, input_text=script, timeout=timeout)
-
-
-def parse_prep_output(stdout):
-    """Returns (present: bool|None, tag: str). present=None means the exec produced nothing."""
-    lines = [l.strip() for l in (stdout or "").splitlines() if l.strip()]
-    if not lines:
-        return None, ""
-    if "STATE:MISSING" in lines:
-        return False, "STATE:MISSING"
-    present = "STATE:PRESENT" in lines
-    return present, lines[-1]
-
-
-def ensure_repo_on_instance(inst, repo, git_url, quiet=False):
-    """
-    Ensure /home/coder/workspaces/<repo> exists inside orca-<inst> and is aligned
-    with /git-relay/<repo>.git refs/heads/fleet/latest (if present).
-    Never deletes dirty uncommitted changes (snapshots them to backup/pre-sync-* first).
-    Returns (ok, repo_path, message).
-
-    Node-3: the common "repo already present" case is ONE docker exec
-    (previously `test -d` + `git rev-parse` + sync script = 3 execs), and the
-    already-aligned case performs no git writes, no fetch and no checkout.
-    """
-    if not repo:
-        return True, "/home/coder/workspaces", "workspace_root"
-    if not SAFE_REPO_RE.match(repo):
-        return False, "", "Invalid repo name: {}".format(repo)
-
-    cont = "orca-{}".format(inst)
-    repo_path = "/home/coder/workspaces/{}".format(repo)
-    relay_bare_host = RELAY_HOST_DIR / "{}.git".format(repo)
-    relay_bare_cont = "/git-relay/{}.git".format(repo)
-
-    # 1. Already present inside target container? Probe + align in a single exec.
-    sp = docker_exec_script(
-        cont,
-        PREP_SYNC_SCRIPT,
-        {
-            "REPO_PATH": repo_path,
-            "RELAY_BARE": relay_bare_cont,
-            "RELAY_EXISTS": "1" if relay_bare_host.exists() else "0",
-        },
-        timeout=60,
-    )
-    present, tag = parse_prep_output(sp.stdout)
-    if present:
-        if sp.returncode != 0:
-            log_err("Pre-run sync warning on us-{}: {}".format(inst, redact_secrets(sp.stderr, 180)), quiet)
-            return True, repo_path, "already_present"
-        if tag.startswith("SYNCED:"):
-            log_err("Synced '{}' on us-{} to relay fleet/latest ({})".format(repo, inst, tag.split(":", 1)[1]), quiet)
-            return True, repo_path, tag.split(" ")[0]
-        if tag.startswith("UP_TO_DATE") or tag == "NO_RELAY_LATEST":
-            return True, repo_path, tag
-        return True, repo_path, "already_present"
-
-    # 2. If relay bare doesn't exist yet, check if another running container has it and bootstrap relay
-    if not relay_bare_host.exists():
-        st_p = run_cmd([str(BIN_DIR / "fleet-status.sh"), "--json"], timeout=20)
-        if st_p.returncode == 0:
-            try:
-                st = json.loads(st_p.stdout)
-                for other in st.get("instances", []):
-                    if other["instance"] != inst and other["running"] and repo in other.get("repos", []):
-                        log_err("Bootstrapping repo '{}' into /git-relay from us-{}".format(repo, other["instance"]), quiet)
-                        init_relay_bare(repo)
-                        push_cmd = (
-                            "cd /home/coder/workspaces/{repo} && "
-                            "git push {relay} HEAD:refs/heads/fleet/latest --force >/dev/null 2>&1 && "
-                            "git push {relay} HEAD:refs/heads/main --force >/dev/null 2>&1"
-                        ).format(repo=repo, relay=relay_bare_cont)
-                        run_cmd(["docker", "exec", "-u", "coder", other["container"], "bash", "-lc", push_cmd], timeout=60)
-                        break
-            except Exception:
-                pass
-
-    # 3. Clone from /git-relay/<repo>.git if available (checkout fleet/latest if present)
-    if relay_bare_host.exists():
-        log_err("Cloning '{}' from /git-relay onto us-{}".format(repo, inst), quiet)
-        clone_script = r"""
-set -euo pipefail
-mkdir -p /home/coder/workspaces
-git clone --no-local "$RELAY_BARE" "$REPO_PATH" >/dev/null 2>&1
-cd "$REPO_PATH"
-git remote rename origin relay >/dev/null 2>&1 || true
-if git ls-remote "$RELAY_BARE" refs/heads/fleet/latest 2>/dev/null | grep -q fleet/latest; then
-  git fetch "$RELAY_BARE" refs/heads/fleet/latest >/dev/null 2>&1
-  git checkout -B fleet-work FETCH_HEAD >/dev/null 2>&1
-fi
-"""
-        p = run_cmd(
-            [
-                "docker", "exec", "-i", "-u", "coder",
-                "-e", "REPO_PATH={}".format(repo_path),
-                "-e", "RELAY_BARE={}".format(relay_bare_cont),
-                cont, "bash", "-s",
-            ],
-            input_text=clone_script,
-            timeout=120,
-        )
-        if p.returncode == 0:
-            return True, repo_path, "cloned_from_relay"
-        return False, "", "Failed cloning from relay: {}".format(redact_secrets(p.stderr, 200))
-
-    # 4. Clone from --git-url via container's isolated proxy (deliver URL on stdin, never argv)
-    if git_url:
-        log_err("Cloning '{}' from remote URL via us-{} isolated proxy".format(repo, inst), quiet)
-        p = run_cmd(
-            ["docker", "exec", "-i", "-u", "coder", "-e", "REPO_PATH={}".format(repo_path), "-e", "GIT_TERMINAL_PROMPT=0",
-             cont, "bash", "-lc",
-             'unset EGRESS_PROXY_URL; IFS= read -r GIT_URL; mkdir -p /home/coder/workspaces && git clone -q "$GIT_URL" "$REPO_PATH"'],
-            input_text=git_url + "\n",
-            timeout=180,
-        )
-        if p.returncode == 0:
-            return True, repo_path, "cloned_from_url"
-        return False, "", "Failed cloning git_url: {}".format(redact_secrets(p.stderr, 300))
-
-    return False, "", "Repo '{}' not found in any container or /git-relay (run `us-claude push <dir>` or pass --git-url)".format(repo)
-
-
-POST_SYNC_SCRIPT = r"""
-set -euo pipefail
-cd "$REPO_PATH" 2>/dev/null || { echo "STATE=NOT_GIT"; exit 0; }
-if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]; then echo "STATE=NOT_GIT"; exit 0; fi
-RELAY_DIR="$(dirname "$RELAY_BARE")"
-if [ ! -w "$RELAY_DIR" ] || ! ( : > "$RELAY_DIR/.orca-write-probe-$$" ) 2>/dev/null; then
-  echo "STATE=READ_ONLY_RELAY"
-  exit 0
-fi
-rm -f "$RELAY_DIR/.orca-write-probe-$$" 2>/dev/null || true
-if [ "$(git remote get-url relay 2>/dev/null || true)" != "$RELAY_BARE" ]; then
-  git remote set-url relay "$RELAY_BARE" >/dev/null 2>&1 || git remote add relay "$RELAY_BARE" >/dev/null 2>&1 || true
-fi
-AUTO_COMMITTED=0
-if [ -n "$(git status --porcelain)" ]; then
-  git add -A
-  git -c user.name="US Claude Fleet" -c user.email="us-claude@local" commit -m "chore(us-claude): auto-sync from us-${INST} (${RUN_ID})" >/dev/null
-  AUTO_COMMITTED=1
-fi
-HEAD_FULL=$(git rev-parse HEAD)
-RELAY_SHA=$(git --git-dir="$RELAY_BARE" rev-parse -q --verify refs/heads/fleet/latest 2>/dev/null || true)
-CHANGED=0
-if [ "$HEAD_FULL" != "$RELAY_SHA" ]; then
-  if [ "${NO_LATEST:-0}" = "1" ]; then
-    git push -q --force "$RELAY_BARE" "HEAD:refs/heads/runs/${RUN_ID}" >/dev/null 2>&1
-  else
-    # One connection, two refspecs (was two separate pushes).
-    git push -q --force "$RELAY_BARE" "HEAD:refs/heads/fleet/latest" "HEAD:refs/heads/runs/${RUN_ID}" >/dev/null 2>&1
-  fi
-  CHANGED=1
-fi
-echo "STATE=OK"
-echo "FULL_SHA=${HEAD_FULL}"
-echo "SHA=${HEAD_FULL:0:7}"
-echo "AUTO_COMMITTED=${AUTO_COMMITTED}"
-echo "CHANGED=${CHANGED}"
-echo "SUBJECT=$(git log -1 --pretty=%s 2>/dev/null | head -n1 || true)"
-"""
-
-
-def parse_kv_lines(stdout):
-    out = {}
-    for line in (stdout or "").splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            out[k.strip()] = v
-    return out
-
-
-def parse_post_sync(stdout, run_id="", no_latest=False):
-    """Map POST_SYNC_SCRIPT key=value output to the legacy relay_sync JSON shape (or None if not a git repo)."""
-    kv = parse_kv_lines(stdout)
-    if kv.get("STATE") == "NOT_GIT":
-        return None
-    if kv.get("STATE") == "READ_ONLY_RELAY":
-        return {
-            "synced": False,
-            "error": "read_only_relay",
-            "detail": "Relay mount is read-only inside container; skipped push to relay",
-        }
-    if kv.get("STATE") != "OK" or not kv.get("FULL_SHA"):
-        return {"synced": False, "error": "invalid_sync_json"}
-    return {
-        "synced": True,
-        "sha": kv.get("SHA") or kv["FULL_SHA"][:7],
-        "full_sha": kv["FULL_SHA"],
-        "auto_committed": kv.get("AUTO_COMMITTED") == "1",
-        "changed": kv.get("CHANGED") == "1",
-        "branch": ("runs/" + run_id) if (no_latest and run_id) else "fleet/latest",
-        "subject": kv.get("SUBJECT", ""),
-    }
-
-
-def sync_repo_to_relay(inst, repo, repo_path, run_id, quiet=False, no_latest=False):
-    """
-    Post-run closed-loop sync: auto-commits any uncommitted changes in the repo and
-    pushes HEAD -> /git-relay/<repo>.git refs/heads/fleet/latest & refs/heads/runs/<run_id>
-    (or only refs/heads/runs/<run_id> when no_latest=True, used by parallel fanout).
-
-    Node-3: ONE docker exec (git check folded into the script), one multi-refspec push,
-    and no in-container python3 spawn for JSON encoding.
-    """
-    if not repo:
-        return None
-    host_writable, ro_err = is_relay_writable_host()
-    if not host_writable:
-        msg = "Relay directory is read-only ({}); skipped post-run push".format(redact_secrets(ro_err, 120))
-        log_err("Post-run relay sync skipped on us-{} [read_only_relay]: {}".format(inst, msg), quiet)
-        return {"synced": False, "error": "read_only_relay", "detail": msg}
-    if not (RELAY_HOST_DIR / "{}.git".format(repo)).exists():
-        # Rare first-time path: keep original semantics (don't create a relay for a non-git dir).
-        if not is_git_repo_in_container(inst, repo_path):
-            return None
-        init_relay_bare(repo)
-    cont = "orca-{}".format(inst)
-    relay_bare_cont = "{}/{}.git".format(RELAY_MOUNT_DIR, repo)
-
-    p = docker_exec_script(
-        cont,
-        POST_SYNC_SCRIPT,
-        {
-            "REPO_PATH": repo_path,
-            "RELAY_BARE": relay_bare_cont,
-            "INST": inst,
-            "RUN_ID": run_id,
-            "NO_LATEST": "1" if no_latest else "0",
-        },
-        timeout=90,
-    )
-    if p.returncode != 0:
-        err_s = redact_secrets(p.stderr, 220)
-        log_err("Post-run relay sync warning on us-{}: {}".format(inst, err_s), quiet)
-        return {"synced": False, "error": err_s}
-    info = parse_post_sync(p.stdout, run_id=run_id, no_latest=no_latest)
-    if info is None or not info.get("synced"):
-        return info
-    if info.get("changed"):
-        if not no_latest:
-            now = int(time.time())
-            write_sync_meta(repo, {
-                "repo": repo,
-                "last_writer": "us-{}".format(inst),
-                "run_id": run_id,
-                "sha": info["sha"],
-                "full_sha": info["full_sha"],
-                "subject": info.get("subject", ""),
-                "updated_at": utc_iso(now),
-                "updated_ts": now,
-            })
-        log_err(
-            "Synced '{}' -> /git-relay ({} @ {}, auto_committed={})".format(
-                repo, info["branch"], info["sha"], info["auto_committed"]
-            ),
-            quiet,
-        )
-    return info
-
-
-def is_git_repo_in_container(inst, repo_path):
-    p = run_cmd(
-        ["docker", "exec", "-u", "coder", "orca-{}".format(inst), "git", "-C", repo_path, "rev-parse", "--is-inside-work-tree"],
-        timeout=10,
-    )
-    return p.returncode == 0
-
-
-def set_cooldown_until(inst, until_ts, reason):
-    run_cmd([str(BIN_DIR / "fleet-cooldown.sh"), "set-until", inst, str(int(until_ts)), reason], timeout=15)
 
 
 def rate_info_rejected(rli):
@@ -1243,7 +931,11 @@ class StreamState:
             synthetic = msg.get("model") == "<synthetic>" or ev.get("error") in (
                 "rate_limit", "overloaded", "authentication_failed", "billing_error"
             )
-            if joined and (synthetic or ev.get("error")):
+            if ev.get("error") in ("authentication_failed","authentication_error","invalid_token"):
+                self.request_abort("auth_or_ban","authentication_error")
+            elif ev.get("error")=="billing_error":
+                self.request_abort("billing_exhausted","billing_exhausted")
+            elif joined and (synthetic or ev.get("error")):
                 if _ACCOUNT_RESTRICTED_RE.search(joined):
                     self.request_abort("account_restricted", joined[:300])
                 elif _SIGN_IN_NOT_PERMITTED_RE.search(joined):
@@ -1293,10 +985,11 @@ class StreamState:
             if _BILLING_EXHAUSTED_RE.search(err):
                 self.request_abort("billing_exhausted", "billing_exhausted (status {}): {}".format(status, err[:240]))
                 return
+        if status in (401,403) or re.search(r"authentication_(?:error|failed)|invalid_token",err,re.I):
+            self.request_abort("auth_or_ban","authentication_error")
+            return
         if self.retry_abort_after <= 0 or self.retry_count < self.retry_abort_after:
             return
-        if status in (401, 403):
-            return  # auth: CLI fails fast by itself; let classify_outcome handle it.
         if status == 429:
             detail = "rate_limit_error (api_retry status 429 x{}) {}".format(self.retry_count, err)
         elif status in (500, 502, 503, 504, 529) or status is None:
@@ -1312,6 +1005,7 @@ class StreamState:
             "api_retry_exhausted",
             "no_first_event",
             "account_restricted",
+            "auth_or_ban",
             "auth_sign_in_not_permitted",
             "billing_exhausted",
             "stream_stall_watchdog",
@@ -1364,6 +1058,23 @@ def kill_attempt(proc, cont, pid_holder):
                 pass
 
 
+def session_args(model, effort, permission_mode, stream):
+    if permission_mode not in ("", "acceptEdits", "plan", "dontAsk"):
+        raise ValueError("permission_mode_denied")
+    tools = "Read,Grep,Glob" if permission_mode == "plan" else "Read,Grep,Glob,Edit,Write"
+    argv = ["/usr/local/bin/claude", "-p", "--output-format", "stream-json", "--verbose",
+            "--safe-mode", "--restricted", "--no-session-persistence",
+            "--strict-mcp-config", "--disable-slash-commands", "--tools", tools,
+            "--permission-prompts", "none", "--permission-mode", permission_mode or "acceptEdits"]
+    if model:
+        argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
+    if stream:
+        argv.append("--include-partial-messages")
+    return argv
+
+
 def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, timeout_sec, quiet=False,
                        progress=None, stream=False, heartbeat_sec=20, abort_grace_sec=3.0,
                        retry_abort_after=4, first_event_timeout_sec=90,
@@ -1373,25 +1084,16 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
     Executes native `claude -p --output-format stream-json --verbose` inside orca-<inst>.
     Delivers prompt via stdin (zero shell injection risk). Streams progress live.
     Synchronously terminates the in-container claude PID on timeout, abort, signal, or broken pipe
-    BEFORE returning (and therefore strictly before InstanceLock.release()).
+    BEFORE returning (and therefore strictly before releasing the node lock).
     """
     cont = "orca-{}".format(inst)
     progress = progress or Progress(quiet=True)
-    claude_args = ["claude", "-p", "--output-format", "stream-json", "--verbose"]
-    if stream:
-        claude_args.append("--include-partial-messages")
-    if permission_mode:
-        claude_args.extend(["--permission-mode", permission_mode])
-    if model:
-        claude_args.extend(["--model", model])
-    if effort:
-        claude_args.extend(["--effort", effort])
-
+    claude_args = session_args(model, effort, permission_mode, stream)
     # The wrapper prints its PID (== claude's PID after exec) on stderr so the engine can
     # terminate the in-container process on abort/timeout/signal. No secrets involved.
     docker_cmd = scrub_exec_argv([
-        "docker", "exec", "-i", "-u", "coder", "-w", cwd, cont,
-        "bash", "-lc", 'unset EGRESS_PROXY_URL; echo "{}$$" >&2; exec "$@"'.format(PID_MARKER), "--",
+        "docker", "exec", "-i", "-u", "1001:62001", "-w", cwd, cont,
+        "/bin/bash", "--noprofile", "--norc", "-c", 'unset EGRESS_PROXY_URL; export HOME=/home/coder USER=coder; if test -r /etc/profile.d/orca-proxy.sh; then . /etc/profile.d/orca-proxy.sh; fi; echo "{}$$" >&2; exec "$@"'.format(PID_MARKER), "--",
     ] + claude_args)
 
     t_spawn = time.time()
@@ -1431,10 +1133,11 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
             for line in proc.stderr:
                 if pid_holder[0] is None and line.startswith(PID_MARKER):
                     v = line[len(PID_MARKER):].strip()
-                    if v.isdigit():
+                    if v.isdigit() and 1 < int(v) <= 4194304:
                         pid_holder[0] = v
                         continue
-                stderr_chunks.append(line)
+                if len(stderr_chunks) < 512:
+                    stderr_chunks.append(line[:2048])
         except Exception:
             pass
 
@@ -1587,33 +1290,6 @@ def run_claude_attempt(inst, cwd, prompt_text, model, effort, permission_mode, t
     }
 
 
-def build_continuation_prompt(original_prompt, prior_attempts, handoff_info):
-    parts = [
-        "【自动跨号接力续做说明】",
-        "前序独立隔离环境在执行过程中触发了上游限流或瞬态故障，调度器已自动切换至当前隔离环境继续完成同一任务。",
-    ]
-    if handoff_info:
-        parts.append(
-            "- 代码与未提交改动已通过 `/git-relay` 同步并检出至分支 `{}`（仓库路径：`{}`）。".format(
-                handoff_info.get("wip_branch", ""), handoff_info.get("target_repo_path", "")
-            )
-        )
-        parts.append(
-            "- 请先阅读纯文本交接单 `{}` 并运行 `git status` / `git log -n 3`，不要重复已完成步骤，直接补齐剩余工作并验证。".format(
-                handoff_info.get("handoff_brief_in_container", "")
-            )
-        )
-    if prior_attempts:
-        last = prior_attempts[-1]
-        if last.get("tools_used"):
-            parts.append("- 前序已调用工具轨迹（供参考）：{}".format(", ".join(last["tools_used"][-12:])))
-        excerpt = (last.get("partial_text") or "").strip()
-        if excerpt:
-            parts.append("- 前序中断前已输出的部分内容摘要：\n```\n{}\n```".format(excerpt[-2000:]))
-    parts.append("\n=== 原始任务需求（请完整完成并给出最终答复） ===\n{}".format(original_prompt))
-    return "\n".join(parts)
-
-
 def save_run_record(record):
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -1631,548 +1307,11 @@ def save_run_record(record):
             pass
 
 
-def parse_simulate_map(raw):
-    sim = {}
-    if not raw:
-        return sim
-    for item in raw.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        if ":" in item:
-            k, msg = item.split(":", 1)
-            sim[norm_inst(k)] = msg.strip()
-        else:
-            sim[norm_inst(item)] = "You've hit your 5-hour limit · resets in 45 minutes"
-    return sim
-
-
-def run_parallel(*fns):
-    """Run zero-arg callables concurrently; return their results in order (exceptions -> None)."""
-    results = [None] * len(fns)
-
-    def wrap(i, fn):
-        try:
-            results[i] = fn()
-        except Exception:
-            results[i] = None
-
-    threads = [threading.Thread(target=wrap, args=(i, fn), daemon=True) for i, fn in enumerate(fns)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    return results
-
-
-def build_arg_parser():
-    ap = argparse.ArgumentParser(description="US Orca Claude Fleet Auto-Router & Failover Engine")
-    ap.add_argument("--prompt", default="", help="Prompt text")
-    ap.add_argument("--prompt-file", default="", help="Read prompt from file")
-    ap.add_argument("--prompt-stdin", action="store_true", help="Read prompt from stdin")
-    ap.add_argument("--repo", default="", help="Target repo name under /home/coder/workspaces/<repo>")
-    ap.add_argument("--git-url", default="", help="Optional git URL to clone if --repo does not exist yet")
-    ap.add_argument("--prefer", default="", help="Soft preference for an instance (e.g. claude-1)")
-    ap.add_argument("--exclude", default="", help="Comma-separated instances to exclude")
-    ap.add_argument("--model", default="", help="Optional Claude model alias/id")
-    ap.add_argument("--effort", default="", help="Optional effort level (low|medium|high|xhigh|max)")
-    ap.add_argument("--permission-mode", default="acceptEdits", help="Claude CLI permission mode (default: acceptEdits)")
-    ap.add_argument("--max-attempts", type=int, default=5, help="Max account failover attempts (default: 5)")
-    ap.add_argument("--timeout-sec", type=int, default=900, help="Per-attempt timeout in seconds (default: 900)")
-    ap.add_argument("--json", action="store_true", dest="json_mode", help="Output structured JSON")
-    ap.add_argument("--quiet", action="store_true", help="Suppress stderr progress messages")
-    ap.add_argument("--simulate-rate-limit", default="", help="Test hook: inst[:message], comma-separated")
-    # --- Node-3 additions (all optional; defaults keep legacy stdout/--json contract) ---
-    ap.add_argument("--stream", action="store_true",
-                    help="Flush assistant text live to stderr (adds --include-partial-messages)")
-    ap.add_argument("--progress", choices=["text", "ndjson"], default="text",
-                    help="stderr progress format: text (default) or ndjson for machine consumers")
-    ap.add_argument("--heartbeat-sec", type=int, default=20,
-                    help="Print a 'waiting' heartbeat after N idle seconds (0=off, default 20)")
-    ap.add_argument("--abort-grace-sec", type=float, default=3.0,
-                    help="Grace before killing an attempt after a fatal stream signal (default 3)")
-    ap.add_argument("--retry-abort-after", type=int, default=4,
-                    help="Abort+fail over after N CLI api_retry events for 429/5xx/529/network (0=off, default 4)")
-    ap.add_argument("--first-event-timeout-sec", type=int, default=90,
-                    help="Fail over if the CLI emits no stream-json event within N s (0=off, default 90)")
-    ap.add_argument("--stream-stall-timeout-sec", type=int, default=120,
-                    help="Watchdog: abort if upstream API stream stays silent for N s outside tool execution (0=off, default 120)")
-    ap.add_argument("--retry-stall-timeout-sec", type=int, default=45,
-                    help="Watchdog: abort if 429/api_retry response body hangs silently for N s (0=off, default 45)")
-    ap.add_argument("--no-latest", action="store_true",
-                    help="Push only refs/heads/runs/<run_id> and leave refs/heads/fleet/latest untouched (used by fanout)")
-    ap.add_argument("--pick-mode", choices=["interactive", "batch"], default="",
-                    help="Forward --mode interactive|batch to fleet-pick.sh (default: fleet-pick default)")
-    return ap
-
-
-def main(argv=None):
-    ap = build_arg_parser()
-    args = ap.parse_args(argv)
-
-    if args.prompt_file:
-        prompt_text = pathlib.Path(args.prompt_file).read_text(encoding="utf-8")
-    elif args.prompt_stdin or (not args.prompt and not sys.stdin.isatty()):
-        prompt_text = sys.stdin.read()
-    else:
-        prompt_text = args.prompt
-
-    prompt_text = (prompt_text or "").strip()
-    if not prompt_text:
-        raise SystemExit("ERROR: prompt is empty (pass --prompt, --prompt-file, or pipe via stdin)")
-
-    run_id = make_run_id()
-    t0 = time.time()
-    started_at = int(t0)
-    sim_map = parse_simulate_map(args.simulate_rate_limit)
-    stop_event = threading.Event()
-    progress = Progress(
-        quiet=args.quiet,
-        fmt=args.progress,
-        stream=args.stream,
-        run_id=run_id,
-        t0=t0,
-        on_pipe_broken=stop_event.set,
-    )
-    progress.stage("start", run_id, repo=args.repo or None, stream=("on" if args.stream else None))
-
-    saved_handlers = {}
-    if threading.current_thread() is threading.main_thread():
-        def _handle_signal(signum, _frame):
-            stop_event.set()
-            raise InterruptedBySignal(signum)
-
-        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            try:
-                saved_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _handle_signal)
-            except Exception:
-                pass
-
-    excludes = set()
-    if args.exclude:
-        for x in args.exclude.split(","):
-            nx = norm_inst(x)
-            if nx:
-                excludes.add(nx)
-
-    attempts = []
-    last_handoff = None
-    next_prefer = norm_inst(args.prefer)
-    final_result = None
-    preselected = None        # successor chosen during the previous fail-over (reused, saves one fleet-pick)
-    preselected_data = None   # its pick payload (used directly when nobody is left)
-    interrupted_code = None
-
-    max_attempts = max(1, args.max_attempts)
-    pick_guard = 0
-    try:
-        while len(attempts) < max_attempts and pick_guard < max_attempts + 10:
-            pick_guard += 1
-            attempt_no = len(attempts) + 1
-            timings = {}
-            # 1. Pick best eligible idle container
-            t_pick = time.time()
-            if preselected is not None or preselected_data is not None:
-                selected, pick_data = preselected, (preselected_data or {})
-                preselected, preselected_data = None, None
-                reused = True
-            else:
-                selected, pick_data = pick_instance(args.repo, excludes, next_prefer, pick_mode=args.pick_mode)
-                reused = False
-            next_prefer = ""
-            timings["pick"] = _ms(time.time() - t_pick)
-            if selected:
-                progress.stage("pick", "-> {}".format(selected.get("env_name")), ms=timings["pick"],
-                               score=selected.get("score"), reused=("yes" if reused else None))
-            if not selected:
-                earliest = pick_data.get("earliest_resume_at")
-                progress.stage("pick", "no eligible account", ms=timings["pick"])
-                final_result = {
-                    "ok": False,
-                    "run_id": run_id,
-                    "error": "all_accounts_exhausted",
-                    "attempts": attempts,
-                    "failovers": max(0, len(attempts) - 1),
-                    "rejected": pick_data.get("rejected", []),
-                    "earliest_resume_at": earliest,
-                    "earliest_resume_iso": utc_iso(earliest) if earliest else None,
-                    "duration_sec": int(time.time()) - started_at,
-                }
-                break
-
-            inst = selected["instance"]
-            env_name = selected["env_name"]
-            email = selected["email"]
-            container_tz = selected.get("tz") or "UTC"
-
-            # 2. Acquire atomic per-account lock (strictly 1 concurrent session per Claude account)
-            lock = InstanceLock(inst, run_id)
-            if not lock.acquire():
-                log_err("us-{} busy (lock contested), trying next candidate...".format(inst), args.quiet)
-                excludes.add(inst)
-                continue
-            progress.stage("lock", "acquired us-{}".format(inst))
-
-            try:
-                # 3. Ensure target repo / workspace ready
-                t_repo = time.time()
-                ok_repo, cwd, repo_msg = ensure_repo_on_instance(inst, args.repo, args.git_url, quiet=args.quiet)
-                timings["repo_prep"] = _ms(time.time() - t_repo)
-                if args.repo:
-                    progress.stage("git_align", repo_msg if ok_repo else "failed", ms=timings["repo_prep"])
-                if not ok_repo:
-                    final_result = {
-                        "ok": False,
-                        "run_id": run_id,
-                        "error": "repo_prepare_failed",
-                        "detail": redact_secrets(repo_msg, 300),
-                        "instance": env_name,
-                        "attempts": attempts,
-                        "failovers": max(0, len(attempts) - 1),
-                        "duration_sec": int(time.time()) - started_at,
-                    }
-                    break
-
-                effective_prompt = (
-                    prompt_text
-                    if not attempts
-                    else build_continuation_prompt(prompt_text, attempts, last_handoff)
-                )
-
-                log_err(
-                    "attempt {}/{} -> {} ({}, score={}, cwd={})".format(
-                        attempt_no, args.max_attempts, env_name, email, selected.get("score"), cwd
-                    ),
-                    args.quiet,
-                )
-
-                att_start = int(time.time())
-                update_quota_state(inst, touch_last_used=True)
-
-                # 4. Run native Claude CLI inside the isolated container (or controlled test simulation)
-                if inst in sim_map:
-                    sim_msg = sim_map[inst]
-                    log_err("[SIMULATE] injecting rate limit on {}: {}".format(env_name, sim_msg), args.quiet)
-                    exec_res = {
-                        "returncode": 1,
-                        "timed_out": False,
-                        "result_ev": {"is_error": True, "result": sim_msg, "api_error_status": 429, "subtype": "error_rate_limit"},
-                        "rate_ev": None,
-                        "assistant_texts": ["[simulated partial work before 5h rate limit]"],
-                        "tools_used": ["SimulatedWork"],
-                        "model": args.model or "simulated",
-                        "stderr": sim_msg,
-                        "abort_reason": None,
-                        "timings_ms": {},
-                    }
-                else:
-                    exec_res = run_claude_attempt(
-                        inst=inst,
-                        cwd=cwd,
-                        prompt_text=effective_prompt,
-                        model=args.model,
-                        effort=args.effort,
-                        permission_mode=args.permission_mode,
-                        timeout_sec=args.timeout_sec,
-                        quiet=args.quiet,
-                        progress=progress,
-                        stream=args.stream,
-                        heartbeat_sec=args.heartbeat_sec,
-                        abort_grace_sec=args.abort_grace_sec,
-                        retry_abort_after=args.retry_abort_after,
-                        first_event_timeout_sec=args.first_event_timeout_sec,
-                        stream_stall_timeout_sec=args.stream_stall_timeout_sec,
-                        retry_stall_timeout_sec=args.retry_stall_timeout_sec,
-                        on_rate=lambda rli, _i=inst: update_quota_state(_i, rli, touch_last_used=True),
-                        stop_event=stop_event,
-                    )
-                timings.update({k: v for k, v in (exec_res.get("timings_ms") or {}).items() if v is not None})
-
-                now = int(time.time())
-                verdict = classify_outcome(
-                    returncode=exec_res["returncode"],
-                    result_ev=exec_res["result_ev"],
-                    rate_ev=exec_res["rate_ev"],
-                    stderr_text=exec_res["stderr"],
-                    timed_out=exec_res["timed_out"],
-                    container_tz=container_tz,
-                    now=now,
-                )
-                progress.stage("claude_done", verdict["status"], ms=timings.get("claude_total"),
-                               ttfb_ms=timings.get("ttfb"), abort=exec_res.get("abort_reason"))
-
-                res_ev = exec_res["result_ev"] or {}
-                partial_text = "\n".join(exec_res["assistant_texts"]).strip()
-                att_record = {
-                    "attempt": attempt_no,
-                    "instance": inst,
-                    "env_name": env_name,
-                    "email": email,
-                    "model": exec_res["model"],
-                    "cwd": cwd,
-                    "duration_sec": now - att_start,
-                    "num_turns": res_ev.get("num_turns"),
-                    "cost_usd": res_ev.get("total_cost_usd"),
-                    "status": verdict["status"],
-                    "detail": redact_secrets(verdict["detail"], 300),
-                    "tools_used": exec_res["tools_used"][-15:],
-                    "partial_text": redact_secrets(partial_text[-2500:]) if verdict["status"] != "success" else "",
-                    "cooldown_until_iso": utc_iso(verdict["cooldown_until"]) if verdict["cooldown_until"] else None,
-                    "abort_reason": exec_res.get("abort_reason"),
-                    "timings_ms": timings,
-                }
-
-                # Proactive soft-drain: if succeeded but 5H utilization >= 98%, mark cooldown for NEXT runs
-                if verdict["status"] == "success":
-                    q_after = update_quota_state(inst, touch_last_used=True)
-                    fh_pct = q_after.get("five_hour_pct")
-                    fh_reset = int(q_after.get("five_hour_resets_at") or 0)
-                    if fh_pct is not None and fh_pct >= 98.0 and fh_reset > now:
-                        set_cooldown_until(inst, fh_reset + 60, "quota_near_limit_5h")
-                        att_record["proactive_cooldown_iso"] = utc_iso(fh_reset + 60)
-
-                    # Closed-loop post-run sync: push any new commits / uncommitted edits to /git-relay
-                    t_sync = time.time()
-                    relay_sync = (
-                        sync_repo_to_relay(inst, args.repo, cwd, run_id, quiet=args.quiet, no_latest=args.no_latest)
-                        if args.repo else None
-                    )
-                    if args.repo:
-                        timings["post_sync"] = _ms(time.time() - t_sync)
-                        progress.stage("relay_push", "changed" if (relay_sync or {}).get("changed") else "no-op",
-                                       ms=timings["post_sync"], sha=(relay_sync or {}).get("sha"))
-
-                    attempts.append(att_record)
-                    final_text = str(res_ev.get("result") or partial_text or "")
-                    final_result = {
-                        "ok": True,
-                        "run_id": run_id,
-                        "final_env": env_name,
-                        "final_email": email,
-                        "model": exec_res["model"],
-                        "repo": args.repo or None,
-                        "cwd": cwd,
-                        "handoff_branch": last_handoff.get("wip_branch") if last_handoff else None,
-                        "relay_sync": relay_sync,
-                        "failovers": len(attempts) - 1,
-                        "attempts": attempts,
-                        "quota_after": q_after,
-                        "result": final_text,
-                        "duration_sec": int(time.time()) - started_at,
-                    }
-                    break
-
-                # Non-retryable error -> stop cleanly
-                if not verdict["failover"]:
-                    attempts.append(att_record)
-                    final_result = {
-                        "ok": False,
-                        "run_id": run_id,
-                        "error": verdict["status"],
-                        "detail": redact_secrets(verdict["detail"], 300),
-                        "final_env": env_name,
-                        "failovers": len(attempts) - 1,
-                        "attempts": attempts,
-                        "duration_sec": int(time.time()) - started_at,
-                    }
-                    break
-
-                # Retryable failure (rate limit / overload / auth) -> cooldown + automatic handoff!
-                excludes.add(inst)
-                until_ts = verdict["cooldown_until"] or (now + 15 * 60)
-                cd_mins = max(1, int(round((until_ts - now) / 60.0)))
-                log_err(
-                    "{} hit {} (cooldown {}m until {}) -> initiating auto-failover...".format(
-                        env_name, verdict["status"], cd_mins, utc_iso(until_ts)
-                    ),
-                    args.quiet,
-                )
-
-                # Stamp the exact cooldown FIRST (so concurrent pickers skip this account immediately)
-                # while pre-selecting the successor in parallel.
-                t_fo = time.time()
-                excl_snapshot = set(excludes)
-                par = run_parallel(
-                    lambda: set_cooldown_until(inst, until_ts, verdict["cooldown_reason"] or verdict["status"]),
-                    lambda: pick_instance(args.repo, excl_snapshot, "", pick_mode=args.pick_mode),
-                )
-                next_sel, next_data = par[1] if par[1] else (None, {})
-                next_inst = next_sel["instance"] if next_sel else ""
-                timings["failover_pick"] = _ms(time.time() - t_fo)
-                progress.stage("failover", "{} -> {}".format(env_name, next_sel["env_name"] if next_sel else "none"),
-                               reason=verdict["status"], cooldown_m=cd_mins, ms=timings["failover_pick"])
-
-                handoff_info = None
-                if args.repo and is_git_repo_in_container(inst, cwd):
-                    note = "Auto-failover from {} due to {} (run_id={}). Tools: {}. Detail: {}".format(
-                        env_name,
-                        verdict["status"],
-                        run_id,
-                        ", ".join(exec_res["tools_used"][-10:]) or "none",
-                        redact_secrets(verdict["detail"], 180),
-                    )
-                    ho_cmd = [
-                        str(BIN_DIR / "handoff-wip.sh"),
-                        "--from", inst,
-                        "--repo", args.repo,
-                        "--cooldown-min", str(cd_mins),
-                        "--no-cooldown-write",   # engine already stamped the exact set-until above
-                        "--note-stdin",          # keep note (stderr excerpt) off host argv
-                        "--json",
-                    ]
-                    if next_inst:
-                        ho_cmd.extend(["--to", next_inst])
-                    t_ho = time.time()
-                    ho_p = run_cmd(ho_cmd, input_text=redact_secrets(note, 600), timeout=120)
-                    timings["handoff"] = _ms(time.time() - t_ho)
-                    if ho_p.returncode == 0:
-                        try:
-                            handoff_info = json.loads(ho_p.stdout)
-                            log_err(
-                                "Git WIP handed off: {} -> {} (branch={}, brief={})".format(
-                                    env_name,
-                                    handoff_info.get("to_env"),
-                                    handoff_info.get("wip_branch"),
-                                    handoff_info.get("handoff_brief_in_container"),
-                                ),
-                                args.quiet,
-                            )
-                            progress.stage("handoff", handoff_info.get("wip_branch") or "", ms=timings["handoff"])
-                        except Exception:
-                            handoff_info = None
-                    else:
-                        log_err("handoff-wip warning: {}".format(redact_secrets(ho_p.stderr, 200)), args.quiet)
-
-                att_record["handoff"] = handoff_info
-                attempts.append(att_record)
-                if handoff_info:
-                    last_handoff = handoff_info
-                # Reuse the successor we already picked (lock acquisition still guards concurrency;
-                # if it is contested we fall back to a fresh fleet-pick).
-                if next_sel:
-                    preselected = next_sel
-                else:
-                    preselected_data = next_data or {"ok": False}
-            finally:
-                lock.release()
-    except InterruptedBySignal as exc:
-        interrupted_code = 128 + exc.signum
-        final_result = {
-            "ok": False,
-            "run_id": run_id,
-            "error": "interrupted_{}".format(exc.sig_name.lower()),
-            "detail": "Interrupted by {} (in-container child terminated before lock release)".format(exc.sig_name),
-            "attempts": attempts,
-            "failovers": max(0, len(attempts) - 1),
-            "duration_sec": int(time.time()) - started_at,
-        }
-    except KeyboardInterrupt:
-        interrupted_code = 130
-        final_result = {
-            "ok": False,
-            "run_id": run_id,
-            "error": "interrupted_sigint",
-            "detail": "Interrupted by KeyboardInterrupt (in-container child terminated before lock release)",
-            "attempts": attempts,
-            "failovers": max(0, len(attempts) - 1),
-            "duration_sec": int(time.time()) - started_at,
-        }
-    except BrokenPipeError:
-        interrupted_code = 141
-        final_result = {
-            "ok": False,
-            "run_id": run_id,
-            "error": "broken_pipe",
-            "detail": "Client pipe closed (in-container child terminated before lock release)",
-            "attempts": attempts,
-            "failovers": max(0, len(attempts) - 1),
-            "duration_sec": int(time.time()) - started_at,
-        }
-    finally:
-        for sig, prev in saved_handlers.items():
-            try:
-                signal.signal(sig, prev)
-            except Exception:
-                pass
-
-    if final_result is None:
-        final_result = {
-            "ok": False,
-            "run_id": run_id,
-            "error": "max_attempts_reached",
-            "attempts": attempts,
-            "failovers": max(0, len(attempts) - 1),
-            "duration_sec": int(time.time()) - started_at,
-        }
-
-    # Save compact zero-secret run summary (without huge raw prompt/result body)
-    audit_record = {
-        "run_id": final_result["run_id"],
-        "started_at": utc_iso(started_at),
-        "ok": final_result["ok"],
-        "error": final_result.get("error"),
-        "final_env": final_result.get("final_env"),
-        "final_email": final_result.get("final_email"),
-        "model": final_result.get("model"),
-        "repo": args.repo or None,
-        "handoff_branch": final_result.get("handoff_branch"),
-        "failovers": final_result.get("failovers", 0),
-        "duration_sec": final_result.get("duration_sec", 0),
-        "prompt_preview": redact_secrets(prompt_text[:120].replace("\n", " ")),
-        "attempts": [
-            {
-                "attempt": a["attempt"],
-                "env_name": a["env_name"],
-                "status": a["status"],
-                "duration_sec": a["duration_sec"],
-                "cooldown_until_iso": a.get("cooldown_until_iso"),
-                "abort_reason": a.get("abort_reason"),
-                "timings_ms": a.get("timings_ms"),
-            }
-            for a in attempts
-        ],
-    }
-    try:
-        save_run_record(audit_record)
-    except Exception:
-        pass
-
-    if interrupted_code is not None:
-        if interrupted_code != 141:
-            log_err("ABORTED run_id={} | {}".format(final_result["run_id"], final_result.get("error")), args.quiet)
-        sys.exit(interrupted_code)
-
-    try:
-        if args.json_mode:
-            print(json.dumps(final_result, indent=2, ensure_ascii=False))
-        else:
-            if final_result["ok"]:
-                log_err(
-                    "DONE run_id={} | env={} | model={} | failovers={} | {}s".format(
-                        final_result["run_id"],
-                        final_result["final_env"],
-                        final_result.get("model") or "-",
-                        final_result["failovers"],
-                        final_result["duration_sec"],
-                    ),
-                    args.quiet,
-                )
-                print(final_result.get("result", ""))
-            else:
-                log_err(
-                    "FAILED run_id={} | error={} | failovers={} | detail={}".format(
-                        final_result["run_id"],
-                        final_result.get("error"),
-                        final_result.get("failovers", 0),
-                        redact_secrets(final_result.get("detail") or final_result.get("earliest_resume_iso") or "", 300),
-                    ),
-                    False,
-                )
-                sys.exit(1)
-    except BrokenPipeError:
-        sys.exit(141)
-
-
 if __name__ == "__main__":
-    main()
+    # No plaintext shell, manual repository path, or legacy unguarded handoff.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    if len(sys.argv) != 3 or sys.argv[1] != "--device":
+        print(json.dumps({"ok":False,"error":"use_isolated_client"}))
+        sys.exit(2)
+    from fleet_gateway import admin_cli
+    sys.exit(admin_cli(sys.argv[1:]))

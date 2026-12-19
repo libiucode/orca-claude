@@ -6,8 +6,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
 echo "=== 1/7 Shell syntax checks (bash -n) ==="
-bash -n \
+for script in \
   "${ROOT}"/server/entrypoint.sh \
+  "${ROOT}"/server/isolated/build-image.sh \
+  "${ROOT}"/server/isolated/orca-{daily,daily-ssh,quota-read} \
   "${ROOT}"/server/setup-server.sh \
   "${ROOT}"/server/single/*.sh \
   "${ROOT}"/server/bin/fleet-status.sh \
@@ -33,14 +35,17 @@ bash -n \
   "${ROOT}"/scripts/pack-client.sh \
   "${ROOT}"/scripts/init-firefox-signin-profile.sh \
   "${ROOT}"/tests/test_client_cli.sh \
-  "${ROOT}"/tests/test_single_mode_and_delivery.sh
+  "${ROOT}"/tests/test_single_mode_and_delivery.sh; do
+    bash -n "$script"
+  done
 echo "ok   - all shell scripts passed bash -n"
 
 echo "=== 2/7 Python bytecode compilation (py_compile) ==="
 python3 -m py_compile \
-  "${ROOT}/server/bin/fleet_probe.py" \
+  "${ROOT}"/server/bin/fleet_*.py "${ROOT}"/client/fleet_*.py \
   "${ROOT}/server/bin/fleet-run.py" \
   "${ROOT}/server/bin/egress-guard.py" \
+  "${ROOT}/server/bin/mihomo_config_check.py" \
   "${ROOT}/server/bin/local-doh-dns.py" \
   "${ROOT}/server/bin/orca-supervisor.py" \
   "${ROOT}/server/bin/handoff-wip.sh" \
@@ -55,11 +60,14 @@ python3 -m py_compile \
   "${ROOT}/tests/test_v27_firefox_and_contracts.py" \
   "${ROOT}/tests/test_v28_hardening.py" \
   "${ROOT}/tests/test_v281_convergence.py" \
-  "${ROOT}/tests/test_v282_signoff.py"
+  "${ROOT}/tests/test_v282_signoff.py" \
+  "${ROOT}/tests/test_v29_cage027_sync.py"
 echo "ok   - all Python scripts compiled cleanly"
 
 echo "=== 3/7 Fleet probe + egress-guard + local-doh-dns + v2.4..v2.8.2 unit tests ==="
 python3 -m unittest \
+  tests/test_site.py \
+  tests/test_isolation.py \
   tests/test_fleet_probe_rtt.py \
   tests/test_egress_guard.py \
   tests/test_local_doh_dns.py \
@@ -69,7 +77,8 @@ python3 -m unittest \
   tests/test_v27_firefox_and_contracts.py \
   tests/test_v28_hardening.py \
   tests/test_v281_convergence.py \
-  tests/test_v282_signoff.py -v
+  tests/test_v282_signoff.py \
+  tests/test_v29_cage027_sync.py -v
 
 echo "=== 4/7 Fleet runtime, secrets hygiene & signal cleanup tests ==="
 python3 -W error::ResourceWarning -m unittest tests/test_fleet_run.py
@@ -83,7 +92,7 @@ bash "${ROOT}/tests/test_single_mode_and_delivery.sh"
 
 echo "=== 7/7 UsageHub dashboard & quota-bridge unit tests (npm test) ==="
 if command -v node >/dev/null 2>&1 && [ -d "${ROOT}/usage-hub" ]; then
-  (cd "${ROOT}/usage-hub" && npm test)
+  (cd "${ROOT}/usage-hub" && env -u NO_COLOR npm test)
 else
   echo "SKIP: node not installed"
 fi

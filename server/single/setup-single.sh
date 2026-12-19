@@ -274,6 +274,13 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   exit 0
 fi
 
+# A personal host installation must never re-own existing managed state.
+if [ -e "$FLEET_ROOT/isolation-v29" ] || [ -L "$FLEET_ROOT/isolation-v29" ] ||
+   [ -e /opt/orca-fleet/isolation-v29 ] || [ -L /opt/orca-fleet/isolation-v29 ]; then
+  echo "Existing managed workers. Refusing a single-mode host installation." >&2
+  exit 2
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: please run as root (sudo bash server/setup-server.sh --mode single)" >&2
   exit 1

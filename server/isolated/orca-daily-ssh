@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+test "$#" -eq 0 && test "${SSH_ORIGINAL_COMMAND-}" = fleet-v1 || exit 77
+exec /usr/bin/sudo -n /usr/local/sbin/orca-daily

@@ -50,15 +50,11 @@ class TestV25HardeningAndBaseline(unittest.TestCase):
 
     def test_compose_killswitch_add_instance_and_single_hardening(self):
         dc = (ROOT / "server" / "docker-compose.example.yml").read_text(encoding="utf-8")
-        for needle in (
-            'com.docker.network.bridge.enable_icc: "false"',
-            "no-new-privileges:true",
-            "pids_limit: 512",
-            "mem_limit: 3g",
-            "NODE_USE_ENV_PROXY=1",
-            "cap_drop:",
-        ):
-            self.assertIn(needle, dc, msg="Missing in docker-compose.example.yml: " + needle)
+        self.assertIn('com.docker.network.bridge.enable_icc: "false"', dc)
+        self.assertIn("ORCA_SERVICE_IMAGE:?", dc)
+        self.assertNotIn("claude-1:", dc)
+        self.assertNotIn("/run/secrets", dc)
+        # Actual worker restrictions are checked on the rendered service in test_site.
 
         ks = (ROOT / "server" / "bin" / "apply-killswitch.sh").read_text(encoding="utf-8")
         # Must restrict intra-bridge traffic strictly to mihomo IP (block peer-to-peer lateral access)
@@ -121,7 +117,7 @@ class TestV25HardeningAndBaseline(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, msg=p.stderr)
         d = json.loads(p.stdout)
-        self.assertEqual(d["version"], "2.8.2")
+        self.assertEqual(d["version"], "2.9.0")
 
 
 if __name__ == "__main__":

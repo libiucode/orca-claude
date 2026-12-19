@@ -1,0 +1,23 @@
+# Build with a local, already provisioned base image. No network or account files.
+ARG BASE
+FROM ${BASE}
+USER root
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY fleet_session.py fleet_snapshot.py fleet_task.py /opt/fleet-tools/
+RUN set -eu; test -x /opt/claude-code/claude; test -x /opt/orca-server/bin/orca-ide; \
+    install -m 755 /usr/local/share/orca/egress-probe.sh /usr/local/bin/orca-egress-probe; \
+    install -d -m 755 /run/fleet-work /run/fleet-control /run/orca-dns /run/orca-proxy /etc/gost /workspace; \
+    chmod 755 /usr/local/bin/entrypoint.sh /opt/fleet-tools; \
+    chmod 644 /opt/fleet-tools/*.py; \
+    rm -f /usr/local/bin/claude; \
+    printf '%s\n' '#!/bin/sh' 'exec /usr/bin/python3 -I -B /opt/fleet-tools/fleet_session.py "$@"' > /usr/local/bin/claude; \
+    chmod 755 /usr/local/bin/claude; \
+    test "$(stat -c %u:%g:%a /opt/claude-code/claude)" = 0:0:755; \
+    rm -f /etc/localtime; touch /etc/localtime /etc/timezone; \
+    /usr/sbin/groupadd -g 62001 orcamodel; \
+    chown root:root /opt/claude-code; chmod 0755 /opt/claude-code; \
+    /opt/claude-code/claude --version > /opt/fleet-tools/version; \
+    chmod 0644 /opt/fleet-tools/version; \
+    test "$(stat -c %u:%g:%a /opt/claude-code)" = 0:0:755
+ENV ORCA_READONLY_ROOT=1
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

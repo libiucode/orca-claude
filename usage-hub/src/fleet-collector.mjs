@@ -366,14 +366,14 @@ function readQuotaJson(stateDir) {
  * Every node found in /instances/claude-*, /state/quota.json or /state/cooldown.json is
  * registered in account_quotas so all nodes are always listed, even without quota.json data.
  */
-export function collectFleetQuotas(store, { instancesDir = "", stateDir = "", emailMap = null } = {}) {
+export function collectFleetQuotas(store, { instancesDir = "", stateDir = "", emailMap = null, validatedQuotas = null } = {}) {
   const report = { quotas_updated: 0, nodes: [] };
   const metaByInst = new Map();
   for (const inst of listFleetInstanceDirs(instancesDir)) {
     metaByInst.set(inst, readClaudeAccountMeta(path.join(instancesDir, inst, "home")));
   }
-  const qData = readQuotaJson(stateDir);
-  const cooldowns = readCooldowns(stateDir);
+  const qData = validatedQuotas ?? readQuotaJson(stateDir);
+  const cooldowns = validatedQuotas ? new Map() : readCooldowns(stateDir);
   const names = new Set([...metaByInst.keys(), ...cooldowns.keys()]);
   for (const k of Object.keys(qData)) if (/^claude-[A-Za-z0-9_-]+$/.test(k)) names.add(k);
 

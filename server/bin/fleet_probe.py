@@ -1,16 +1,5 @@
-"""Shared host-side probe core for fleet-status.sh / fleet-pick.sh / fleet-repos.sh.
-
-Runs on the US host (root, Python >= 3.8, stdlib only).
-
-Strategy
-  * 1x `docker ps` + 1x batched `docker inspect`; everything else is read straight
-    from the host's /proc, cgroupfs and /proc/<container-init-pid>/root.
-  * The fast path may only assert what it can prove. Anything unexpected raises
-    `Uncertain` and that one container falls back to the original in-container
-    `docker exec` probe (all containers in parallel), so answers never get looser.
-  * Locks, processes, cooldown/quota, proxy port, container state and the
-    kill-switch are read live on every call and are NEVER cached. The only cached
-    value is a positive result of the slow `claude auth status` fallback.
+"""Collect only a status bit and subscription class from each node.
+Policy, host network and process state must be verifiable on every admission.
 """
 import fcntl
 import json
@@ -23,6 +12,11 @@ import sys
 import tempfile
 import threading
 import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fleet_policy
+import fleet_firewall
+import fleet_profile
 
 FLEET_ROOT = pathlib.Path(os.environ.get("FLEET_ROOT") or "/opt/orca-fleet")
 INSTANCE_PREFIX = (os.environ.get("INSTANCE_PREFIX") or "orca").strip() or "orca"
@@ -55,28 +49,6 @@ PROXY_PORT_HEX = "46A0"  # 18080
 CPU_SAMPLE_SEC = 0.1
 MAX_JSON_BYTES = 64 * 1024 * 1024
 GIT_PARALLEL = 8
-
-# Verbatim in-container probe of the original fleet-status.sh (fallback / --deep).
-PROBE_SCRIPT = r"""
-TZ_VAL=$(cat /etc/timezone 2>/dev/null || echo "$TZ")
-PROXY_OK=0
-(echo -n >/dev/tcp/127.0.0.1/18080) >/dev/null 2>&1 && PROXY_OK=1
-PRINT_CLAUDE=$(ps -eo comm=,args= | awk '($1=="claude" || $2 ~ /(^|\/)claude$/) && ($0 ~ /(^|[[:space:]])(-p|--print)([[:space:]]|$)/) {c++} END{print c+0}')
-WORKER_CLAUDE=$(ps -eo comm=,args= | awk '($1 ~ /^orca-provider-e/ || $0 ~ /orca-provider-exec/) || (($1=="claude" || $2 ~ /(^|\/)claude$/) && ($0 ~ /--input-format/)) {c++} END{print c+0}')
-TUI_CLAUDE=$(ps -eo comm=,args= | awk '($1=="claude" || $2 ~ /(^|\/)claude$/) && ($0 !~ /(^|[[:space:]])(-p|--print)([[:space:]]|$)/) && ($0 !~ /--input-format/) {c++} END{print c+0}')
-LAST_JSONL_AGE=999999
-if [ "$TUI_CLAUDE" -gt 0 ] || [ "$WORKER_CLAUDE" -gt 0 ]; then
-  NEWEST_TS=$(find /home/coder/.claude/projects -name "*.jsonl" -printf "%T@\n" 2>/dev/null | sort -rn | head -n 1 | cut -d. -f1)
-  if [ -n "$NEWEST_TS" ]; then
-    NOW_TS=$(date +%s)
-    LAST_JSONL_AGE=$((NOW_TS - NEWEST_TS))
-  fi
-fi
-REPOS=$(find /home/coder/workspaces -mindepth 1 -maxdepth 2 -name .git -type d 2>/dev/null | sed 's|/.git$||; s|^/home/coder/workspaces/||' | sort | tr '\n' ',' | sed 's/,$//')
-AUTH_JSON=$(claude auth status --json 2>/dev/null || echo "{}")
-printf "TZ=%s\nPROXY_OK=%s\nPRINT_CLAUDE=%s\nWORKER_CLAUDE=%s\nTUI_CLAUDE=%s\nLAST_JSONL_AGE=%s\nREPOS=%s\nAUTH_JSON=%s\n" \
-  "$TZ_VAL" "$PROXY_OK" "$PRINT_CLAUDE" "$WORKER_CLAUDE" "$TUI_CLAUDE" "$LAST_JSONL_AGE" "$REPOS" "$(echo "$AUTH_JSON" | tr -d "\n")"
-"""
 
 EGRESS_CMD = ("curl -4 -fsSL --no-keepalive --max-time 10 "
               "\"http://ip-api.com/json/?fields=status,query,country,city,isp,as,proxy,hosting\"")
@@ -164,9 +136,9 @@ def check_lock_active(inst):
     if not path.exists():
         return False, ""
     try:
-        fd = os.open(str(path), os.O_RDWR)
+        fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW)
     except Exception:
-        return False, ""
+        return True, "unreadable"
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -182,6 +154,28 @@ def check_lock_active(inst):
         os.close(fd)
 
 
+def check_session_lock_active(inst):
+    """Non-blocking shared flock probe on the container's shared session.lock.
+    Detects native Orca remote Claude sessions (or any in-container claude holding session.lock)
+    so managed dispatch skips busy nodes and never collides on the same account."""
+    path = STATE_DIR.parent / "isolation-v29" / "permits" / inst / "session.lock"
+    if not path.exists():
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+    finally:
+        os.close(fd)
+
+
 def normalize_quota(q_raw, now):
     if not isinstance(q_raw, dict):
         q_raw = {}
@@ -190,13 +184,13 @@ def normalize_quota(q_raw, now):
     fh_pct = q_raw.get("five_hour_pct")
     fh_status = q_raw.get("five_hour_status") or ""
     if fh_reset and fh_reset <= now:
-        fh_pct = 0.0
-        fh_status = "allowed"
+        fh_pct = None
+        fh_status = "expired"
     sd_pct = q_raw.get("seven_day_pct")
     sd_status = q_raw.get("seven_day_status") or ""
     if sd_reset and sd_reset <= now:
-        sd_pct = 0.0
-        sd_status = "allowed"
+        sd_pct = None
+        sd_status = "expired"
     return {
         "five_hour_pct": fh_pct,
         "five_hour_resets_at": fh_reset,
@@ -562,61 +556,6 @@ def docker_stats():
 
 # ---------------------------------------------------------------- claude login
 
-def env_overrides_auth(names):
-    return any(n.startswith(("ANTHROPIC_", "CLAUDE_")) for n in names)
-
-
-def auth_from_files(rootfd, env_names):
-    """Reproduce `claude auth status` for a plain claude.ai login.
-
-    Only ever asserts a positive login; "not logged in" and every unusual setup
-    go to the real CLI. Raises Uncertain with .ident = credential file identity."""
-    ident = None
-    try:
-        if env_overrides_auth(env_names):
-            raise Uncertain("auth-related environment variables")
-        cred, ident = json_beneath(rootfd, "/home/coder/.claude/.credentials.json")
-        oauth = (cred or {}).get("claudeAiOauth")
-        if not isinstance(oauth, dict) or not oauth.get("accessToken") \
-                or "user:inference" not in (oauth.get("scopes") or []):
-            raise Uncertain("no usable claude.ai credentials")
-        for p in ("/home/coder/.claude/settings.json", "/etc/claude-code/managed-settings.json"):
-            conf = json_beneath(rootfd, p)[0] or {}
-            if conf.get("apiKeyHelper") or env_overrides_auth(conf.get("env") or {}):
-                raise Uncertain("auth overridden in " + p)
-        sub, limit_tier = oauth.get("subscriptionType"), str(oauth.get("rateLimitTier") or "")
-        if sub == "pro":
-            tier = "pro"
-        elif sub == "max" and limit_tier.endswith(("_max_5x", "_max_20x")):
-            tier = "max_" + limit_tier.rsplit("_", 1)[1]
-        else:
-            raise Uncertain("unmapped subscription tier")
-        account = (json_beneath(rootfd, "/home/coder/.claude.json")[0] or {}).get("oauthAccount")
-        email = account.get("emailAddress") if isinstance(account, dict) else None
-        if not email or not isinstance(email, str):
-            raise Uncertain("no account email on disk")
-        return {"loggedIn": True, "email": email, "tier": tier}
-    except Uncertain as e:
-        e.ident = ident
-        raise
-
-
-def parse_auth(text):
-    try:
-        a = json.loads(text)
-        return {"loggedIn": bool(a.get("loggedIn")), "email": a.get("email") or "",
-                "tier": a.get("planTier") or a.get("subscriptionType") or ""}
-    except Exception:
-        return {"loggedIn": False, "email": "", "tier": ""}
-
-
-def cache_ttl():
-    try:
-        return min(300.0, max(0.0, float(os.environ.get("FLEET_STATUS_CACHE_TTL", "30"))))
-    except ValueError:
-        return 0.0
-
-
 def atomic_locked_json_merge(target_path, lock_name, updates, mode=0o600):
     """Acquire flock(LOCK_EX) on an O_NOFOLLOW 0600 lock file, merge updates into existing JSON,
     and write atomically via mkstemp + fchmod + fsync + os.replace."""
@@ -675,11 +614,6 @@ def atomic_locked_json_merge(target_path, lock_name, updates, mode=0o600):
                 pass
 
 
-def save_auth_cache(entries):
-    """Locked, atomic, 0600, best effort. Contains no tokens."""
-    atomic_locked_json_merge(AUTH_CACHE, "auth-probe-cache.lock", entries, mode=0o600)
-
-
 # ------------------------------------------------------------------ collection
 
 class Container:
@@ -733,7 +667,7 @@ def list_containers():
         c = Container(line)
         if c.name in mihomo_names:
             mihomo = c.state
-        elif any(c.name.startswith(pfx) for pfx in node_prefixes):
+        elif any(c.name.startswith(pfx) for pfx in node_prefixes) and fleet_policy.NODE.fullmatch(c.inst):
             conts.append(c)
     live = {c.name: c for c in conts if c.state in ("running", "paused")}
     if live:
@@ -746,50 +680,19 @@ def list_containers():
     return mihomo, conts
 
 
-def exec_probe(c):
-    rc, out, _ = run(["docker", "exec", "-u", "coder", c.name, "bash", "-lc", PROBE_SCRIPT], timeout=12)
-    if rc != 0:
-        return None
-    kv = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
-    return {
-        "tz": kv.get("TZ", ""),
-        "proxy": kv.get("PROXY_OK") == "1",
-        "print": int(kv.get("PRINT_CLAUDE") or 0),
-        "worker": int(kv.get("WORKER_CLAUDE") or 0),
-        "tui": int(kv.get("TUI_CLAUDE") or 0),
-        "has_tool_child": False,
-        "age": int(kv.get("LAST_JSONL_AGE") or 999999),
-        "repos": [r for r in kv.get("REPOS", "").strip().split(",") if r],
-        "repo_git_lock": False,
-        "repo_recent_age": 999999,
-        "auth": parse_auth(kv.get("AUTH_JSON", "{}")),
-    }
-
-
 def probe_auth(c, cache, ttl):
+    if fleet_policy.state(STATE_DIR, c.inst)["status"] == "running":
+        return {"verified": False, "loggedIn": False, "email": "", "tier": ""}
+    rc, out, _ = run(["docker", "exec", "-u", "1001:62001", "-w", "/", c.name,
+                      "/usr/bin/python3", "-I", "-B", "/opt/fleet-tools/fleet_task.py", "status"], timeout=14)
     try:
-        return auth_from_files(c.rootfd, c.env_names)
-    except Uncertain as e:
-        key = [c.cid, c.pid, e.ident]
-    hit = cache.get(c.inst)
-    if cache_hit(hit, key, ttl):
-        c.auth_cache_entry = hit
-        return hit["auth"]
-    rc, out, _ = run(["docker", "exec", "-u", "coder", c.name, "bash", "-lc",
-                      "claude auth status --json 2>/dev/null || echo '{}'"], timeout=12)
-    auth = parse_auth(out if rc == 0 else "{}")
-    if auth["loggedIn"] and key[2] and ttl > 0:
-        c.auth_cache_entry = {"key": key, "ts": time.time(), "auth": auth}
-    return auth
-
-
-def cache_hit(hit, key, ttl):
-    """A cache entry counts only for this container boot and this credential file."""
-    try:
-        return key[2] is not None and hit["key"] == key and 0 <= time.time() - hit["ts"] < ttl \
-            and hit["auth"]["loggedIn"] is True
-    except (TypeError, KeyError):
-        return False
+        obj = json.loads(out)
+        tier = obj.get("tier")
+        return {"verified": rc == 0 and obj.get("verified") is True,
+                "loggedIn": rc == 0 and obj.get("loggedIn") is True, "email": "",
+                "tier": tier if tier in ("free", "pro", "max", "team", "enterprise") else ""}
+    except Exception:
+        return {"loggedIn": False, "email": "", "tier": ""}
 
 
 def probe_container(c, procs, cache, ttl, target_repo=""):
@@ -807,7 +710,7 @@ def probe_container(c, procs, cache, ttl, target_repo=""):
             n_worker = sum(1 for k, _ in mine if k == "worker")
             n_tui = sum(1 for k, _ in mine if k == "tui")
             has_tool_child = any(hc for _, hc in mine)
-            repos = list_repos(c.rootfd)
+            repos = []
             repo_git_lock, repo_recent_age = (
                 repo_activity_check(c.rootfd, target_repo)
                 if target_repo and target_repo in repos
@@ -827,10 +730,12 @@ def probe_container(c, procs, cache, ttl, target_repo=""):
             }
         except (OSError, ValueError) as e:
             raise Uncertain(str(e))
-        c.probe["auth"] = probe_auth(c, cache, ttl)
+        c.probe["runtime_checked"] = fleet_profile.check(c.inst)
+        c.probe["auth"] = (probe_auth(c, cache, ttl) if c.probe["runtime_checked"] else
+                           {"verified":False,"loggedIn":False,"tier":""})
     except Uncertain as e:
         c.why = str(e)
-        c.probe = exec_probe(c)
+        c.probe = None
 
 
 def rtt_ttl():
@@ -927,20 +832,16 @@ def save_rtt_cache(rtt_updates):
 def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, deep=False,
             rtt_async=False, rtt_skip=(), target_repo=""):
     now = int(time.time())
-    ks_wait = background(lambda: run(["iptables", "-L", "ORCA-KILLSWITCH", "-n"]))
+    ks_wait = background(fleet_firewall.verify)
     stats_wait = background(docker_stats) if deep else None
     mihomo, conts = list_containers()
     running = [c for c in conts if c.running]
-    ttl = cache_ttl()
-    cache = load_state(AUTH_CACHE.name) if ttl and not fresh else {}
-    cache = cache if isinstance(cache, dict) else {}
+    cache, ttl = {}, 0
 
     for c in conts:
         if c.state not in ("running", "paused"):
             continue
         try:
-            if deep:
-                raise Uncertain("--deep")
             c.attach()
         except Uncertain as e:
             c.why = str(e)
@@ -964,7 +865,7 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
             ["docker", "exec", "-u", "coder", c.name, "bash", "-lc", EGRESS_CMD], timeout=14), running))
 
     try:
-        procs = None if deep else scan_claude_procs()
+        procs = scan_claude_procs()
     except OSError:
         procs = None
     parallel(lambda c: probe_container(c, procs, cache, ttl, target_repo=target_repo), running)
@@ -990,14 +891,15 @@ def collect(want_cpu=True, check_egress=False, check_rtt=False, fresh=False, dee
             except ValueError:
                 egress[c.name] = {"error": "invalid_json"}
 
-    entries = {c.inst: c.auth_cache_entry for c in running if c.auth_cache_entry}
-    if ttl and any(cache.get(k) is not v for k, v in entries.items()):
-        save_auth_cache(entries)
 
-    rc_ks, ks_out, _ = ks_wait()
-    killswitch = rc_ks == 0 and "DROP" in ks_out
+    killswitch = ks_wait() is True
     # Read last, so the answer is as fresh as possible when a caller acts on it.
-    cooldowns, quotas = load_state("cooldowns.json"), load_state("quota.json")
+    try:
+        cooldowns, quotas = (json.loads((STATE_DIR / fn).read_text()) for fn in ("cooldowns.json", "quota.json"))
+        if not isinstance(cooldowns, dict) or not isinstance(quotas, dict):
+            raise ValueError()
+    except (OSError, ValueError):
+        cooldowns, quotas, killswitch = {}, {}, False
     baselines = load_state("egress_baseline.json")
     baselines = baselines if isinstance(baselines, dict) else {}
     rtt_cache = load_state(RTT_CACHE.name)
@@ -1076,6 +978,7 @@ def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egre
     wm_rem = max(0, int(cd.get("warmup_until", 0)) - now)
     q = normalize_quota(quotas.get(c.inst), now)
     lock_active, lock_meta = check_lock_active(c.inst)
+    session_lock_active = check_session_lock_active(c.inst)
     eb = egress_baseline if isinstance(egress_baseline, dict) else {}
     info = {
         "instance": c.inst,
@@ -1095,9 +998,10 @@ def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egre
         "active_claude_procs": 0,
         "idle_tui_procs": 0,
         "lock_active": lock_active,
+        "session_lock_active": session_lock_active,
         "lock_meta": lock_meta,
-        "busy": lock_active,
-        "busy_reason": "busy(lock)" if lock_active else "",
+        "busy": lock_active or session_lock_active,
+        "busy_reason": "busy(lock)" if lock_active else ("busy(session)" if session_lock_active else ""),
         "tz": "",
         "repos": [],
         "in_cooldown": cd_rem > 0,
@@ -1147,15 +1051,21 @@ def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egre
                 info["busy_reason"] = "busy(ui)"
         info["repos"] = p["repos"]
         info["claude_logged_in"] = p["auth"]["loggedIn"]
-        info["claude_email"] = p["auth"]["email"]
+        info["auth_checked"] = p["auth"].get("verified") is True
+        info["claude_email"] = ""
         info["claude_tier"] = p["auth"]["tier"]
 
     reasons = []
+    info["runtime_checked"] = bool(p and p.get("runtime_checked") is True)
+    if not info["runtime_checked"]:
+        reasons.append("unverified_runtime")
     if not info["running"]:
         reasons.append("not_running")
     if not info["proxy_bridge_ok"]:
         reasons.append("proxy_bridge_down")
-    if not info["claude_logged_in"]:
+    if info.get("auth_checked") is not True:
+        reasons.append("authentication_unverified")
+    elif not info["claude_logged_in"]:
         reasons.append("not_logged_in")
     if info["busy"]:
         reasons.append(info["busy_reason"] or "busy")
@@ -1169,6 +1079,23 @@ def build_info(c, now, cooldowns, quotas, killswitch, egress, check_egress, egre
         reasons.append("quota_7d_exhausted({}m)".format(round((q["seven_day_resets_at"] - now) / 60.0, 1)))
     if not killswitch:
         reasons.append("killswitch_off")
+    decision = fleet_policy.state(STATE_DIR, c.inst)
+    hold = fleet_policy.quota_hold(STATE_DIR, c.inst)
+    info["policy_state"] = decision["status"]
+    info["review_required"] = decision["status"] == "review" or (
+        decision["status"] == "running" and not info["lock_active"])
+    if decision["status"] != "ready":
+        reasons.append("policy_" + decision["status"])
+    if hold:
+        reasons.append("quota_hold" if hold > 0 else "quota_state_invalid")
+    if info.get("active_worker_procs", 0) or info["idle_tui_procs"]:
+        reasons.append("existing_session")
+    if info["lock_active"] and info["active_claude_procs"]:
+        reasons.append("active_session")
+    if info["lock_active"] and info.get("session_lock_active"):
+        reasons.append("busy(session)")
+    if not info.get("egress_baseline_locked"):
+        reasons.append("missing_baseline")
     if check_egress and egress and egress.get("error"):
         reasons.append("egress_failed")
     info["block_reasons"] = reasons
@@ -1416,75 +1343,14 @@ def cmd_pick(argv):
 
 # ---------------------------------------------------------------------- repos
 
-def container_repos(c):
-    try:
-        c.attach()
-        return list_repos(c.rootfd)
-    except Uncertain:
-        return (exec_probe(c) or {}).get("repos", [])
-    finally:
-        if c.rootfd is not None:
-            os.close(c.rootfd)
-
-
-def relay_head(bare):
-    for ref in ("refs/heads/fleet/latest", "--all"):
-        rc, line, _ = run(["git", "--git-dir", str(bare), "log", "-1", "--format=%h|%cI|%s", ref], timeout=15)
-        if rc == 0 and line:
-            break
-    parts = line.split("|", 2) if rc == 0 else []
-    return parts if len(parts) == 3 else ["-", "-", "-"]
-
-
 def cmd_repos(argv):
-    relay_dir = FLEET_ROOT / "git-relay"
-    bares = [b for b in sorted(relay_dir.glob("*.git")) if b.is_dir()] if relay_dir.exists() else []
-    heads_wait = background(lambda: parallel(relay_head, bares, GIT_PARALLEL))
-    running = [c for c in list_containers()[1] if c.running]
-    holders = {}
-    for c, names in zip(running, parallel(container_repos, running)):
-        for r in names:
-            holders.setdefault(r, []).append("us-" + c.inst)
-
-    repos = []
-    for bare, (sha, cdate, subj) in zip(bares, heads_wait()):
-        name = bare.name[:-4]
-        try:
-            meta = json.loads((relay_dir / (name + ".sync.json")).read_text() or "{}")
-            last_writer = meta.get("last_writer") or "-"
-        except (OSError, ValueError, AttributeError):
-            last_writer = "-"
-        repos.append({
-            "repo": name,
-            "sha": sha,
-            "committed_at": cdate,
-            "subject": subj,
-            "last_writer": last_writer,
-            "containers": sorted(holders.pop(name, [])),
-            "in_relay": True,
-        })
-    for name, held in sorted(holders.items()):
-        repos.append({
-            "repo": name,
-            "sha": "-",
-            "committed_at": "-",
-            "subject": "(container-only, not pushed to /git-relay yet)",
-            "last_writer": "-",
-            "containers": sorted(held),
-            "in_relay": False,
-        })
-
+    from fleet_gateway import store
+    repos = store("owner", "records")
     if "--json" in argv:
         dump(repos)
-        return 0
-    if not repos:
-        print("No synced repos yet. Run `us-claude push <local-repo-dir>` to push one.")
-        return 0
-    fmt = "{:<18} {:<9} {:<14} {:<26} {}"
-    print(fmt.format("REPO", "SHA", "LAST_WRITER", "CONTAINERS", "LATEST_COMMIT"))
-    for r in repos:
-        conts = ",".join(r["containers"]) if r["containers"] else "(relay only)"
-        print(fmt.format(r["repo"][:18], r["sha"][:9], r["last_writer"][:14], conts[:26], r["subject"][:52]))
+    else:
+        for obj in repos:
+            print(obj["repo"], obj["source_id"], obj["base"])
     return 0
 
 

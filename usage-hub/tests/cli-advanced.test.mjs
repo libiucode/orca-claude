@@ -4,7 +4,7 @@
 // sandbox, local mock Hubs or the real Hub, and mock orca processes.
 
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1091,13 +1091,9 @@ describe("F. credential-free config & installers", () => {
   });
 
   test("install-client.ps1 parses cleanly with PowerShell when available", async (t) => {
-    const pwsh = ["pwsh", "powershell"].find((b) => {
-      try {
-        return Boolean(fs.statSync(path.join("/usr/bin", b)));
-      } catch {
-        return false;
-      }
-    });
+    const pwsh = ["pwsh", "powershell"].find((b) =>
+      !spawnSync(b, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { timeout: 10000 }).error
+    );
     if (!pwsh) return t.skip("PowerShell not installed on this host");
     const script = `$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${path.join(REPO, "scripts", "install-client.ps1")}', [ref]$null, [ref]$e); if ($e.Count) { $e | % { $_.Message }; exit 1 }`;
     const r = await new Promise((resolve) => execFile(pwsh, ["-NoProfile", "-Command", script], (err, so, se) => resolve({ code: err ? err.code : 0, out: so + se })));

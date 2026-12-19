@@ -103,6 +103,9 @@ write_plist() {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/bin/ssh</string>
+		<string>-F</string><string>none</string>
+		<string>-o</string><string>IdentitiesOnly=yes</string>
+		<string>-o</string><string>ForwardAgent=no</string>
 		<string>-N</string>
 		<string>-T</string>
 		<string>-o</string><string>BatchMode=yes</string>

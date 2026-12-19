@@ -14,7 +14,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # 1. Align container timezone with residential proxy region
 TARGET_TZ="${TZ:-America/Los_Angeles}"
-if [ -f "/usr/share/zoneinfo/${TARGET_TZ}" ]; then
+if [ "${ORCA_READONLY_ROOT:-0}" != 1 ] && [ -f "/usr/share/zoneinfo/${TARGET_TZ}" ]; then
   ln -snf "/usr/share/zoneinfo/${TARGET_TZ}" /etc/localtime
   echo "${TARGET_TZ}" > /etc/timezone
   chmod 644 /etc/timezone 2>/dev/null || true
@@ -65,7 +65,7 @@ done
   '
 
 # v2.8 (P2-05): Keep /opt/claude-code binary root-owned and non-writable by coder (0755)
-if [ -d /opt/claude-code ]; then
+if [ "${ORCA_READONLY_ROOT:-0}" != 1 ] && [ -d /opt/claude-code ]; then
   chown -R root:root /opt/claude-code
   chmod 755 /opt/claude-code
   if [ -f /opt/claude-code/claude ]; then
@@ -74,7 +74,7 @@ if [ -d /opt/claude-code ]; then
 fi
 
 # Backward-compatible bridge between neutral RELAY_MOUNT_DIR (default /srv/relay) and legacy /git-relay
-if [ "${RELAY_DIR}" != "/git-relay" ]; then
+if [ "${ORCA_READONLY_ROOT:-0}" != 1 ] && [ "${RELAY_DIR}" != "/git-relay" ]; then
   if [ -d "${RELAY_DIR}" ] && [ ! -e /git-relay ]; then
     ln -sfn "${RELAY_DIR}" /git-relay
   elif [ -d /git-relay ] && [ ! -e "${RELAY_DIR}" ]; then
@@ -458,7 +458,7 @@ PROXY_EOF
   # Preserves Docker embedded DNS in /etc/resolv.conf.docker and switches /etc/resolv.conf
   # in-place to `nameserver 127.0.0.1` once ready.
   if [ "${ORCA_LOCAL_DNS_STUB:-1}" != "0" ] && [ -x /usr/local/bin/local-doh-dns.py ]; then
-    if [ -f /etc/resolv.conf ] && grep -E '^nameserver[[:space:]]+' /etc/resolv.conf | grep -qvE '^nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)'; then
+    if [ "${ORCA_READONLY_ROOT:-0}" != 1 ] && [ -f /etc/resolv.conf ] && grep -E '^nameserver[[:space:]]+' /etc/resolv.conf | grep -qvE '^nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)'; then
       cp /etc/resolv.conf /etc/resolv.conf.docker
       chmod 644 /etc/resolv.conf.docker
     fi
@@ -470,6 +470,11 @@ PROXY_EOF
     export ORCA_DNS_STATUS_FILE="${ORCA_DNS_STATUS_FILE:-/run/orca-dns/status.json}"
     _assert_safe_path_nofollow "${ORCA_DNS_STATUS_FILE}"
     SUPERVISOR_ARGS+=(--enable-dns)
+    if [ "${ORCA_READONLY_ROOT:-0}" = 1 ]; then
+      # Static read-only resolv.conf points exclusively to the supervised local resolver.
+      grep -qx 'nameserver 127.0.0.1' /etc/resolv.conf
+      SUPERVISOR_ARGS+=(--resolv-conf /var/log/orca-resolv.local --docker-resolv /etc/resolv.conf.docker)
+    fi
     echo "[orca-node] Local proxy-aware DoH DNS stub configured on 127.0.0.1:53 (user=_proxy, docker backup: /etc/resolv.conf.docker)"
   fi
 elif [ "${ORCA_ALLOW_DIRECT_EGRESS:-0}" = "1" ]; then
@@ -482,11 +487,15 @@ else
 fi
 
 # Install the egress RTT probe if shipped next to the entrypoint in the image.
-if [ -f /usr/local/share/orca/egress-probe.sh ]; then
+if [ "${ORCA_READONLY_ROOT:-0}" != 1 ] && [ -f /usr/local/share/orca/egress-probe.sh ]; then
   install -m 755 /usr/local/share/orca/egress-probe.sh /usr/local/bin/orca-egress-probe
 fi
 
 # Support GHCR public base image: unpack read-only mounted headless Orca Server tarball if needed.
+if [ "${ORCA_READONLY_ROOT:-0}" = 1 ] && [ ! -x /opt/orca-server/bin/orca-ide ]; then
+  echo "Read-only nodes require a prepared server image." >&2
+  exit 1
+fi
 if [ ! -x /opt/orca-server/bin/orca-ide ]; then
   if [ -f /opt/orca-cache/orca-server-linux-x64.tar.gz ]; then
     install -d -m 755 /opt/orca-server

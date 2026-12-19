@@ -1,3 +1,5 @@
+> **托管集群 2.9 起适用[新版手册](ISOLATION.md)。** 下文保留为早期部署资料。托管环境已停用共享中转、自动换号、自动合并和日常 SSH 管理权限。请勿在现有集群直接执行旧版安装或重置命令。
+
 # 标准隔离浏览器上号清单（Sign-In Checklist）
 
 > **合规说明**：本清单仅用于帮助账号持有人本人以干净、一致的网络与浏览器环境完成个人合法账号授权；`orca-claude` 与 AI 助手**绝不代登账号、绝不收集凭据、绝不绕过任何 OAuth 或安全验证**。
@@ -30,31 +32,45 @@ orca-claude doctor
 
 ---
 
-## 首选方案：纯净原版 Firefox ESR 独立 Profile 登录（v2.7 推荐）
+## 首选方案：纯净原版 Firefox ESR 独立 Profile 登录（回归原生默认偏好）
 
-> **实测背景**：近期 Chromium 156+ 在 OAuth / 第三方账号登录流程中频繁出现 **`Couldn't complete sign-in`** 或 **`We couldn't verify your browser`** 校验拦截（尤其在独立干净 Profile 或代理环境下）。优先使用**纯净原版 Firefox ESR** 搭配最小防泄露 `user.js` 独立 Profile 完成人工登录，可显著提高一次通过率并规避 WebRTC / QUIC / TRR 旁路泄露。
+> **实测背景**：近期 Chromium 156+ 在 OAuth / 第三方账号登录流程中频繁出现 **`Couldn't complete sign-in`** 或 **`We couldn't verify your browser`** 校验拦截（尤其在独立干净 Profile 或代理环境下）。优先使用**纯净原版 Firefox ESR** 独立 Profile 完成人工登录可显著提高通过率。
+>
+> **v2.9 / Claude-Cage v0.2.7-rc 风控修正（原生默认优于堆砌 `user.js`）**：当底层代理与防火墙（Kill-Switch + 本地 DoH Stub）已兜底网络隔离时，在 `user.js` 中人为堆砌 `intl.accept_languages`、`intl.locale.requested`、`network.trr.mode=5`、`network.http.http3.enable=false`、`media.peerconnection.enabled=false`、`browser.startup.page=0` 等覆盖项反而会形成显眼的「人工防关联模板」指纹。新版初始化脚本默认**不写任何非必要 `user.js` 覆盖项**，仅保持 `0700` 隔离目录、持久 `--profile <dir>`、`--no-remote`、零调试端口与自然环境变量继承；仅在确需浏览器侧直连 SOCKS5 代理时通过 `--socks-proxy` / `-SocksProxy` 写入最小代理配置。
 
-### 一键初始化干净 Firefox ESR Profile（生成 `user.js`，绝不代登）
+### 一键初始化 / 迁移干净 Firefox ESR Profile（绝不代登）
 
 ```bash
-# macOS / Linux（可选指定本地 SOCKS5 代理端口，如 1080）
-bash scripts/init-firefox-signin-profile.sh --socks-port 1080
+# macOS / Linux：默认创建纯净 0700 Profile（不写多余 user.js，保持 Firefox 原生默认）
+bash scripts/init-firefox-signin-profile.sh
 
-# 如需指定固定目录、代理主机或覆盖已有 user.js：
+# 如需显式指定 SOCKS5 代理（仅写入最小 SOCKS5 + socks_remote_dns=true）：
 bash scripts/init-firefox-signin-profile.sh \
   --dir ~/.orca-claude/firefox-profiles/claude-1 \
-  --socks-host 127.0.0.1 \
-  --socks-port 1080 \
-  --lang en-US \
-  --force
+  --socks-proxy 127.0.0.1:1080
+
+# 对旧版 v2.7 已登录 Profile 执行无损迁移（按精确旧键值移除冗余覆盖，保留 Cookie 与个人设置）：
+bash scripts/init-firefox-signin-profile.sh \
+  --dir ~/.orca-claude/firefox-profiles/claude-1 \
+  --migrate
+
+# 若检测到 WebDriver / Marionette / BiDi 自动化残留（如 remote.prefs.recommended.applied、
+# focusmanager.testmode、marionette.port、extensions.enabledScopes=5），安全清洗并触发扩展重扫：
+bash scripts/init-firefox-signin-profile.sh \
+  --dir ~/.orca-claude/firefox-profiles/claude-1 \
+  --clean-automation
 ```
 
 ```powershell
-# Windows PowerShell 5.1 / 7+（自动通过 icacls 收紧为当前用户专属权限）
-powershell -ExecutionPolicy Bypass -File .\client\windows\init-firefox-signin-profile.ps1 -SocksPort 1080
+# Windows PowerShell 5.1 / 7+（自动通过 icacls 收紧为当前用户专属权限，默认不写多余 user.js）
+powershell -ExecutionPolicy Bypass -File .\client\windows\init-firefox-signin-profile.ps1
+
+# 可选指定 SOCKS5 代理或清洗 WebDriver 自动化残留：
+powershell -ExecutionPolicy Bypass -File .\client\windows\init-firefox-signin-profile.ps1 -Dir "$env:USERPROFILE\.orca-claude\firefox-profiles\claude-1" -SocksProxy 127.0.0.1:1080
+powershell -ExecutionPolicy Bypass -File .\client\windows\init-firefox-signin-profile.ps1 -Dir "$env:USERPROFILE\.orca-claude\firefox-profiles\claude-1" -CleanAutomation
 ```
 
-脚本仅创建 `0700` 隔离目录与 `0600` 的 `user.js`（写入成对语言 `intl.accept_languages = "en-US,en"`、`intl.locale.requested = "en-US"`、禁用 WebRTC `media.peerconnection.enabled = false`、禁用 HTTP/3 `network.http.http3.enable = false`、禁用内置 TRR `network.trr.mode = 5`、以及 SOCKS5 远端解析 `network.proxy.socks_remote_dns = true` 与禁直连回退 `network.proxy.failover_direct = false`），随后只打印一条纯净原版启动命令：
+随后只打印一条纯净原版启动命令（语言与时区通过自然环境变量继承）：
 
 ```bash
 firefox --no-remote --profile "<profile_dir>"
@@ -62,10 +78,32 @@ firefox --no-remote --profile "<profile_dir>"
 
 ### 纯净原版 Firefox ESR 上号核对项
 
+- [ ] **保持原生默认偏好**：避免人为在 `user.js` 强行叠加语言/HTTP3/WebRTC/TRR/启动页覆盖项；已有 v2.7 Profile 请直接运行 `--migrate` 无损清理旧模板项；
+- [ ] **无 WebDriver 自动化残留**：脚本会自动检测 `prefs.js` / `user.js` 中的 Marionette/WebDriver 污染标记；若出现 `WARN`，请用 `--clean-automation` / `-CleanAutomation` 清洗（不会清空已登录 Cookie）；
 - [ ] **无控制端口**：启动命令绝不附加 `--remote-debugging-port`、Marionette、BiDi 或任何远程调试端口；
 - [ ] **无自动化扩展**：Profile 内不安装任何自动化插件、Header 篡改扩展或脚本注入器；
 - [ ] **不改 UA**：保持原版 Firefox ESR 自然 User-Agent，绝不伪造浏览器指纹；
 - [ ] **由本人完成操作**：在弹出的原版浏览器窗口中直接粘贴官方登录链接，由账号持有人本人完成验证与授权。
+
+### 跨浏览器迁移红线（严禁零成本搬运 Cookie）
+
+- [ ] **零 Cookie / 存储搬运**：从 Chrome / Chromium 迁移到 Firefox ESR 时，**严禁**导出、导入或复制 `claude.ai`、`anthropic.com` 或 Google 账号的 Cookie、IndexedDB 与 `localStorage`。跨浏览器内核移植既有 Session 会导致 TLS/HTTP2/JS 引擎指纹突变，极易触发账号风控或强制登出。**必须在独立干净的 Firefox ESR Profile 内由本人原生完成一次完整登录**。
+
+### Debian / Ubuntu 远程桌面或容器锁定 Firefox ESR 主版本（防意外大版本升级/降级）
+
+在 Debian/Ubuntu 环境中，建议通过 APT Pinning 锁定当前已安装的 Firefox ESR 主版本系列（仅接收同系列安全补丁，**严禁跨大版本降级**，否则 Firefox 会判定既有 Profile 不兼容或损坏）：
+
+```text
+# /etc/apt/preferences.d/00-firefox-esr
+# 将 153.*esr 替换为当前实际安装的 ESR 主版本号（通过 `dpkg-query -W firefox-esr` 查询）
+Package: firefox-esr
+Pin: version 153.*esr*
+Pin-Priority: 990
+
+Package: firefox-esr
+Pin: version *
+Pin-Priority: -1
+```
 
 ---
 
@@ -127,7 +165,8 @@ orca-claude run --stream "Reply only OK"
 
 | 现象 / 报错 | 最常见根因 | 排查与修复动作 |
 |---|---|---|
-| Chromium 156+ 报 `Couldn't complete sign-in` / `We couldn't verify your browser` | Chromium 近期对独立/代理环境的 OAuth 浏览器完整性校验收紧 | 优先改用上方 **纯净原版 Firefox ESR 独立 Profile**（运行 `scripts/init-firefox-signin-profile.sh` 或 `client/windows/init-firefox-signin-profile.ps1` 生成干净 `user.js` 后，以无调试端口的 `firefox --no-remote --profile "<dir>"` 由本人手动登录） |
+| Chromium 156+ 报 `Couldn't complete sign-in` / `We couldn't verify your browser` | Chromium 近期对独立/代理环境的 OAuth 浏览器完整性校验收紧 | 优先改用上方 **纯净原版 Firefox ESR 独立 Profile**（运行 `scripts/init-firefox-signin-profile.sh` 或 `client/windows/init-firefox-signin-profile.ps1` 初始化原生默认 Profile，必要时仅按需加 `--socks-proxy`，并以无调试端口的 `firefox --no-remote --profile "<dir>"` 由本人手动登录；严禁从 Chrome 搬运 Cookie） |
+| Mihomo 代理节点 TLS 握手失败、CDN 403/522 或报 Fake-IP 目标异常 | 节点 `server` 填了字面量 IP 却缺 `sni`/`servername` 或 `ws-opts.headers.Host`；或 `hosts:` 映射落入 Clash Fake-IP 段 `198.18.0.0/15` / 回环 / 链路本地地址；或对启用 `tls` 的 `socks5` 改写了字面量 IP | 运行 `python3 server/bin/mihomo_config_check.py <config.yaml>`（或 `egress-guard.py --check-mihomo`）静态预检：确保字面量 IP 的 TLS 节点显式填写 `sni`/`servername`（WS 节点填写 `ws-opts.headers.Host`），清理 `198.18.0.0/15` Fake-IP 与循环 `hosts:` 映射 |
 | 邮箱验证或回调直接报 `HTTP 403 sign_in_not_permitted` | (1) 浏览器叠加了 `--disable-blink-features=AutomationControlled` / `--no-first-run` / `--no-default-browser-check` 或在 `en_US` 环境过度覆写 `Preferences`/`--lang=en-US`；(2) 使用了单出口 VPS/机房 IP 或高风险共享出口 | 移除上述启动旗标、改用自然默认干净 Profile；确认出口为纯净住宅/ISP IP 后重跑 `orca-claude egress-check --preflight` |
 | 绑卡/升级订阅被 Stripe 直接拒付 | 出口 IP 属于机房/VPS 段、代理地区与发卡行风控不匹配、或短时间内频繁切换多个出口 IP | 切换至长期稳定的住宅/ISP 固定出口并避免 30 天内高频换 IP（观察 `egress-guard` 的 30 天 `ip_churn_30d` 告警） |
 | 提示 `account is on hold` / `claude.ai/restricted` | 账号已被上游人工/风控受限（非重试类错误） | 切勿反复重试；`fleet-run.py` 会自动熔断隔离该节点（24h 冷却），请账号持有人亲自通过官方支持渠道申诉核查 |

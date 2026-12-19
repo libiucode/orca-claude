@@ -11,7 +11,7 @@
 //   FLEET_BRIDGE_SOCK_GID    Optional numeric GID to chgrp the Unix socket (e.g. 1001 for container user)
 //   FLEET_BRIDGE_PORT        ...or a loopback TCP port instead (binds 127.0.0.1 only)
 //   FLEET_STATE_DIR          Directory holding quota.json (default /opt/orca-fleet/state)
-//   FLEET_NODES              Comma list (default claude-1..claude-5)
+//   FLEET_NODES              Comma list (default claude-1..claude-4)
 //   FLEET_EXEC_TEMPLATE      Command per node, {node} placeholder
 //                            (default: "docker exec -e ORCA_USER_DATA_PATH=/home/coder/.orca-data -u coder orca-{node} orca-ide account list --json")
 //   LOCAL_QUOTA_FORWARD_URL  Optional loopback URL (e.g. http://127.0.0.1:18791/refresh) forwarded via POST /local
@@ -75,9 +75,6 @@ export function scrubExecArgv(argv) {
 
 const DEFAULT_DOCKER_EXEC_TEMPLATE =
   "docker exec -e EGRESS_PROXY_URL= -u coder orca-{node} bash -lc 'ORCA_USER_DATA_PATH=/home/coder/.orca-data orca-ide account list --json'";
-const DEFAULT_DOCKER_FALLBACK_TEMPLATE =
-  "docker exec -e EGRESS_PROXY_URL= -u coder orca-{node} bash -lc 'claude -p hi --model claude-haiku-4-5 --max-turns 1 --no-session-persistence --output-format stream-json --verbose'";
-
 /** Split a command template into argv tokens, honoring single/double quotes without a host shell. */
 export function splitExecTemplate(template) {
   const s = String(template || "");
@@ -113,7 +110,7 @@ export function splitExecTemplate(template) {
 
 /**
  * Parse live 5H/7D rate_limit_event lines from `claude -p ... --output-format stream-json --verbose`.
- * Used only as a fallback when `orca-ide account list --json` reports stale-token / non-ok.
+ * Offline parser for historic captures only. The bridge never runs an inference command.
  */
 export function claudeStreamJsonToQuotaEntry(stdout, { planType = "", nowMs = Date.now() } = {}) {
   const lines = String(stdout || "").split(/\r?\n/);
@@ -214,34 +211,17 @@ function execTemplateOnce(template, node, timeoutMs) {
   });
 }
 
-async function runNode(template, node, timeoutMs, { fallbackTemplate = "", fallbackTimeoutMs = 25000 } = {}) {
+async function runNode(template, node, timeoutMs) {
+  if (!/^claude-[1-9][0-9]{0,2}$/.test(node)) return {node, ok:false, error:"invalid_node"};
   const primary = await execTemplateOnce(template, node, timeoutMs);
-  let planType = "";
-  let primaryError = primary.error || "claude_not_ok";
-  if (primary.ok) {
-    try {
-      const parsed = JSON.parse(primary.stdout);
-      const entry = claudeReadingToQuotaEntry(parsed);
-      if (entry) return { node, ok: true, entry };
-      const c = (parsed && parsed.result ? parsed.result : parsed || {}).rateLimits?.claude;
-      if (c && typeof c.planType === "string") planType = c.planType;
-      primaryError = "claude_not_ok";
-    } catch {
-      primaryError = "invalid_json";
-    }
+  if (!primary.ok) return { node, ok: false, error: primary.error || "claude_not_ok" };
+  try {
+    const entry = claudeReadingToQuotaEntry(JSON.parse(primary.stdout));
+    if (entry) return {node, ok:true, entry};
+    return {node, ok:false, error:"claude_not_ok"};
+  } catch {
+    return {node, ok:false, error:"invalid_json"};
   }
-  if (!fallbackTemplate) {
-    return { node, ok: false, error: primaryError };
-  }
-  const fb = await execTemplateOnce(fallbackTemplate, node, fallbackTimeoutMs);
-  if (!fb.ok) {
-    return { node, ok: false, error: primaryError };
-  }
-  const fbEntry = claudeStreamJsonToQuotaEntry(fb.stdout, { planType });
-  if (!fbEntry) {
-    return { node, ok: false, error: primaryError };
-  }
-  return { node, ok: true, entry: fbEntry, via: "claude_stream" };
 }
 
 const FLOCK_MERGE_PY = `
@@ -318,7 +298,8 @@ function atomicMergeQuotaJson(stateDir, updates) {
       stdio: ["pipe", "pipe", "pipe"],
     });
     return;
-  } catch {
+  } catch (e) {
+    if (process.env.FLEET_SUMMARY_EXPORT === "1") throw e;
     // Fallback if python3 is unavailable in minimal test environments: symlink-safe tmp+fsync+rename.
   }
   let current = {};
@@ -351,15 +332,15 @@ function atomicMergeQuotaJson(stateDir, updates) {
   fs.renameSync(tmp, quotaPath);
 }
 
-export async function refreshFleetQuotas({ stateDir, nodes, template, timeoutMs = 10000, fallbackTemplate = "", fallbackTimeoutMs = 25000 }) {
+export async function refreshFleetQuotas({ stateDir, nodes, template, timeoutMs = 10000 }) {
   const results = await Promise.all(
-    nodes.map((n) => runNode(template, n, timeoutMs, { fallbackTemplate, fallbackTimeoutMs })),
+    nodes.map((n) => runNode(template, n, timeoutMs)),
   );
   const updates = {};
   for (const r of results) if (r.ok) updates[r.node] = r.entry;
   atomicMergeQuotaJson(stateDir, updates);
   return {
-    ok: true,
+    ok: results.some((r) => r.ok),
     nodes: results.filter((r) => r.ok).length,
     accounts: results.filter((r) => r.ok).length,
     failed: results.filter((r) => !r.ok).map((r) => ({ node: r.node, error: redactSecrets(r.error, 120) })),
@@ -497,7 +478,8 @@ export function createFleetBridge(opts) {
     if (!force && ttlMs > 0 && last && Date.now() - last.at < ttlMs) {
       return send(200, { ...last.result, debounced: true });
     }
-    inFlight = refreshFleetQuotas(opts);
+    // Production can invoke one fixed, non-parameterized quota helper only.
+    inFlight = opts.isolated ? refreshIsolated() : refreshFleetQuotas(opts);
     try {
       const result = await inFlight;
       last = { at: Date.now(), result };
@@ -511,25 +493,32 @@ export function createFleetBridge(opts) {
   }
 }
 
+function refreshIsolated() {
+  return new Promise((resolve,reject) => {
+    execFile("/usr/bin/sudo", ["-n", "/usr/local/sbin/orca-quota-read"],
+      {timeout:30000, maxBuffer:16384, env:{PATH:"/usr/bin:/bin",LANG:"C.UTF-8"}},
+      (err,stdout)=>{
+        if (err) return reject(new Error("summary_failed"));
+        try {
+          const obj=JSON.parse(stdout);
+          if (typeof obj.ok !== "boolean" || !Number.isInteger(obj.nodes)) throw new Error();
+          resolve(obj);
+        } catch { reject(new Error("summary_invalid")); }
+      });
+  });
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const template = process.env.FLEET_EXEC_TEMPLATE || DEFAULT_DOCKER_EXEC_TEMPLATE;
-  const rawFallback = process.env.FLEET_FALLBACK_EXEC_TEMPLATE;
-  const fallbackTemplate =
-    rawFallback === "off" || rawFallback === "none"
-      ? ""
-      : rawFallback !== undefined
-        ? rawFallback
-        : template.trim().startsWith("docker exec")
-          ? DEFAULT_DOCKER_FALLBACK_TEMPLATE
-          : "";
+  // Production refresh never executes an inference command, even if the upstream CLI fails.
+  const isolated = process.env.FLEET_SUMMARY_EXPORT === "1";
   const opts = {
     stateDir: process.env.FLEET_STATE_DIR || "/opt/orca-fleet/state",
-    nodes: (process.env.FLEET_NODES || "claude-1,claude-2,claude-3,claude-4,claude-5").split(",").map((s) => s.trim()).filter(Boolean),
+    nodes: (process.env.FLEET_NODES || "claude-1,claude-2,claude-3,claude-4").split(",").map((s) => s.trim()).filter(Boolean),
     template,
-    fallbackTemplate,
+    isolated,
     timeoutMs: Number(process.env.FLEET_EXEC_TIMEOUT_MS || 10000),
-    fallbackTimeoutMs: Number(process.env.FLEET_FALLBACK_TIMEOUT_MS || 25000),
     ttlMs: Number(process.env.FLEET_BRIDGE_TTL_MS ?? process.env.QUOTA_REFRESH_TTL_MS ?? 15000),
     secret: process.env.QUOTA_REFRESH_SECRET || "",
     localForwardUrl: process.env.LOCAL_QUOTA_FORWARD_URL || "",
@@ -537,6 +526,7 @@ if (isMain) {
   };
   const server = createFleetBridge(opts);
   const sock = process.env.FLEET_BRIDGE_SOCK;
+  if (isolated && (!opts.secret || !sock)) throw new Error("isolated bridge needs a secret and a local socket");
   if (!opts.secret) {
     console.warn("[fleet-quota-bridge] WARN: QUOTA_REFRESH_SECRET unset; any peer that can reach the socket/port may trigger refreshes");
   }

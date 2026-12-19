@@ -27,28 +27,34 @@ Design invariants:
 """
 import argparse
 import datetime
+import errno
 import fcntl
+import importlib.util
 import ipaddress
 import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 FLEET_ROOT = pathlib.Path(os.environ.get("FLEET_ROOT") or "/opt/orca-fleet")
 STATE_DIR = pathlib.Path(os.environ.get("FLEET_STATE_DIR") or str(FLEET_ROOT / "state"))
 BASELINE_FILE = STATE_DIR / "egress_baseline.json"
 BASELINE_LOCK = STATE_DIR / "egress_baseline.lock"
+RECHECK_STATE_FILE = STATE_DIR / "egress_recheck_state.json"
+RECHECK_STATE_LOCK = STATE_DIR / "egress_recheck_state.lock"
 PREFLIGHT_STATE_FILE = STATE_DIR / "last_preflight.json"
 PREFLIGHT_STATE_LOCK = STATE_DIR / "last_preflight.lock"
 IP_HISTORY_FILE = STATE_DIR / "egress_ip_history.json"
 IP_HISTORY_LOCK = STATE_DIR / "egress_ip_history.lock"
 COOLDOWNS_FILE = pathlib.Path(os.environ.get("FLEET_COOLDOWNS_FILE") or str(STATE_DIR / "cooldowns.json"))
 COOLDOWNS_LOCK = COOLDOWNS_FILE.parent / "cooldowns.lock"
+DEFAULT_MIHOMO_CONFIG = pathlib.Path(os.environ.get("MIHOMO_CONFIG_FILE") or str(FLEET_ROOT / "mihomo" / "config.yaml"))
 INSTANCE_PREFIX = (os.environ.get("INSTANCE_PREFIX") or "orca").strip() or "orca"
 
 PROXY_URL = "http://127.0.0.1:18080"
@@ -231,11 +237,162 @@ def mask_ip(ip_str):
     return "<masked>"
 
 
+_SENSITIVE_AUTH_HOSTS = frozenset({
+    "claude.ai",
+    "claude.com",
+    "console.anthropic.com",
+    "platform.claude.com",
+})
+_SENSITIVE_AUTH_PATHS = (
+    "/magic-link",
+    "/cai/magic-link",
+    "/api/challenge_redirect",
+    "/oauth",
+    "/login",
+    "/authorize",
+    "/auth",
+    "/api/auth",
+    "/api/oauth",
+    "/api/login",
+    "/sso",
+    "/callback",
+)
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "code", "state", "token", "key", "secret", "ticket", "session", "session_key",
+    "access_token", "refresh_token", "id_token", "api_key", "nonce", "verifier",
+    "code_verifier", "code_challenge", "sig", "signature", "auth", "password",
+})
+_LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_SENSITIVE_URL_RE = re.compile(
+    r"(?:https?://(?:\[[0-9a-fA-F:]+\]|[^\s\"'<>)\]]+)|about:(?:neterror|certerror)\b)[^\s\"'<>)\]]*",
+    re.I,
+)
+
+
+def _is_auth_host(host):
+    h = str(host or "").lower().rstrip(".")
+    return h in _SENSITIVE_AUTH_HOSTS or any(h.endswith("." + base) for base in _SENSITIVE_AUTH_HOSTS)
+
+
+def _path_matches_auth(path):
+    p = str(path or "/").lower()
+    for pfx in _SENSITIVE_AUTH_PATHS:
+        if p == pfx or p.startswith(pfx + "/"):
+            return True
+    return "/cai/magic-link" in p or "/api/challenge_redirect" in p
+
+
+def _query_has_sensitive_key(qs):
+    if not qs:
+        return False
+    for k, _ in parse_qsl(qs, keep_blank_values=True):
+        if str(k or "").strip().lower() in _SENSITIVE_QUERY_KEYS:
+            return True
+    return False
+
+
+def is_sensitive_auth_url(url_str, _depth=0):
+    if not url_str or _depth > 2:
+        return False
+    s = str(url_str).strip()
+    low = s.lower()
+    if low.startswith(("about:neterror", "about:certerror")):
+        q_idx = s.find("?")
+        f_idx = s.find("#")
+        if q_idx < 0 and f_idx < 0:
+            return False
+        query_part = s[q_idx + 1:(f_idx if f_idx > q_idx else len(s))] if q_idx >= 0 else ""
+        frag_part = s[f_idx + 1:] if f_idx >= 0 else ""
+        for raw_qs in (query_part, frag_part):
+            if not raw_qs:
+                continue
+            for k, v in parse_qsl(raw_qs, keep_blank_values=True):
+                kl = str(k or "").strip().lower()
+                if kl in _SENSITIVE_QUERY_KEYS:
+                    return True
+                if kl == "u" or v.lower().startswith(("http://", "https://", "http%3a", "https%3a")):
+                    cand = v
+                    for _ in range(2):
+                        if is_sensitive_auth_url(cand, _depth=_depth + 1):
+                            return True
+                        decoded = unquote(cand)
+                        if decoded == cand:
+                            break
+                        cand = decoded
+        return False
+    try:
+        u = urlsplit(s)
+    except ValueError:
+        return False
+    if u.scheme.lower() not in ("http", "https") or not (u.query or u.fragment):
+        return False
+    host = (u.hostname or "").lower().rstrip(".")
+    path = u.path or "/"
+    if host in _LOCALHOST_HOSTS:
+        return True
+    if _path_matches_auth(path) and (_is_auth_host(host) or "/cai/magic-link" in path.lower() or "/api/challenge_redirect" in path.lower()):
+        return True
+    if _is_auth_host(host) and (_query_has_sensitive_key(u.query) or _query_has_sensitive_key(u.fragment)):
+        return True
+    return False
+
+
+def redact_sensitive_urls(text):
+    """Mask query/fragment on sensitive auth, magic-link, challenge_redirect, local callback, and wrapped error URLs."""
+    if text is None:
+        return ""
+    def _rep(m):
+        raw = m.group(0)
+        tail = ""
+        core = raw
+        while core and core[-1] in ".,;:!":
+            tail = core[-1] + tail
+            core = core[:-1]
+        if not is_sensitive_auth_url(core):
+            return raw
+        qi = core.find("?")
+        fi = core.find("#")
+        if qi >= 0 and (fi < 0 or qi < fi):
+            return core[:qi] + "?<REDACTED>" + tail
+        if fi >= 0:
+            return core[:fi] + "#<REDACTED>" + tail
+        return raw
+    return _SENSITIVE_URL_RE.sub(_rep, str(text))
+
+
+def _safe_read_json_dict(path):
+    """Read a JSON dict from `path` with O_NOFOLLOW (never follow symlinks or read non-regular files)."""
+    p = pathlib.Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            data = json.loads(f.read() or "{}")
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _locked_json_rw(target_path, lock_path, mutator, mode=0o600, group_1001=False):
-    """Acquire flock(LOCK_EX) on O_NOFOLLOW lock_path, read JSON, apply mutator(data),
+    """Acquire flock(LOCK_EX) on O_NOFOLLOW lock_path, read JSON with O_NOFOLLOW, apply mutator(data),
     and atomically write via mkstemp + fchmod + fsync + os.replace."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.islink(str(target_path)):
+        raise OSError(errno.ELOOP, "Refusing symlink state file", str(target_path))
     lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
@@ -243,12 +400,9 @@ def _locked_json_rw(target_path, lock_path, mutator, mode=0o600, group_1001=Fals
         except OSError:
             pass
         fcntl.flock(lfd, fcntl.LOCK_EX)
-        try:
-            data = json.loads(target_path.read_text(encoding="utf-8") or "{}") if target_path.exists() else {}
-            if not isinstance(data, dict):
-                data = {}
-        except Exception:
-            data = {}
+        if os.path.islink(str(target_path)):
+            raise OSError(errno.ELOOP, "Refusing symlink state file", str(target_path))
+        data = _safe_read_json_dict(target_path)
         result, changed = mutator(data)
         if changed:
             fd, tmp = tempfile.mkstemp(prefix=".{}.".format(target_path.name), suffix=".tmp", dir=str(target_path.parent))
@@ -287,6 +441,19 @@ def _locked_json_rw(target_path, lock_path, mutator, mode=0o600, group_1001=Fals
         except OSError:
             pass
         os.close(lfd)
+
+
+def _load_mihomo_checker():
+    """Load sibling mihomo_config_check.py (stdlib only) if present."""
+    mod_path = pathlib.Path(__file__).resolve().parent / "mihomo_config_check.py"
+    if not mod_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("mihomo_config_check", str(mod_path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def record_exit_ip_history(target_key, ip_str, now=None):
@@ -347,11 +514,7 @@ def record_exit_ip_history(target_key, ip_str, now=None):
 
 
 def load_baseline():
-    try:
-        data = json.loads(BASELINE_FILE.read_text(encoding="utf-8") or "{}") if BASELINE_FILE.exists() else {}
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    return _safe_read_json_dict(BASELINE_FILE)
 
 
 def save_baseline_entries(updates):
@@ -360,6 +523,34 @@ def save_baseline_entries(updates):
         return dict(data), True
 
     return _locked_json_rw(BASELINE_FILE, BASELINE_LOCK, mutate, mode=0o600, group_1001=False)
+
+
+def load_recheck_state():
+    """Load last verified egress recheck timestamps (O_NOFOLLOW, refuses symlinks)."""
+    return _safe_read_json_dict(RECHECK_STATE_FILE)
+
+
+def record_verified_recheck(inst, ip_str, country_str="", now=None):
+    """Persist last FULL verified egress pass timestamp & IP (0600 atomic write, O_NOFOLLOW).
+    NEVER call this during a grace-lease pass (non-renewing lease invariant)."""
+    inst = norm_instance(inst)
+    now_ts = int(now if now is not None else time.time())
+    ip_s = str(ip_str or "").strip()
+    cc_s = str(country_str or "").strip().upper()
+    if not inst or not ip_s:
+        return {}
+
+    def mutate(data):
+        entry = {
+            "ip": ip_s,
+            "country": cc_s,
+            "verified_at": now_ts,
+            "verified_at_iso": iso_utc(now_ts),
+        }
+        data[inst] = entry
+        return entry, True
+
+    return _locked_json_rw(RECHECK_STATE_FILE, RECHECK_STATE_LOCK, mutate, mode=0o600, group_1001=False)
 
 
 def set_drift_cooldown(inst, detail, now=None):
@@ -445,7 +636,7 @@ def _parse_curl_output(rc, stdout_text, stderr_text):
     if m:
         http_code = int(m.group(1))
         body = body[:m.start()]
-    return rc, body.strip(), (stderr_text or "").strip(), http_code
+    return rc, body.strip(), redact_sensitive_urls((stderr_text or "").strip()), http_code
 
 
 def exec_curl_in_container(inst, url, max_time=CURL_MAX_TIME, headers=None):
@@ -724,11 +915,17 @@ def is_valid_geo(sample):
 def _single_geo_attempt(inst, curl_fn=exec_curl_in_container):
     """One non-keep-alive geo probe attempt (primary + fallback only on HTTP 429/5xx/bad JSON/TLS EOF)."""
     errs = []
+    transient_primary = False
     rc, body, err, code = curl_fn(inst, PRIMARY_GEO_URL, CURL_MAX_TIME)
     if rc != 0 or code == 407:
         kind = classify_curl_failure(rc, err, code)
         if kind in ("proxy_auth_rejected", "proxy_bridge_down", "proxy_config_error", "timeout"):
-            return {"ok": False, "error_kind": kind, "http_code": code, "rc": rc}
+            return {
+                "ok": False, "error_kind": kind, "http_code": code, "rc": rc,
+                "transient_network": (kind == "timeout"),
+            }
+        if rc != 0 and code == 0 and kind == "transport_error":
+            transient_primary = True
         errs.append(kind)
     elif code == 200:
         sample = parse_geo_payload(body, source="ip-api")
@@ -743,16 +940,18 @@ def _single_geo_attempt(inst, curl_fn=exec_curl_in_container):
     if rc2 != 0 or code2 == 407:
         kind2 = classify_curl_failure(rc2, err2, code2)
         if kind2 in ("proxy_auth_rejected", "proxy_bridge_down", "proxy_config_error"):
-            return {"ok": False, "error_kind": kind2, "http_code": code2, "rc": rc2}
+            return {"ok": False, "error_kind": kind2, "http_code": code2, "rc": rc2, "transient_network": False}
         if kind2 == "timeout" and rc != 0:
-            return {"ok": False, "error_kind": "timeout", "http_code": code2, "rc": rc2}
+            return {"ok": False, "error_kind": "timeout", "http_code": code2, "rc": rc2, "transient_network": True}
         errs.append(kind2)
+        transient_both = transient_primary and rc2 != 0 and code2 == 0 and kind2 in ("timeout", "transport_error")
         return {
             "ok": False,
             "error_kind": "country_lookup_failed",
             "error_summary": dedupe_probe_errors(errs),
             "http_code": code2 or code,
             "rc": rc2,
+            "transient_network": transient_both,
         }
 
     if code2 == 200:
@@ -769,6 +968,7 @@ def _single_geo_attempt(inst, curl_fn=exec_curl_in_container):
         "error_summary": dedupe_probe_errors(errs),
         "http_code": code2 or code,
         "rc": rc2,
+        "transient_network": False,
     }
 
 
@@ -1011,13 +1211,14 @@ def check_doh(inst="", endpoints=None, curl_fn=None, proxy_url="", max_time=CURL
 
 def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
                   cf_trace_url=None, ai_trace_url=None, split_urls=None, curl_fn=None, sleep_fn=time.sleep,
-                  geoip_host_fallback=False, host_curl_fn=None, now=None):
-    """Comprehensive pre-node/pre-signin preflight:
+                  geoip_host_fallback=False, host_curl_fn=None, now=None, mihomo_config=""):
+    """Comprehensive pre-node/pre-signin preflight (ALWAYS strict Fail-Closed, never uses grace lease):
       1. Egress IP & restricted-region Fail-Closed check
       2. Encrypted DNS (DoH) reachability check
       3. General Cloudflare vs Target AI domain /cdn-cgi/trace split-routing consistency check
       4. Exit timezone alignment recommendation
       5. Rolling 30-day exit IP churn advisory
+      6. Optional Mihomo / Clash static config preflight (when --mihomo-config is specified)
     """
     if curl_fn is None:
         curl_fn = make_curl_fn(node=inst, proxy_url=proxy_url)
@@ -1188,6 +1389,31 @@ def run_preflight(inst="", proxy_url="", expected_tz="", doh_urls=None,
             "meta": ip_churn,
         })
 
+    # 6. Optional Mihomo / Clash static proxy config check
+    if mihomo_config:
+        checker = _load_mihomo_checker()
+        if checker is None:
+            checks.append({
+                "id": "mihomo_config",
+                "status": "FAIL",
+                "detail": "mihomo_config_check.py unavailable",
+                "meta": {"path": str(mihomo_config)},
+            })
+        else:
+            mrep = checker.validate_mihomo_file(mihomo_config)
+            safe_mrep = {k: v for k, v in mrep.items() if k != "resolved_proxies"}
+            det_parts = ["status={} proxies={} fail={} warn={}".format(
+                mrep["status"], mrep["proxy_count"], mrep["fail_count"], mrep["warn_count"]
+            )]
+            if mrep["findings"]:
+                det_parts.append("; ".join(f["code"] + "(" + f["target"] + ")" for f in mrep["findings"][:4]))
+            checks.append({
+                "id": "mihomo_config",
+                "status": mrep["status"],
+                "detail": " | ".join(det_parts),
+                "meta": safe_mrep,
+            })
+
     overall_ok = all(c["status"] != "FAIL" for c in checks)
     return {
         "ok": overall_ok,
@@ -1241,9 +1467,12 @@ def load_preflight_summary():
 
 
 def redact_preflight_for_display(payload, mask=False):
-    if not mask:
-        return payload
     out = json.loads(json.dumps(payload))
+    for chk in out.get("checks") or []:
+        if isinstance(chk, dict) and isinstance(chk.get("detail"), str):
+            chk["detail"] = redact_sensitive_urls(chk["detail"])
+    if not mask:
+        return out
     if out.get("exitIp"):
         out["exitIp"] = mask_ip(out["exitIp"])
     for chk in out.get("checks") or []:
@@ -1281,13 +1510,41 @@ def format_preflight_text(payload, mask=False):
     return "\n".join(lines)
 
 
+def _is_transient_probe_failure(probe):
+    if not isinstance(probe, dict):
+        return False
+    kind = probe.get("error_kind") or ""
+    if kind == "timeout":
+        return True
+    if kind == "country_lookup_failed" and probe.get("transient_network") is True:
+        return True
+    return False
+
+
 def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
                   curl_fn=exec_curl_in_container, sleep_fn=time.sleep, now=None,
                   geoip_host_fallback=False, host_curl_fn=None, split_urls=None,
-                  cf_trace_url=None, ai_trace_url=None):
-    """Probe and evaluate one node; returns structured result dict and optional baseline update."""
+                  cf_trace_url=None, ai_trace_url=None,
+                  recheck_grace_seconds=0, recheck_state_map=None):
+    """Probe and evaluate one node; returns structured result dict and optional baseline update.
+
+    Soft-lease semantics (Claude-Cage v0.2.7-rc):
+      - Default `recheck_grace_seconds=0` and `lock_baseline=True` remain 100% strict Fail-Closed.
+      - When `recheck_grace_seconds > 0` (e.g. 90 for periodic runtime rechecks) and the probe
+        suffers ONLY a transient network timeout/disconnect (never drifted IP or restricted region),
+        pass with `grace_active=True` and `grace_remaining_sec` ONLY IF:
+          (a) a locked non-restricted baseline exists for `inst`,
+          (b) a prior full verified recheck record exists matching the locked baseline IP, and
+          (c) `0 <= (now - verified_at) <= recheck_grace_seconds` (rejecting clock rollback).
+      - A grace pass NEVER renews `verified_at`. Once expired, or on any drifted IP / restricted
+        region / missing history / clock rollback, immediately fail-closed and trip circuit-breaker.
+    """
     inst = norm_instance(inst)
     now = int(now if now is not None else time.time())
+    effective_grace = 0 if lock_baseline else max(0, int(recheck_grace_seconds or 0))
+    restricted = get_restricted_countries()
+    base = baseline_map.get(inst) if isinstance(baseline_map, dict) else None
+
     probe = probe_node_geo(
         inst,
         curl_fn=curl_fn,
@@ -1298,12 +1555,82 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
 
     if not probe["ok"]:
         kind = probe["error_kind"]
+        if effective_grace > 0:
+            if _is_transient_probe_failure(probe):
+                state_map = recheck_state_map if isinstance(recheck_state_map, dict) else load_recheck_state()
+                last_rec = state_map.get(inst) if isinstance(state_map, dict) else None
+                b_ip = str(base.get("ip") or "").strip() if isinstance(base, dict) else ""
+                b_cc = str(base.get("country") or "").strip().upper() if isinstance(base, dict) else ""
+                rec_ip = str(last_rec.get("ip") or "").strip() if isinstance(last_rec, dict) else ""
+                verified_at = last_rec.get("verified_at") if isinstance(last_rec, dict) else None
+                has_valid_prior = (
+                    bool(b_ip)
+                    and bool(b_cc)
+                    and b_cc not in restricted
+                    and rec_ip == b_ip
+                    and isinstance(verified_at, int)
+                    and not isinstance(verified_at, bool)
+                    and verified_at > 0
+                )
+                if has_valid_prior:
+                    elapsed = now - verified_at
+                    if elapsed < 0:
+                        detail = "grace_denied_clock_rollback"
+                    elif elapsed <= effective_grace:
+                        remaining = effective_grace - elapsed
+                        return {
+                            "instance": inst,
+                            "env_name": "us-" + inst,
+                            "status": "grace_active",
+                            "ok": True,
+                            "grace_active": True,
+                            "grace_remaining_sec": remaining,
+                            "grace_window_sec": effective_grace,
+                            "last_verified_at": iso_utc(verified_at),
+                            "tripped_circuit_breaker": False,
+                            "cooldown_reason": "",
+                            "retried": probe.get("retried", False),
+                            "warning": "",
+                            "detail": "transient probe timeout within {}s soft lease ({}s remaining; lease not renewed)".format(
+                                effective_grace, remaining
+                            ),
+                            "sample": {
+                                "ip": b_ip,
+                                "country": b_cc,
+                                "asn": str(base.get("asn") or ""),
+                                "org": str(base.get("org") or ""),
+                                "source": "grace_lease",
+                            },
+                            "baseline_locked_at": base.get("locked_at") or "",
+                        }, None
+                    else:
+                        detail = "recheck_grace_expired({}s>{}s)".format(elapsed, effective_grace)
+                else:
+                    detail = "grace_denied_no_verified_record"
+            else:
+                detail = kind
+
+            set_drift_cooldown(inst, detail, now=now)
+            return {
+                "instance": inst,
+                "env_name": "us-" + inst,
+                "status": "fail_closed",
+                "ok": False,
+                "grace_active": False,
+                "grace_remaining_sec": 0,
+                "tripped_circuit_breaker": True,
+                "cooldown_reason": "egress_drift:" + detail,
+                "retried": probe.get("retried", False),
+                "detail": detail,
+            }, None
+
         if kind == "timeout":
             return {
                 "instance": inst,
                 "env_name": "us-" + inst,
                 "status": "transient_timeout",
                 "ok": False,
+                "grace_active": False,
                 "tripped_circuit_breaker": False,
                 "retried": probe.get("retried", False),
                 "warning": "transient_timeout",
@@ -1318,6 +1645,7 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
             "env_name": "us-" + inst,
             "status": "fail_closed",
             "ok": False,
+            "grace_active": False,
             "tripped_circuit_breaker": True,
             "cooldown_reason": "egress_drift:" + detail,
             "retried": probe.get("retried", False),
@@ -1325,12 +1653,32 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
         }, None
 
     sample = probe["sample"]
-    base = baseline_map.get(inst) if isinstance(baseline_map, dict) else None
     new_baseline = None
     status = "ok"
     mismatches = []
     tripped = False
     cooldown_reason = ""
+
+    # Zero-tolerance restricted region check (even within grace window)
+    if sample["country"] in restricted:
+        detail = "restricted_region({})".format(sample["country"])
+        set_drift_cooldown(inst, detail, now=now)
+        return {
+            "instance": inst,
+            "env_name": "us-" + inst,
+            "status": "fail_closed",
+            "ok": False,
+            "grace_active": False,
+            "grace_remaining_sec": 0,
+            "tripped_circuit_breaker": True,
+            "cooldown_reason": "egress_drift:" + detail,
+            "retried": probe.get("retried", False),
+            "sample": sample,
+            "mismatches": [detail],
+            "warning": "",
+            "detail": detail,
+            "baseline_locked_at": (base or {}).get("locked_at") or "",
+        }, None
 
     if lock_baseline:
         new_baseline = {
@@ -1363,6 +1711,13 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
     else:
         status = "unlocked"
 
+    # Record verified recheck timestamp ONLY on real matching verification or baseline lock
+    if status in ("ok", "locked"):
+        try:
+            record_verified_recheck(inst, sample["ip"], sample["country"], now=now)
+        except OSError:
+            pass
+
     split_info = None
     warnings = []
     if check_split:
@@ -1374,7 +1729,7 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
             cf_trace_url=cf_trace_url,
             split_urls=split_urls,
             ai_trace_url=ai_trace_url,
-            restricted=get_restricted_countries(),
+            restricted=restricted,
         )
         if split_info.get("split_routing_detected"):
             warnings.append("split_routing_detected")
@@ -1389,6 +1744,7 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
         "env_name": "us-" + inst,
         "status": status,
         "ok": status in ("ok", "locked"),
+        "grace_active": False,
         "tripped_circuit_breaker": tripped,
         "cooldown_reason": cooldown_reason,
         "retried": probe.get("retried", False),
@@ -1403,9 +1759,12 @@ def evaluate_node(inst, baseline_map, lock_baseline=False, check_split=False,
 
 
 def redact_result_for_display(res, mask=False):
-    if not mask:
-        return res
     out = json.loads(json.dumps(res))
+    for k in ("detail", "cooldown_reason", "warning"):
+        if isinstance(out.get(k), str):
+            out[k] = redact_sensitive_urls(out[k])
+    if not mask:
+        return out
     if isinstance(out.get("sample"), dict) and out["sample"].get("ip"):
         out["sample"]["ip"] = mask_ip(out["sample"]["ip"])
     if isinstance(out.get("split_check"), dict):
@@ -1431,6 +1790,8 @@ def format_table(results, mask=False):
         cc_s = smp.get("country") or "-"
         asn_s = smp.get("asn") or "-"
         notes = []
+        if d.get("grace_active"):
+            notes.append("GRACE_ACTIVE({}s_left)".format(d.get("grace_remaining_sec", 0)))
         if d.get("cooldown_reason"):
             notes.append("PAUSED=" + d["cooldown_reason"])
         elif d.get("detail"):
@@ -1462,6 +1823,8 @@ def main(argv=None):
     ap.add_argument("--lock-baseline", action="store_true", help="Lock verified egress baseline for target node(s)")
     ap.add_argument("--check-split", action="store_true", help="Also verify Cloudflare /cdn-cgi/trace for split routing")
     ap.add_argument("--check-doh", action="store_true", help="Verify primary/fallback numeric-IP DoH reachability (Fail-Closed)")
+    ap.add_argument("--check-mihomo", action="store_true", help="Run static Mihomo/Clash proxy config preflight (Fake-IP, hosts, TLS SNI, WS Host)")
+    ap.add_argument("--mihomo-config", default="", help="Path to Mihomo config.yaml for --check-mihomo or --preflight")
     ap.add_argument("--preflight", action="store_true", help="Run full pre-node/pre-signin preflight (geo, DoH, SNI split-routing, TZ)")
     ap.add_argument("--status-summary", action="store_true", help="Print last cached preflight & baseline summary (offline, zero probes)")
     ap.add_argument("--proxy-url", default="", help="Proxy URL for host-side --check-doh/--preflight ('-' reads from stdin)")
@@ -1479,11 +1842,21 @@ def main(argv=None):
         action="store_true",
         help="Opt-in (default OFF): if upstream proxy blocks third-party GeoIP (e.g. TLS EOF), query host-direct GeoIP for the ALREADY-MEASURED exit IPv4 with strict IP equality verification",
     )
+    ap.add_argument(
+        "--recheck-grace-seconds",
+        type=int,
+        default=0,
+        help="Runtime periodic recheck non-renewing soft lease in seconds for transient timeouts (default: 0 = strict Fail-Closed; recommended runtime value: 90)",
+    )
     ap.add_argument("--node", default="", help="Target a single node (e.g. claude-5)")
     ap.add_argument("--clear-drift", default="", metavar="NODE", help="Clear egress_drift circuit-breaker pause on NODE")
     ap.add_argument("--json", action="store_true", help="Output structured JSON")
     ap.add_argument("--mask-ip", action="store_true", help="Mask IP addresses in stdout display")
     args = ap.parse_args(argv)
+
+    if args.recheck_grace_seconds < 0:
+        print("ERROR: --recheck-grace-seconds must be >= 0", file=sys.stderr)
+        return 2
 
     proxy_url = args.proxy_url
     if proxy_url == "-":
@@ -1491,15 +1864,44 @@ def main(argv=None):
     elif not proxy_url:
         proxy_url = (os.environ.get("EGRESS_GUARD_PROXY_URL") or "").strip()
 
+    if args.check_mihomo:
+        cfg_path = args.mihomo_config or str(DEFAULT_MIHOMO_CONFIG)
+        checker = _load_mihomo_checker()
+        if checker is None:
+            print("ERROR: mihomo_config_check.py not found alongside egress-guard.py", file=sys.stderr)
+            return 2
+        rep = checker.validate_mihomo_file(cfg_path)
+        if args.json:
+            safe_rep = {k: v for k, v in rep.items() if k != "resolved_proxies"}
+            print(json.dumps(safe_rep, indent=2, ensure_ascii=False))
+        else:
+            print(checker.format_report_text(rep, path_label=cfg_path))
+        return 2 if rep["fail_count"] > 0 else 0
+
     if args.status_summary:
         last_pf = load_preflight_summary()
         baseline = load_baseline()
+        mihomo_summary = None
+        m_cfg = pathlib.Path(args.mihomo_config) if args.mihomo_config else DEFAULT_MIHOMO_CONFIG
+        if m_cfg.is_file() and not m_cfg.is_symlink():
+            checker = _load_mihomo_checker()
+            if checker is not None:
+                mrep = checker.validate_mihomo_file(m_cfg)
+                mihomo_summary = {
+                    "ok": mrep["ok"],
+                    "status": mrep["status"],
+                    "fail_count": mrep["fail_count"],
+                    "warn_count": mrep["warn_count"],
+                    "proxy_count": mrep["proxy_count"],
+                }
         summary = {
             "ok": True,
             "hasPreflight": last_pf is not None,
             "preflight": last_pf,
             "baselineNodeCount": len(baseline),
         }
+        if mihomo_summary is not None:
+            summary["mihomoConfig"] = mihomo_summary
         if args.json:
             print(json.dumps(summary, indent=2, ensure_ascii=False))
         else:
@@ -1510,6 +1912,11 @@ def main(argv=None):
                 ))
             else:
                 print("PREFLIGHT: not_run_yet (baselines={})".format(len(baseline)))
+            if mihomo_summary is not None:
+                print("MIHOMO_CONFIG: status={} proxies={} fail={} warn={}".format(
+                    mihomo_summary["status"], mihomo_summary["proxy_count"],
+                    mihomo_summary["fail_count"], mihomo_summary["warn_count"],
+                ))
         return 0
 
     if args.check_doh:
@@ -1544,6 +1951,7 @@ def main(argv=None):
             ai_trace_url=args.ai_trace_url or None,
             split_urls=args.split_urls or None,
             geoip_host_fallback=args.geoip_host_fallback,
+            mihomo_config=args.mihomo_config or "",
         )
         save_preflight_summary(res)
         if args.json:
@@ -1577,6 +1985,7 @@ def main(argv=None):
         return 1
 
     baseline = load_baseline()
+    recheck_state = load_recheck_state()
     results = []
     baseline_updates = {}
 
@@ -1592,6 +2001,8 @@ def main(argv=None):
             split_urls=args.split_urls or None,
             cf_trace_url=args.cf_trace_url or None,
             ai_trace_url=args.ai_trace_url or None,
+            recheck_grace_seconds=args.recheck_grace_seconds,
+            recheck_state_map=recheck_state,
         )
         results.append(res)
         if new_base:
@@ -1602,9 +2013,10 @@ def main(argv=None):
 
     any_tripped = any(r.get("tripped_circuit_breaker") for r in results)
     any_warn = any(
-        r.get("status") in ("transient_timeout", "unlocked") or bool(r.get("warning"))
+        (not r.get("grace_active")) and (r.get("status") in ("transient_timeout", "unlocked") or bool(r.get("warning")))
         for r in results
     )
+    any_grace = any(r.get("grace_active") for r in results)
     overall_ok = (not any_tripped) and all(r.get("ok") for r in results)
 
     payload = {
@@ -1613,10 +2025,13 @@ def main(argv=None):
         "checked_at": iso_utc(),
         "lock_baseline": bool(args.lock_baseline),
         "check_split": bool(args.check_split),
+        "recheck_grace_seconds": args.recheck_grace_seconds,
+        "grace_active": any_grace,
         "baseline_file": str(BASELINE_FILE),
         "tripped_count": sum(1 for r in results if r.get("tripped_circuit_breaker")),
         "warning_count": sum(
-            1 for r in results if r.get("status") in ("transient_timeout", "unlocked") or r.get("warning")
+            1 for r in results
+            if (not r.get("grace_active")) and (r.get("status") in ("transient_timeout", "unlocked") or r.get("warning"))
         ),
         "nodes": [redact_result_for_display(r, mask=args.mask_ip) for r in results],
     }
@@ -1624,9 +2039,10 @@ def main(argv=None):
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        print("=== Egress Guard (mode={} | nodes={} | tripped={} | warnings={}) ===".format(
+        print("=== Egress Guard (mode={} | nodes={} | tripped={} | warnings={}{}) ===".format(
             "lock-baseline" if args.lock_baseline else "verify",
             len(results), payload["tripped_count"], payload["warning_count"],
+            " | grace_active=true" if any_grace else "",
         ))
         print(format_table(results, mask=args.mask_ip))
 

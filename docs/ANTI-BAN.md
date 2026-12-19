@@ -1,3 +1,5 @@
+> **托管集群 2.9 起适用[新版手册](ISOLATION.md)。** 下文保留为早期部署资料。托管环境已停用共享中转、自动换号、自动合并和日常 SSH 管理权限。请勿在现有集群直接执行旧版安装或重置命令。
+
 # 账号隔离与防封红线清单（Anti-Ban Guide）
 
 使用多账号运行官方原生 Claude Code 时，风控最敏感的信号是：**机房 IP 直连、多号共用同一出口 IP、单号多会话并发、跨容器共享凭据/指纹、以及异常代理切换**。
@@ -28,7 +30,7 @@
    - 两者均以独立非特权系统用户 **`_proxy`**（UID != 0 且 != 1001）+ 固定路径 `/usr/bin/setpriv` 清零 Capabilities（`CapEff=0`、`CapBnd=0`、`NoNewPrivs=1`、`Umask=0077`）运行，`coder` 主进程亦通过 `/usr/bin/setpriv` 降权并清零 `CapBnd`；`/etc/gost/gost.yaml` 为 `_proxy:_proxy 0600`，`_proxy` 自轮转日志收口在 `_proxy:_proxy 0700` 的 `/var/log/orca-proxy/{gost-proxy.log,local-doh-dns.log}`（保留轮转备份），`gost-proxy.stderr` 为 `root:root 0600`，`coder` 全部拒读；`orca-supervisor.py` 与 `local-doh-dns.py` 默认关闭核心转储（`RLIMIT_CORE=0` + `prctl(PR_SET_DUMPABLE, 0)`，宿主机如启用 Apport 管道式 `core_pattern`，建议同步配置排除敏感容器或限制转储保留权限）；
    - `local-doh-dns.py` 在绑定端口前预建固定大小 worker 线程池（默认 `max_workers=16`）与真正有界队列（`queue.Queue(maxsize=48)`，超载快速返回 `SERVFAIL`、任一线程启动失败即拒绝启动）及 `RotatingFileHandler`（`5 MiB × 2`，`0600`）：`localhost` A 本地直答 `127.0.0.1`，单标签主机名（如 `mihomo`）与和 `NO_PROXY` 同源的 `.internal`/`.local` 转发回原 Docker 内置解析器（`/etc/resolv.conf.docker` → `127.0.0.11:53`），公网 FQDN 经 `127.0.0.1:18080` 以 RFC 8484 DoH POST 到数字 IP 上游池（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`）；**v2.7/v2.8 韧性与协议加固**：单跳超时 `2.5s`、总请求预算 `6.0s`、校验 HTTP `Content-Type: application/dns-message` 与 RFC 1035 QR/TXID/Question/RCODE（遇错包或 `SERVFAIL`/`REFUSED`/`FORMERR` 立即切备不缓存）、真正递减 RR TTL 且零 TTL 绝不入缓存、查询标志（`RD`/`CD`/`DO`）隔离缓存、切备后每 `300s` 自动回探主节点（`--primary-retry-sec`）、同时对 `AAAA` 与 Type 65（`HTTPS`/`SVCB`）快速返回空 `NOERROR` 防止 QUIC/IPv6/ECH 冲突，并原子输出脱敏健康态至 `/run/orca-dns/status.json`（`_proxy:_proxy 0755/0644`，零代理 URL/凭据/IP），**绝不向外网直发任何 53 端口数据包**（可通过 `ORCA_LOCAL_DNS_STUB=0` 关闭）；
    - `NO_PROXY`/`no_proxy` 与 DNS `INTERNAL_SUFFIXES` 同源统一为 `127.0.0.1,localhost,::1,mihomo,.internal,.local`，避免内部服务名分叉；任一辅助进程崩溃或连续 3 次 20s 纯回环功能探活失败后 supervisor 自动以定界退避自愈拉起；容器内 Python 代码请用 `urllib.request`/`requests`（遵循代理变量）而非裸 `http.client` 直连。
-3. **Mihomo Fail-Closed 层（`server/mihomo/config.example.yaml`）**：全局 `ipv6: false`，非 WireGuard 入站与代理显式 `udp: false`，DNS 启用 `respect-rules: true` + 多组数字 IP DoH（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`）作为 `proxy-server-nameserver` 与 `nameserver` 引导冗余，规则末尾明确 `MATCH,REJECT` 兜底。
+3. **Mihomo Fail-Closed 层与配置静态预检（`server/mihomo/config.example.yaml` + `server/bin/mihomo_config_check.py`）**：全局 `ipv6: false`，非 WireGuard 入站与代理显式 `udp: false`，DNS 启用 `respect-rules: true` + 多组数字 IP DoH（`1.1.1.1` / `8.8.8.8` / `9.9.9.9`）作为 `proxy-server-nameserver` 与 `nameserver` 引导冗余，规则末尾明确 `MATCH,REJECT` 兜底。修改 Mihomo 配置前/后可通过 `python3 server/bin/mihomo_config_check.py <config.yaml>`（或 `egress-guard.py --check-mihomo`）静态校验：拦截 `198.18.0.0/15`（Clash Fake-IP 段）、未授权回环/链路本地/空目标，解析 Clash `hosts:` 映射（精确、`+.domain`、`.domain`、`*.domain`，32 层上限与循环检测，IPv4 优先），检查字面量 IP + TLS 节点的 `sni`/`servername` 与 WebSocket `ws-opts.headers.Host` 完整性，并对 `socks5+tls` 改写字面量 IP 无法保留证书域名的情况发出告警。
 
 ---
 
@@ -61,7 +63,7 @@
 - **出口基准锁与 Fail-Closed 漂移熔断（`egress-guard` / `orca-claude egress-check`）**：
   - 全部出口探活强制 `curl --no-keepalive --max-time 10` 独立短连接，多节点顺序错峰执行（绝不齐发突刺）；
   - `--lock-baseline` 将各节点验证后的 `ip / country / asn / org` 原子写入 `0600` 的 `egress_baseline.json`（`flock` + `os.replace`）；
-  - 首次采样超时自动间隔 2s 原位复测 1 次，仅瞬时超时记为 `transient_timeout` 告警而不误删基准；
+  - 首次采样超时自动间隔 2s 原位复测 1 次，默认无宽限（`--recheck-grace-seconds 0`）及 `--preflight` / `--lock-baseline` 保持 100% 严格 Fail-Closed；运行期周期巡检可显式传入 `--recheck-grace-seconds 90` 启用「瞬时探测超时 90 秒不续期软租约」（仅在已有锁定基准 IP 且上次真实核验成功未超时且无时钟回拨、且本次仅发生网络超时/瞬断时以 `grace_active: true` 宽限放行，**绝不续期时间戳**；一旦实测 IP 漂移、落入受限地区或超过宽限窗口则 0 容忍立即硬熔断）；
   - 遇确定性 IP/国家/ASN 漂移、国家识别失败（Fail-Closed）或代理鉴权拒收（HTTP 407 等），自动通过 `flock` 写入 `cooldowns.json`（`reason=egress_drift:<detail>`），立即阻断 `fleet-pick` 继续派发任务，直至人工 `--clear-drift <node>` 或重新 `--lock-baseline`；
   - `--check-split`（仅低频人工/上号时触发）与 `--preflight` 比对常规出口、通用 Cloudflare `/cdn-cgi/trace` 与多目标 AI 域（v2.7 覆盖 **`claude.ai`、`api.anthropic.com`、`platform.claude.com`**，拦截 OAuth 令牌刷新域按子域分流风险；零凭据，支持 `--split-urls` 自定义覆盖），检出分流立即标出 `split_routing_detected`；
   - **v2.4 `--check-doh` 加密 DNS 预检**：经代理/节点依次探活多主备数字 IP DoH 端点（`1.1.1.1` / `8.8.8.8` / `9.9.9.9` `/dns-query`，禁 Keep-Alive 短连接），全部不可达时 Fail-Closed 返回非零退出码；
@@ -76,7 +78,7 @@
 - **v2.5 宿主机环境与更新恢复注意**：
   - **Ubuntu 24.04+/25.x AppArmor userns 限制**：Ubuntu 24.04+/25.x 默认通过 AppArmor 限制非特权用户命名空间（`kernel.apparmor_restrict_unprivileged_userns=1`），可能影响容器/宿主内 `fusermount3` 或嵌套沙盒 `apply-seccomp`；Docker 容器本身使用常规非嵌套运行态（`no-new-privileges:true` + `gosu coder`）不受影响，如在宿主机 single 模式使用嵌套沙盒工具，请按发行版官方 AppArmor profile 授权而勿全局禁用 AppArmor。
   - **npm 更新中断致 `claude` 丢失 / `ENOTEMPTY` 恢复**：若使用 npm 全局安装曾在慢网更新中断，可能留下残留临时目录（如 `node_modules/@anthropic-ai/.claude-code-*`）导致 `ENOTEMPTY` 或 `claude` 命令丢失；本仓库优先使用官方原生二进制（`/opt/claude-code/claude`）并全链路锁定 `DISABLE_AUTOUPDATER=1`。若在历史 npm 节点遇到 `ENOTEMPTY`，清理残留 `.claude-code-*` 临时目录后重装原生二进制即可恢复。
-- **标准隔离浏览器上号核对清单（v2.7 推荐纯净 Firefox ESR）**：每次新节点/新实例上号前，请务必对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 完成预检，优先运行 `scripts/init-firefox-signin-profile.sh`（macOS/Linux）或 `client/windows/init-firefox-signin-profile.ps1`（Windows）初始化纯净原版 Firefox ESR 独立 Profile（防 WebRTC/QUIC/TRR 泄露、无调试端口、不伪造 UA），再由账号持有人本人经同一固定出口完成授权。
+- **标准隔离浏览器上号核对清单（推荐原生默认 Firefox ESR）**：每次新节点/新实例上号前，请务必对照 **[SIGNIN_CHECKLIST.md](SIGNIN_CHECKLIST.md)** 完成预检，优先运行 `scripts/init-firefox-signin-profile.sh`（macOS/Linux）或 `client/windows/init-firefox-signin-profile.ps1`（Windows）初始化纯净原版 Firefox ESR 独立 Profile（保持原生默认偏好、不堆砌 `user.js` 覆盖、无调试端口、不伪造 UA、支持旧版 `--migrate` 无损清理与 `--clean-automation` 清洗、严禁跨浏览器搬运 Cookie），再由账号持有人本人经同一固定出口完成授权。
 - **RTT 延迟探针（`egress-probe.sh`）**：仅通过容器本地 `gost -> mihomo` 向 `https://api.anthropic.com/` 发送 4 次**无认证、无 Cookie、无账号标识的 `HEAD` 请求**，且严格遵守：
   - 每节点每 15 分钟最多探测一次（`ORCA_RTT_TTL_SEC=900`）；
   - **节点处于 `busy` 状态时绝不探测**，不与正在运行的 Claude 对话抢占出口连接。

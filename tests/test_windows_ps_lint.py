@@ -97,7 +97,7 @@ def main():
 
     # Semantic sanity assertions
     inst = (WIN_DIR / "install-windows.ps1").read_text(encoding="utf-8")
-    assert "icacls.exe" in inst and "Register-ScheduledTask" in inst
+    assert "install-bundle.ps1" in inst and "ssh-copy-id" not in inst and "root@" not in inst
     inst_b = (WIN_DIR / "install-bundle.ps1").read_text(encoding="utf-8")
     assert "icacls.exe" in inst_b and "Register-ScheduledTask" in inst_b and "doctor" in inst_b
     start = (WIN_DIR / "Start-Tunnels.ps1").read_text(encoding="utf-8")
@@ -108,7 +108,7 @@ def main():
     assert "OrcaFleetMode" in cli and "single-status.sh" in cli and "single-run.sh" in cli
     for v24_sym in (
         "protocolVersion",
-        "2.8.2",
+        "2.9.0",
         "preflightChecks",
         "usageHubSupported",
         "installBundleScripts",

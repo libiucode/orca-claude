@@ -1,3 +1,5 @@
+> **托管集群 2.9 起适用[新版手册](ISOLATION.md)。** 下文保留为早期部署资料。托管环境已停用共享中转、自动换号、自动合并和日常 SSH 管理权限。请勿在现有集群直接执行旧版安装或重置命令。
+
 # UsageHub 跨设备用量与全账号额度看板（可选模块 `usage-hub/`）
 
 `usage-hub/` 是 `orca-claude` 内置的可选可视化看板与跨设备用量聚合中心（零外部依赖、纯 Node.js 22+ 与内置 `node:sqlite` WAL）。支持**免 Docker 原生 systemd 运行（约 45 MiB 内存）**与 **Docker Compose / GHCR 预构建镜像运行**两种方式。

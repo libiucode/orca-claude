@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+test "$#" -eq 0 || exit 77
+cd /
+umask 077
+exec /usr/bin/env -i LANG=C.UTF-8 HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I -B /opt/orca-fleet/bin/fleet_gateway.py --device owner

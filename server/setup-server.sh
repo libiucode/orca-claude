@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# setup-server.sh — Unified one-shot initializer for the Linux VPS host.
+# setup-server.sh — Initial setup for the Linux VPS host.
 #
 # Supports two modes:
 #   1. --mode single (DEFAULT, Zero Docker):
 #        Lightweight single-account setup via server/single/setup-single.sh.
 #        Ideal for 1 account & 2C2G+ VPS; ready in ~3 minutes with zero Docker overhead.
 #   2. --mode docker-fleet (Advanced Multi-Account Isolation):
-#        Full V2.2 isolated Docker fleet with kernel Kill-Switch, Mihomo sidecar,
-#        egress-guard circuit breaker, and streaming auto-failover scheduler.
+#        Stage the base network and tools. Complete docs/ISOLATION.md before service.
 #
 # Usage:
 #   sudo bash server/setup-server.sh --mode single
@@ -25,12 +24,12 @@ NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 DRY_RUN=0
 SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
 NEUTRAL_NAMES=0
-INSTANCE_PREFIX="${INSTANCE_PREFIX:-dev}"
+INSTANCE_PREFIX="${INSTANCE_PREFIX:-orca}"
 CONTAINER_WORKSPACE_DIR="${CONTAINER_WORKSPACE_DIR:-/workspace}"
 RELAY_MOUNT_DIR="${RELAY_MOUNT_DIR:-/srv/relay}"
 PREFLIGHT_PROXY_URL="${PREFLIGHT_PROXY_URL:-}"
-ENABLE_BBR="${ENABLE_BBR:-1}"
-ENABLE_SSHD_TUNING="${ENABLE_SSHD_TUNING:-1}"
+ENABLE_BBR="${ENABLE_BBR:-0}"
+ENABLE_SSHD_TUNING="${ENABLE_SSHD_TUNING:-0}"
 ORCA_NODE_IMAGE="${ORCA_NODE_IMAGE:-ghcr.io/libiucode/orca-claude-node:latest}"
 ORIG_ARGS=("$@")
 
@@ -41,7 +40,7 @@ Usage: sudo bash server/setup-server.sh [options]
 Options:
   --mode <single|docker-fleet>   Deployment mode (default: single, or MODE in --config)
   --config <path>                Declarative manifest (see server/stack.example.env)
-  --instance-prefix <prefix>     Container/instance prefix (default: dev, or INSTANCE_PREFIX in --config)
+  --instance-prefix <prefix>     Container/instance prefix (default: orca, or INSTANCE_PREFIX in --config)
   --workspace-dir <path>         Container workspace path (default: /workspace)
   --relay-dir <path>             Container relay mount path (default: /srv/relay)
   --neutral-names                Apply neutral container/path defaults (dev, /workspace, /srv/relay)
@@ -53,7 +52,7 @@ Options:
 
 Examples:
   sudo bash server/setup-server.sh --mode single
-  sudo bash server/setup-server.sh --mode docker-fleet --neutral-names
+  sudo bash server/setup-server.sh --mode docker-fleet --dry-run
   sudo bash server/setup-server.sh --config server/stack.env
 EOF
 }
@@ -147,7 +146,7 @@ if [ -z "${MODE}" ]; then
   else
     say "Select deployment mode:"
     say "  single       - Single account, ZERO Docker required (recommended for 1 account / 2C2G+ VPS)"
-    say "  docker-fleet - Multi-account isolated Docker fleet (Kill-Switch + Mihomo + auto-failover)"
+    say "  docker-fleet - Multi-account isolated Docker fleet (Kill-Switch + Mihomo + managed gateway)"
     MODE="$(ask "Mode (single/docker-fleet)" "single")"
   fi
 fi
@@ -165,23 +164,36 @@ case "${MODE}" in
 esac
 
 # ---------------------------------------------------------------------------
-# Docker Multi-Account Isolated Fleet Mode (V2.2)
+# Docker Multi-Account Isolated Fleet Mode (V2.9)
 # ---------------------------------------------------------------------------
 if [ "${DRY_RUN}" -eq 1 ]; then
   step "DRY-RUN: Docker Multi-Account Fleet Setup Plan"
-  say "Mode            : docker-fleet (V2.5 isolated containers + Kill-Switch + Mihomo + local DoH stub)"
+  say "Mode            : docker-fleet (V2.9 staged workers + Kill-Switch + Mihomo + local DoH stub)"
   say "Fleet root      : ${FLEET_ROOT}"
   say "Node image      : ${ORCA_NODE_IMAGE}"
   say "Instance prefix : ${INSTANCE_PREFIX}"
   say "Workspace dir   : ${CONTAINER_WORKSPACE_DIR}"
-  say "Relay mount dir : ${RELAY_MOUNT_DIR}"
-  say "Node count      : ${NODE_COUNT:-5} (base port ${BASE_PORT:-16768})"
+  say "Relay mounts    : disabled"
+  say "Node count      : ${NODE_COUNT:-4} (base port ${BASE_PORT:-16768})"
   say "Preflight       : $([ "${SKIP_PREFLIGHT}" = "1" ] && echo "skipped (--skip-preflight)" || echo "enabled when proxy configured (Fail-Closed)")"
   say "Tuning          : BBR=${ENABLE_BBR}, sshd=${ENABLE_SSHD_TUNING}"
   say "DRY_RUN_OK"
   exit 0
 fi
 
+if [ -L "$FLEET_ROOT" ] || [ -e "$FLEET_ROOT/isolation-v29" ] || [ -L "$FLEET_ROOT/isolation-v29" ] ||
+   [ -e "$FLEET_ROOT/docker-compose.yml" ] || [ -L "$FLEET_ROOT/docker-compose.yml" ]; then
+  echo "Existing deployment. Use the maintenance procedure in docs/ISOLATION.md." >&2
+  exit 2
+fi
+if [ -d "$FLEET_ROOT" ] && [ -n "$(find "$FLEET_ROOT" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+  echo "Fresh setup requires an empty deployment directory." >&2
+  exit 2
+fi
+if [ "$FLEET_ROOT" != /opt/orca-fleet ] || [ "$INSTANCE_PREFIX" != orca ]; then
+  echo "The managed gateway requires /opt/orca-fleet and prefix orca." >&2
+  exit 2
+fi
 if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: please run as root (sudo bash server/setup-server.sh --mode docker-fleet)" >&2
   exit 1
@@ -220,17 +232,23 @@ mkdir -p \
   "${FLEET_ROOT}/secrets" \
   "${FLEET_ROOT}/state/locks" \
   "${FLEET_ROOT}/state/runs" \
-  "${FLEET_ROOT}/git-relay" \
   "${FLEET_ROOT}/cache"
 
-chmod 700 "${FLEET_ROOT}/mihomo" "${FLEET_ROOT}/secrets"
-chown -R 1001:1001 "${FLEET_ROOT}/git-relay"
+chmod 700 "${FLEET_ROOT}/mihomo" "${FLEET_ROOT}/secrets" "$FLEET_ROOT/instances" "$FLEET_ROOT/state" "$FLEET_ROOT/cache"
+chmod 755 "$FLEET_ROOT" "$FLEET_ROOT/bin"
 
-step "3/6 Installing V2.5 scripts & templates into ${FLEET_ROOT}"
+
+step "3/6 Installing V2.9 scripts & templates into ${FLEET_ROOT}"
+install -m 644 "$SCRIPT_DIR/.dockerignore" "$FLEET_ROOT/.dockerignore"
 install -m 644 "${SCRIPT_DIR}/Dockerfile" "${FLEET_ROOT}/Dockerfile"
 install -m 755 "${SCRIPT_DIR}/entrypoint.sh" "${FLEET_ROOT}/entrypoint.sh"
-install -m 644 "${SCRIPT_DIR}/bin/fleet_probe.py" "${FLEET_ROOT}/bin/fleet_probe.py"
-for f in "${SCRIPT_DIR}"/bin/*.sh "${SCRIPT_DIR}/bin/fleet-run.py" "${SCRIPT_DIR}/bin/egress-guard.py" "${SCRIPT_DIR}/bin/local-doh-dns.py"; do
+install -m 755 "$SCRIPT_DIR/bin/orca-supervisor.py" "$FLEET_ROOT/bin/orca-supervisor.py"
+install -m 644 "$SCRIPT_DIR/../client/fleet_snapshot.py" "$FLEET_ROOT/bin/fleet_snapshot.py"
+install -m 644 "$SCRIPT_DIR/Dockerfile.isolated" "$FLEET_ROOT/Dockerfile.isolated"
+for f in "$SCRIPT_DIR"/bin/fleet_*.py; do
+  install -m 644 "$f" "$FLEET_ROOT/bin/$(basename "$f")"
+done
+for f in "${SCRIPT_DIR}"/bin/*.sh "${SCRIPT_DIR}/bin/fleet-run.py" "${SCRIPT_DIR}/bin/egress-guard.py" "${SCRIPT_DIR}/bin/mihomo_config_check.py" "${SCRIPT_DIR}/bin/local-doh-dns.py"; do
   [ -f "$f" ] && install -m 755 "$f" "${FLEET_ROOT}/bin/$(basename "$f")"
 done
 for f in "${SCRIPT_DIR}"/tuning/*.sh; do
@@ -296,47 +314,20 @@ if [ "${NON_INTERACTIVE}" = "1" ] || [ ! -t 0 ]; then
     "${FLEET_ROOT}/tuning/sshd-latency-tuning.sh" apply --no-motd || say "WARN: sshd tuning skipped."
   fi
 else
-  DO_BBR="$(ask "Apply TCP BBR/fq + low-latency sysctl tuning? (Y/n)" "y")"
-  if [[ ! "${DO_BBR}" =~ ^[Nn]$ ]]; then
+  DO_BBR="$(ask "Apply TCP BBR/fq + low-latency sysctl tuning? (y/N)" "n")"
+  if [[ "${DO_BBR}" =~ ^[Yy]$ ]]; then
     "${FLEET_ROOT}/tuning/sysctl-bbr-tuning.sh" apply || say "WARN: BBR tuning skipped (check kernel support)."
   fi
-  DO_SSHD="$(ask "Apply sshd low-latency tuning (MaxSessions=32, IPQoS=af21, sshd -t verified)? (Y/n)" "y")"
-  if [[ ! "${DO_SSHD}" =~ ^[Nn]$ ]]; then
+  DO_SSHD="$(ask "Apply sshd low-latency tuning (MaxSessions=32, IPQoS=af21, sshd -t verified)? (y/N)" "n")"
+  if [[ "${DO_SSHD}" =~ ^[Yy]$ ]]; then
     "${FLEET_ROOT}/tuning/sshd-latency-tuning.sh" apply --no-motd
   fi
 fi
 
-step "6/6 Next steps to launch your docker-fleet"
+step "6/6 Base network staged"
 cat <<EOF
-Setup finished! Complete these quick steps:
-
-  1. Place the headless Orca Linux x64 server tarball at:
-       ${FLEET_ROOT}/cache/orca-server-linux-x64.tar.gz
-
-  2. Pull the prebuilt GHCR base image (fast, zero compile) OR build locally:
-       # Option A (GHCR prebuilt):
-       docker pull ${ORCA_NODE_IMAGE} && docker tag ${ORCA_NODE_IMAGE} orca-claude-node:v2
-       # Option B (local build):
-       cd ${FLEET_ROOT} && docker build -t orca-claude-node:v2 .
-
-  3. Edit ${FLEET_ROOT}/mihomo/config.yaml with your per-node residential proxies
-     and start the Mihomo sidecar:
-       cd ${FLEET_ROOT} && docker compose up -d mihomo
-
-  4. Add your nodes (example for nodes 1 and 2):
-       ${FLEET_ROOT}/bin/add-instance.sh claude-1 16768 America/Los_Angeles http://mihomo:10011
-       ${FLEET_ROOT}/bin/check-egress.sh claude-1
-       ${FLEET_ROOT}/bin/add-instance.sh claude-2 16769 America/New_York http://mihomo:10012
-       ${FLEET_ROOT}/bin/check-egress.sh claude-2
-
-  5. Log in to YOUR OWN Claude account inside each container (once per account, after running preflight & docs/SIGNIN_CHECKLIST.md):
-       ${FLEET_ROOT}/bin/egress-guard.sh --preflight --node claude-1
-       docker exec -it -u coder ${INSTANCE_PREFIX}-claude-1 bash -lc 'claude auth login'
-
-  6. Lock egress baselines & verify fleet health:
-       ${FLEET_ROOT}/bin/egress-guard.sh --lock-baseline
-       ${FLEET_ROOT}/bin/fleet-status.sh --check-rtt
-
-  7. Pack a one-line client bundle for any Mac / Linux / Windows machine:
-       bash scripts/pack-client.sh --name my-laptop --host root@<VPS_IP> --mode docker-fleet --nodes 5 --scan-host
+Worker admission is disabled. No managed node or account was started.
+Use docs/ISOLATION.md from the checkout to verify the local base, prepare
+a reviewed worker profile, install scoped roles and admit one idle node at a time.
+Do not build an image from the deployment tree or upload the instance directories.
 EOF

@@ -48,3 +48,9 @@ __pycache__/
 *.py[cod]
 .DS_Store
 Thumbs.db
+server/isolation-v29/
+server/secrets/
+server/isolated/site.json
+worker-services.json
+usage-hub/data/
+usage-hub/run/

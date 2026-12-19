@@ -11,6 +11,7 @@
 #
 # Compatible with macOS stock bash 3.2, Linux bash, and WSL2 bash.
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUNDLE_DIR=""
@@ -90,14 +91,25 @@ ORCA_CLI_COMMAND="orca"
 # shellcheck disable=SC1090
 . "${BUNDLE_DIR}/config.env"
 
-if [ -n "${MODE_OVERRIDE}" ]; then
-  case "${MODE_OVERRIDE}" in
-    single|docker-fleet) ORCA_FLEET_MODE="${MODE_OVERRIDE}" ;;
-    *) echo "ERROR: --mode must be single|docker-fleet" >&2; exit 1 ;;
-  esac
+case "$ORCA_FLEET_MODE" in single|docker-fleet) ;; *) echo "Unknown bundle mode" >&2; exit 2 ;; esac
+if [ -n "$MODE_OVERRIDE" ] && [ "$MODE_OVERRIDE" != "$ORCA_FLEET_MODE" ]; then
+  echo "Bundle mode mismatch" >&2
+  exit 2
 fi
-
-[ -n "${ORCA_FLEET_HOST}" ] || { echo "ERROR: ORCA_FLEET_HOST is empty in ${BUNDLE_DIR}/config.env" >&2; exit 1; }
+[ -n "$ORCA_FLEET_HOST" ] || { echo "Missing host" >&2; exit 2; }
+if [ "$ORCA_FLEET_MODE" = "docker-fleet" ]; then
+  target="${ORCA_FLEET_HOST#*@}"
+  [[ "$ORCA_FLEET_HOST" =~ ^orcatunnel@[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] &&
+  [ "$(cat "$BUNDLE_DIR/ops-endpoint")" = "orcaops@$target" ] &&
+  [ -s "$BUNDLE_DIR/keys/ops" ] && [ -s "$BUNDLE_DIR/ops-ports" ] &&
+  ! cmp -s "$BUNDLE_DIR/keys/id_ed25519" "$BUNDLE_DIR/keys/ops" &&
+  ssh-keygen -F "$target" -f "$BUNDLE_DIR/known_hosts" >/dev/null &&
+  ssh-keygen -F "$target" -f "$BUNDLE_DIR/known_hosts" | ssh-keygen -l -f - >/dev/null 2>&1 &&
+  python3 -I -c 'import sys; assert sys.version_info >= (3,9)' || {
+    echo "Invalid device bundle, missing verified host key or Python 3.9+." >&2
+    exit 2
+  }
+fi
 
 # Locate client scripts (from inside bundle or repo tree)
 CLI_SRC="${BUNDLE_DIR}/client/orca-claude.sh"
@@ -154,6 +166,22 @@ else
   chmod 600 "${KNOWN_HOSTS_DST}"
 fi
 
+if [ "$ORCA_FLEET_MODE" = "docker-fleet" ]; then
+  [ -s "$BUNDLE_DIR/keys/ops" ] || { echo "Missing isolated operations key" >&2; exit 2; }
+  install -m 600 "$BUNDLE_DIR/keys/ops" "$CONFIG_DIR/ops"
+  python3 -I - "$BUNDLE_DIR" "$CONFIG_DIR" <<'PY'
+import json,sys,os,pathlib,tempfile
+bundle,target=map(pathlib.Path,sys.argv[1:])
+cfg=dict(endpoint=(bundle/"ops-endpoint").read_text().strip(),key=str(target/"ops"),
+         known_hosts=str(target/"known_hosts"),ports=[int(x) for x in (bundle/"ops-ports").read_text().split()])
+with tempfile.NamedTemporaryFile(dir=target,mode="w",delete=False) as f:
+    json.dump(cfg,f)
+os.replace(f.name,target/"isolated.json")
+PY
+  SKIP_PAIR=1
+  SKIP_CUSAGE=1
+fi
+
 # 2. Write config.env & install orca-claude CLI
 echo "[2/6] 写入配置 (${CONFIG_FILE}) 并安装 orca-claude CLI..."
 cat > "${CONFIG_FILE}" <<EOF
@@ -175,6 +203,10 @@ EOF
 chmod 600 "${CONFIG_FILE}"
 
 install -m 755 "${CLI_SRC}" "${BIN_DIR}/orca-claude"
+install -d -m 700 "$CONFIG_DIR/lib"
+for f in fleet_client.py fleet_snapshot.py; do
+  install -m 600 "$(dirname "$CLI_SRC")"/"$f" "$CONFIG_DIR/lib/$f"
+done
 
 if [ "${NO_PATH_EDIT}" -eq 0 ] && [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   SHELL_RC="${HOME}/.bashrc"
@@ -246,7 +278,7 @@ start_one() {
   [ -f "${pf}" ] && kill -0 "$(cat "${pf}")" 2>/dev/null && return 0
   (
     while true; do
-      ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
+      ssh -N -T -F none -o IdentitiesOnly=yes -o ForwardAgent=no -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
         -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o TCPKeepAlive=no \
         -o "IPQoS=af21 af21" -o Compression=no -o ControlMaster=no -o ControlPath=none \
         -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${ORCA_FLEET_KNOWN_HOSTS}" \
@@ -342,9 +374,9 @@ fi
 
 echo ""
 echo "=== 安装流程结束 ==="
-echo "重要提示：请由使用者本人在自己的远端实例上完成一次账号授权（或配置个人 API Key）："
+echo "账号授权请由本人完成，详见 docs/SIGNIN_CHECKLIST.md。"
 if [ "${ORCA_FLEET_MODE}" = "single" ]; then
   echo "  ssh ${ORCA_FLEET_HOST} \"su - coder -c 'claude auth login'\""
 else
-  echo "  ssh ${ORCA_FLEET_HOST} \"docker exec -it -u coder orca-claude-1 bash -lc 'claude auth login'\""
+  echo "  托管节点由管理员单独配置，日常设备无宿主机登录权限。"
 fi

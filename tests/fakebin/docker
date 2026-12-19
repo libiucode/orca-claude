@@ -4,7 +4,7 @@
 import os, subprocess, sys
 ws, relay = os.environ["FAKE_WS"], os.environ["FAKE_RELAY"]
 def remap(s):
-    return s.replace("/home/coder/workspaces", ws).replace("/git-relay", relay)
+    return s.replace("/usr/local/bin/claude", "claude").replace("/home/coder/workspaces", ws).replace("/git-relay", relay)
 a = sys.argv[1:]
 if not a or a[0] != "exec":
     sys.exit("fake docker: only exec supported")

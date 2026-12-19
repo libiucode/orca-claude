@@ -9,9 +9,10 @@
 # Compatible with macOS stock bash 3.2 and Linux bash.
 #
 # Usage:
-#   bash scripts/pack-client.sh --name alice-mac --host root@203.0.113.10 --mode single [--scan-host]
-#   bash scripts/pack-client.sh --name bob-win --host root@203.0.113.10 --mode docker-fleet --nodes 5 --extra-ports "18790" --zip
+#   bash scripts/pack-client.sh --name alice-mac --host coder@example.invalid --mode single --known-hosts /path/to/verified_hosts
+#   bash scripts/pack-client.sh --name bob-win --host orcatunnel@example.invalid --known-hosts /path/to/verified_hosts --mode docker-fleet --nodes 4 --extra-ports "18790" --zip
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -45,11 +46,11 @@ Usage: bash scripts/pack-client.sh --name <machine-id> --host <user@ip-or-domain
 
 Options:
   --name <id>                  Unique machine name (e.g. alice-mac, win-pc-01)
-  --host <user@host>           Remote VPS SSH address (e.g. root@203.0.113.10)
+  --host <user@host>           Remote VPS SSH address (e.g. coder@example.invalid)
   --mode <single|docker-fleet> Deployment mode (default: single, or MODE from --config)
   --config <stack.env>         Optional server stack.env manifest to inherit ports/mode
   --base-port <port>           Base loopback Orca port (default: 16768)
-  --nodes <count>              Node count (default: 1 in single mode, 5 in docker-fleet)
+  --nodes <count>              Node count (default: 1 in single mode, 4 in docker-fleet)
   --extra-ports "<p1 p2>"      Extra loopback ports (e.g. "18790" for UsageHub)
   --env-name <name>            Logical Orca env name for single mode (default: us-claude-1)
   --instance-prefix <prefix>   Container name prefix (e.g. dev; default: orca for legacy compatibility)
@@ -59,10 +60,10 @@ Options:
   --remote-dir <path>          Remote fleet dir on VPS (default: /opt/orca-fleet)
   --known-hosts <file>         Copy pinned known_hosts from local file
   --host-key "<line>"          Provide an explicit known_hosts host key line
-  --scan-host                  Run ssh-keyscan -H against --host to pin host key
+  --scan-host                  Single mode only. Verify the collected key separately.
   --existing-key <path>        Reuse an existing ed25519 private key instead of generating new
   --usage-hub-url <url>        Optional UsageHub URL (e.g. http://127.0.0.1:18790)
-  --usage-hub-token <token>    Optional UsageHub ingest token for cusage client
+  --usage-hub-token <token>    Single mode only. Prefer out-of-band configuration.
   --out-dir <dir>              Output directory (default: ./bundles, gitignored)
   --zip                        Also generate .zip archive (default: enabled)
   --no-zip                     Skip .zip generation (only .tar.gz)
@@ -156,7 +157,7 @@ if ! [[ "${MACHINE_NAME}" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 1
 fi
 if [ -z "${REMOTE_HOST}" ]; then
-  echo "ERROR: --host is required (e.g. --host root@203.0.113.10)" >&2
+  echo "ERROR: --host is required (e.g. --host coder@example.invalid)" >&2
   exit 1
 fi
 
@@ -165,7 +166,7 @@ if [ "${MODE}" = "single" ]; then
   NODE_COUNT="${CLI_NODE_COUNT:-1}"
 else
   BASE_PORT="${CLI_BASE_PORT:-${BASE_PORT:-16768}}"
-  NODE_COUNT="${CLI_NODE_COUNT:-${NODE_COUNT:-5}}"
+  NODE_COUNT="${CLI_NODE_COUNT:-${NODE_COUNT:-4}}"
 fi
 
 if [ -n "${CLI_EXTRA_PORTS}" ]; then
@@ -185,6 +186,27 @@ if [ -n "${USAGE_HUB_URL}" ] && [ -z "${USAGE_HUB_PORT}" ]; then
   fi
 fi
 
+if ! [[ "$BASE_PORT" =~ ^[1-9][0-9]{0,4}$ && "$NODE_COUNT" =~ ^[1-9][0-9]?$ ]] ||
+   [ "$NODE_COUNT" -gt 64 ] || [ "$((BASE_PORT + NODE_COUNT - 1))" -gt 65535 ] ||
+   ! [[ "$EXTRA_PORTS" =~ ^[0-9[:space:]]*$ ]]; then
+  echo "Invalid port range or node count" >&2
+  exit 2
+fi
+if [ "$MODE" = "docker-fleet" ]; then
+  if [ -n "$USAGE_HUB_TOKEN" ]; then
+    echo "Managed device packages cannot include dashboard credentials." >&2
+    exit 2
+  fi
+  if [ -n "$EXISTING_KEY" ] || [ "$SCAN_HOST" = 1 ] || { [ -z "$HOST_KEY_LINE" ] && [ -z "$KNOWN_HOSTS_SRC" ]; }; then
+    echo "Managed fleets require a verified --known-hosts or --host-key and new device keys." >&2
+    exit 2
+  fi
+  for v in "$EFFECTIVE_PREFIX" "$SINGLE_ENV_NAME" "$EFFECTIVE_WS_DIR" "$EFFECTIVE_RELAY_MOUNT" "$REMOTE_DIR"; do
+    [[ "$v" =~ ^[a-zA-Z0-9/_.-]+$ ]] || { echo "Invalid bundle field" >&2; exit 2; }
+  done
+  [[ "$USAGE_HUB_PORT" =~ ^[0-9]*$ ]] || exit 2
+fi
+
 # Compute full port list
 PORTS=()
 i=0
@@ -194,6 +216,8 @@ while [ "${i}" -lt "${NODE_COUNT}" ]; do
 done
 if [ -n "${EXTRA_PORTS}" ]; then
   for ep in ${EXTRA_PORTS}; do
+    [[ "$ep" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$ep" -le 65535 ] || { echo "Invalid extra port" >&2; exit 2; }
+    case " ${PORTS[*]} " in *" $ep "*) continue ;; esac
     PORTS+=("${ep}")
   done
 fi
@@ -234,17 +258,24 @@ PERMIT_OPTS=""
 for p in "${PORTS[@]}"; do
   PERMIT_OPTS="${PERMIT_OPTS:+${PERMIT_OPTS},}permitopen=\"127.0.0.1:${p}\""
 done
-cat > "${BUNDLE_DIR}/server-authorized_keys.snippet" <<EOF
-# Machine: ${MACHINE_NAME}  (Mode: ${MODE}, Ports: ${PORTS[*]})
-# Paste ONE of the two lines below into the VPS ~/.ssh/authorized_keys.
-# To revoke this single machine later, simply delete its line from authorized_keys.
-#
-# Option A (STRICT TUNNEL-ONLY — Orca Desktop + UsageHub tunnel ONLY, blocks shell/pty):
-no-pty,no-agent-forwarding,no-X11-forwarding,${PERMIT_OPTS} ${PUB_CONTENT}
-#
-# Option B (FULL CLI + TUNNELS — enables orca-claude doctor/status/work/push/pull + tunnels):
-no-agent-forwarding,no-X11-forwarding,${PERMIT_OPTS} ${PUB_CONTENT}
+if [ "$MODE" = "docker-fleet" ]; then
+  HOST_ONLY="${REMOTE_HOST#*@}"
+  [[ "$HOST_ONLY" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo "Invalid host" >&2; exit 2; }
+  REMOTE_HOST="orcatunnel@$HOST_ONLY"
+  ssh-keygen -q -t ed25519 -N "" -C "orca-ops-$MACHINE_NAME" -f "$BUNDLE_DIR/keys/ops"
+  chmod 600 "$BUNDLE_DIR/keys/ops"
+  printf '%s\n' '# Forwarding key for orcatunnel only. Require MaxSessions 0, local TCP only and PermitListen none.' > "$BUNDLE_DIR/server-authorized_keys.snippet"
+  printf 'restrict,port-forwarding,command="/bin/false",%s %s\n' "$PERMIT_OPTS" "$PUB_CONTENT" >> "$BUNDLE_DIR/server-authorized_keys.snippet"
+  # Operations keys are provisioned separately, per approved device and project list.
+  printf '%s\n' "orcaops@$HOST_ONLY" > "$BUNDLE_DIR/ops-endpoint"
+  printf '%s\n' "${PORTS[@]}" > "$BUNDLE_DIR/ops-ports"
+else
+  cat > "$BUNDLE_DIR/server-authorized_keys.snippet" <<EOF
+# Single-mode deployment for $MACHINE_NAME. For a tunnel-only user require MaxSessions 0 and AllowTcpForwarding local.
+restrict,port-forwarding,no-pty,command="/bin/false",$PERMIT_OPTS $PUB_CONTENT
+# Single mode needs separate administrator provisioning for shell-based setup.
 EOF
+fi
 
 # 3. known_hosts (pinned or template)
 HOST_ONLY="${REMOTE_HOST#*@}"
@@ -270,6 +301,13 @@ else
 EOF
 fi
 chmod 600 "${KH_FILE}"
+if [ "$MODE" = "docker-fleet" ]; then
+  ssh-keygen -F "$HOST_ONLY" -f "$KH_FILE" >/dev/null &&
+  ssh-keygen -F "$HOST_ONLY" -f "$KH_FILE" | ssh-keygen -l -f - >/dev/null 2>&1 || {
+    echo "The verified host key must match the bundle target." >&2
+    exit 2
+  }
+fi
 
 # 4. config.env (macOS / Linux / WSL2)
 cat > "${BUNDLE_DIR}/config.env" <<EOF
@@ -316,7 +354,7 @@ EOF
 chmod 600 "${BUNDLE_DIR}/config.ps1"
 
 # 6. Optional UsageHub client config template
-if [ -n "${USAGE_HUB_URL}" ] || [ -n "${USAGE_HUB_PORT}" ]; then
+if [ "$MODE" = single ] && { [ -n "${USAGE_HUB_URL}" ] || [ -n "${USAGE_HUB_PORT}" ]; }; then
   HUB_URL_VAL="${USAGE_HUB_URL:-http://127.0.0.1:${USAGE_HUB_PORT:-18790}}"
   HUB_TOK_VAL="${USAGE_HUB_TOKEN:-REPLACE_WITH_INGEST_TOKEN}"
   cat > "${BUNDLE_DIR}/usage-hub.env" <<EOF
@@ -330,6 +368,9 @@ EOF
 fi
 
 # 7. Bundle client binaries & installers
+for helper in fleet_client.py fleet_snapshot.py; do
+  install -m 644 "$REPO_ROOT/client/$helper" "$BUNDLE_DIR/client/$helper"
+done
 install -m 755 "${REPO_ROOT}/client/orca-claude.sh" "${BUNDLE_DIR}/client/orca-claude.sh"
 install -m 755 "${REPO_ROOT}/client/install-bundle.sh" "${BUNDLE_DIR}/install-bundle.sh"
 install -m 755 "${REPO_ROOT}/client/macos/gen-tunnels.sh" "${BUNDLE_DIR}/client/macos/gen-tunnels.sh"
@@ -345,7 +386,9 @@ cat > "${BUNDLE_DIR}/INSTALL.txt" <<EOF
 === orca-claude Client Bundle (${BUNDLE_NAME} | mode=${MODE}) ===
 
 [Step 0 — Operator on VPS]
-  Add the machine's public key from server-authorized_keys.snippet into VPS ~/.ssh/authorized_keys.
+  Provision the tunnel user from server-authorized_keys.snippet and enforce the SSH rules.
+  For docker-fleet authorize the separate ops public key for this device only.
+  Verify the pinned host key before installing. See docs/ISOLATION.md.
 
 [Step 1 — Target Machine (1 command, zero interactive prompts)]
   macOS / Linux / WSL2:
@@ -354,13 +397,16 @@ cat > "${BUNDLE_DIR}/INSTALL.txt" <<EOF
   Native Windows PowerShell (after extracting ${BUNDLE_NAME}.zip):
     powershell -ExecutionPolicy Bypass -File .\\${BUNDLE_NAME}\\install-bundle.ps1
 
-[Step 2 — End-User Self-Login (never automated)]
-  Before signing in, run 'orca-claude egress-check --preflight' and follow docs/SIGNIN_CHECKLIST.md.
-  After 'orca-claude doctor' shows green checks, the end-user logs in ONCE to their own Claude account
-  on their VPS instance (or configures their own ANTHROPIC_API_KEY):
-    single mode       : su - coder -c 'claude auth login'
-    docker-fleet mode : docker exec -it -u coder ${EFFECTIVE_PREFIX}-claude-1 bash -lc 'claude auth login'
+[Step 2 — Verify access]
+  Follow docs/SIGNIN_CHECKLIST.md. Only the account owner signs in.
+  For a single server, use the personal login flow in the checklist.
+  For a managed fleet, an operator provisions ${EFFECTIVE_PREFIX}-claude-1 separately.
+  Daily devices cannot sign into the host. Run orca-claude doctor --json after setup.
 EOF
+
+if [ "$MODE" = "docker-fleet" ]; then
+  install -m 600 "$BUNDLE_DIR/keys/ops.pub" "$OUT_DIR/$BUNDLE_NAME.ops.pub"
+fi
 
 # 9. Pack .tar.gz (and optional .zip)
 TAR_PATH="${OUT_DIR}/${BUNDLE_NAME}.tar.gz"
@@ -407,8 +453,7 @@ echo "  Tarball      : ${TAR_PATH}"
 [ -n "${ZIP_PATH}" ] && echo "  Zip (Win)    : ${ZIP_PATH}"
 echo "  VPS AuthKey  : ${SNIPPET_OUT}"
 echo ""
-echo "--- Paste into VPS ~/.ssh/authorized_keys ---"
-cat "${SNIPPET_OUT}"
+echo "Review the dedicated tunnel grant and provision the device separately."
 echo ""
 echo "--- One-line install on target machine ---"
 echo "  macOS/Linux/WSL : tar -xzf ${BUNDLE_NAME}.tar.gz && bash ${BUNDLE_NAME}/install-bundle.sh"

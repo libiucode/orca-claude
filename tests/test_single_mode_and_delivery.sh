@@ -83,9 +83,14 @@ check "installed config.env has 600 perms and ORCA_FLEET_MODE=single" "[ \"\$(pe
 check "installed known_hosts copied with 600 perms" "[ \"\$(perm_octal '${INST_CFG}/known_hosts')\" = '600' ] && grep -q '203.0.113.10' '${INST_CFG}/known_hosts'"
 check "installed orca-claude CLI executable" "[ -x '${INST_BIN}/orca-claude' ]"
 
-# Verify docker-fleet packing generates 5 ports
+# Every fleet bundle requires an explicit host pin and two independent identities.
+ssh-keygen -q -t ed25519 -N "" -f "$T/test-server"
+printf '203.0.113.10 %s\n' "$(cat "$T/test-server.pub")" > "$T/known_hosts"
+bash "$ROOT/scripts/pack-client.sh" --mode docker-fleet --host test.invalid --name no-pin --out-dir "$T" >/dev/null 2>&1
+check "fleet rejects missing host pin" "[ $? -ne 0 ] && [ ! -e '$T/orca-client-no-pin.tar.gz' ]"
+
 bash "${ROOT}/scripts/pack-client.sh" \
-  --name fleet-pc \
+  --name fleet-pc --known-hosts "$T/known_hosts" \
   --host root@203.0.113.10 \
   --mode docker-fleet \
   --nodes 5 \
@@ -95,6 +100,28 @@ check "pack-client.sh (docker-fleet) includes 5 permitopen ports" \
   "grep -q 'permitopen=\"127.0.0.1:16768\"' '${BUNDLES_OUT}/orca-client-fleet-pc.authorized_keys.snippet' && grep -q 'permitopen=\"127.0.0.1:16772\"' '${BUNDLES_OUT}/orca-client-fleet-pc.authorized_keys.snippet'"
 
 # ---------------------------------------------------------------------------
+tar -C "$T" -xzf "$BUNDLES_OUT/orca-client-fleet-pc.tar.gz"
+managed="$T/orca-client-fleet-pc"
+client="$T/managed"
+HOME="$client" XDG_CONFIG_HOME="$client/.config" bash "$ROOT/client/linux/install-linux.sh" --bundle-dir "$managed" \
+  --skip-tunnels --skip-pair --skip-cusage --skip-doctor --no-path-edit >"$T/managed-log" 2>&1
+check "managed device install" "[ $? -eq 0 ] && [ -f '$client/.config/orca-claude/isolated.json' ]"
+cat > "$T/verify-device.py" <<'PY'
+import json,pathlib,sys
+d=pathlib.Path(sys.argv[1])/".config/orca-claude"
+profile=json.loads((d/"isolated.json").read_text())
+assert profile["endpoint"]=="orcaops@203.0.113.10" and len(profile["ports"])==5
+assert "orcatunnel@" in (d/"config.env").read_text()
+assert (d/"ops").read_bytes() != (d/"id_ed25519").read_bytes()
+for x in ("ops","isolated.json","id_ed25519","known_hosts"):
+    assert (d/x).stat().st_mode & 0o777 == 0o600
+PY
+check "separate device keys and ACLs" "python3 '$T/verify-device.py' '$client'"
+: > "$managed/known_hosts"
+HOME="$T/denied" XDG_CONFIG_HOME="$T/denied/.config" bash "$managed/install-bundle.sh" \
+  --skip-tunnels --skip-pair --skip-cusage --skip-doctor --no-path-edit >/dev/null 2>&1
+check "no key installed before pin validation" "[ $? -ne 0 ] && [ ! -e '$T/denied/.config/orca-claude/id_ed25519' ]"
+
 # 3. orca-claude doctor & dual-mode CLI tests (single + docker-fleet mocks)
 # ---------------------------------------------------------------------------
 MOCK_DIR="$T/mocks"
@@ -129,9 +156,9 @@ case "${CMD}" in
     ;;
   *"fleet-status.sh"*)
     if [ "${MOCK_FLEET_FAIL:-0}" = "1" ]; then
-      echo '{"killswitch":false,"mihomo":"exited","instances":[{"instance":"claude-1","ready":false,"status":"DOWN"}]}'
+      echo '{"killswitch_active":false,"mihomo_status":"exited","instances":[{"instance":"claude-1","eligible":false,"status":"DOWN"}]}'
     else
-      echo '{"killswitch":true,"mihomo":"running","instances":[{"instance":"claude-1","ready":true,"status":"READY"},{"instance":"claude-2","ready":true,"status":"READY"}]}'
+      echo '{"killswitch_active":true,"mihomo_status":"running","instances":[{"instance":"claude-1","eligible":true,"status":"READY"},{"instance":"claude-2","eligible":true,"status":"READY"}]}'
     fi
     ;;
   *"egress-guard.sh --status-summary"*)
@@ -220,16 +247,13 @@ RC=$?
 chmod 600 "${DOC_CFG_DIR}/id_ed25519"
 check "doctor (single FAIL: 644 key + missing port + inactive svc) rc1" "[ ${RC} -eq 1 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert (not d[\"ok\"]) and d[\"fail\"]>=3' \"\$DOC_S_FAIL\""
 
-# 3d. doctor docker-fleet PASS
-DOC_F_PASS="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/fleet.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" ORCA_DOCTOR_LISTENING_PORTS="127.0.0.1:16768 127.0.0.1:16769" bash "${CLI}" doctor --json)"
-RC=$?
-check "doctor (docker-fleet PASS) rc0 & ok=true" "[ ${RC} -eq 0 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] and d[\"mode\"]==\"docker-fleet\" and d[\"fail\"]==0' \"\$DOC_F_PASS\""
-
-# 3e. doctor docker-fleet FAIL (KillSwitch OFF + Mihomo exited + missing port)
-DOC_F_FAIL="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/fleet.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" MOCK_FLEET_FAIL=1 ORCA_DOCTOR_LISTENING_PORTS="127.0.0.1:16768" bash "${CLI}" doctor --json || true)"
-ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/fleet.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" MOCK_FLEET_FAIL=1 ORCA_DOCTOR_LISTENING_PORTS="127.0.0.1:16768" bash "${CLI}" doctor >/dev/null 2>&1
-RC=$?
-check "doctor (docker-fleet FAIL) rc1 & ok=false" "[ ${RC} -eq 1 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert (not d[\"ok\"]) and d[\"fail\"]>=2' \"\$DOC_F_FAIL\""
+# 3d. Fail closed when the only available identity is a legacy administrator.
+: > "$SSH_LOG"
+for action in status doctor; do
+  ORCA_ISOLATED_CONFIG="$T/no-profile" ORCA_CLAUDE_CONFIG="$DOC_CFG_DIR/fleet.env" ORCA_CLAUDE_SSH="$MOCK_DIR/mock-ssh.sh" bash "$CLI" "$action" --json >/dev/null 2>&1
+  RC=$?
+  check "fleet $action never dials a legacy shell" "[ $RC -eq 2 ] && [ ! -s '$SSH_LOG' ]"
+done
 
 # 3f. single-mode run / status / pair never invoke docker
 : > "${SSH_LOG}"

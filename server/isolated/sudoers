@@ -1,0 +1,2 @@
+orcaops ALL=(root) NOPASSWD: /usr/local/sbin/orca-daily ""
+orcameter ALL=(root) NOPASSWD: /usr/local/sbin/orca-quota-read ""

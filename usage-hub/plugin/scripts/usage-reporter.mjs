@@ -1548,6 +1548,8 @@ function gzipMinBytes() {
 }
 
 async function hubFetch(cfg, apiPath, opts = {}) {
+  const isWrite = ["/api/v1/ingest", "/api/v1/events/ingest", "/api/v1/quotas/ingest"].includes(apiPath.split("?")[0]);
+  const bearer = !isWrite && cfg.readToken ? cfg.readToken : cfg.token;
   const urls = [cfg.hubUrl, cfg.fallbackHubUrl].filter((u) => typeof u === "string" && u.trim());
   let lastErr = new Error("No hubUrl configured");
   // Serialize once; transparently gzip large bodies (>= 32KB by default).
@@ -1559,6 +1561,10 @@ async function hubFetch(cfg, apiPath, opts = {}) {
     netStats.gzipMs += Date.now() - t;
   }
   for (const base of urls) {
+    if (cfg.readToken) {
+      const dest = new URL(base);
+      if (dest.protocol !== "https:" && !["127.0.0.1","[::1]","localhost"].includes(dest.hostname)) continue;
+    }
     const url = `${base.trim().replace(/\/+$/, "")}${apiPath}`;
     let useGzip = Boolean(gzBody) && !gzipRejectedBases.has(base);
     for (let attempt = 0; ; attempt++) {
@@ -1576,7 +1582,7 @@ async function hubFetch(cfg, apiPath, opts = {}) {
         const res = await fetch(url, {
           method: opts.method || "GET",
           headers: {
-            Authorization: `Bearer ${cfg.token}`,
+            Authorization: `Bearer ${bearer}`,
             "Content-Type": "application/json",
             ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
             ...(opts.headers || {}),
@@ -3929,6 +3935,7 @@ async function cmdConfig(args) {
     hubUrl: existing.hubUrl || "",
     fallbackHubUrl: existing.fallbackHubUrl || "",
     token: existing.token || "",
+    ...(existing.readToken ? { readToken: existing.readToken } : {}),
     deviceId: existing.deviceId || defaultDeviceId(),
     deviceName: existing.deviceName || os.hostname(),
     sourceType: existing.sourceType || `${os.platform()}_plugin`,
@@ -6705,7 +6712,7 @@ function urlShape(raw) {
   }
 }
 
-const SB_KNOWN_KEYS = new Set(["hubUrl", "fallbackHubUrl", "token", "deviceId", "deviceName", "sourceType", "scanDirs", "codexDirs", "geminiDirs", "includeMagpie", "accountId", "codexAccount", "geminiAccount", "orcaCli", "quotaRefreshSecret", "mirrorHubs", "gzip", "localCache", "alertWebhookUrl", "alertWebhookAllow"]);
+const SB_KNOWN_KEYS = new Set(["hubUrl", "fallbackHubUrl", "token", "readToken", "deviceId", "deviceName", "sourceType", "scanDirs", "codexDirs", "geminiDirs", "includeMagpie", "accountId", "codexAccount", "geminiAccount", "orcaCli", "quotaRefreshSecret", "mirrorHubs", "gzip", "localCache", "alertWebhookUrl", "alertWebhookAllow"]);
 
 /** Config skeleton: which keys are set and their shape — never a value that could identify or authenticate. */
 function configSkeleton(cfg) {
@@ -6715,7 +6722,7 @@ function configSkeleton(cfg) {
     const name = SB_KNOWN_KEYS.has(k) ? k : "(unknown key)";
     let shape;
     if (k === "hubUrl" || k === "fallbackHubUrl" || k === "alertWebhookUrl") shape = urlShape(v);
-    else if (k === "token" || k === "quotaRefreshSecret") shape = { set: Boolean(v), length: v ? (String(v).length >= 32 ? ">=32" : String(v).length >= 16 ? "16-31" : "<16") : 0 };
+    else if (k === "token" || k === "readToken" || k === "quotaRefreshSecret") shape = { set: Boolean(v), length: v ? (String(v).length >= 32 ? ">=32" : String(v).length >= 16 ? "16-31" : "<16") : 0 };
     else if (k === "mirrorHubs") shape = { count: Array.isArray(v) ? v.length : 0, withOwnToken: Array.isArray(v) ? v.filter((m) => m && typeof m === "object" && m.token).length : 0, shapes: Array.isArray(v) ? v.slice(0, 10).map((m) => urlShape(typeof m === "string" ? m : m?.url)) : [] };
     else if (Array.isArray(v)) shape = { type: "array", count: v.length };
     else if (typeof v === "boolean") shape = { type: "boolean", value: v };
@@ -6743,6 +6750,7 @@ function sensitiveNeedles(cfg) {
   if (cfg) {
     add(cfg.token, 6);
     add(cfg.quotaRefreshSecret, 6);
+    add(cfg.readToken, 6);
     add(cfg.hubUrl);
     add(cfg.fallbackHubUrl);
     add(cfg.alertWebhookUrl);

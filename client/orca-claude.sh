@@ -4,9 +4,7 @@
 #
 # Configuration is loaded from ~/.config/orca-claude/config.env (or ORCA_FLEET_* env vars).
 # Compatibility: macOS stock bash 3.2, Linux bash, and Windows WSL2 bash.
-# Anti-ban red lines: every Claude turn goes through the remote fleet-run.py flock
-# (1 account = 1 concurrent session), no credential ever leaves its container, and only
-# bare Git repos travel through /git-relay.
+# Managed nodes use a fixed SSH request and immutable snapshots.
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
@@ -19,7 +17,7 @@ if [ -f "${CONFIG_FILE}" ]; then
   . "${CONFIG_FILE}"
 fi
 
-ORCA_CLAUDE_VERSION="2.8.2"
+ORCA_CLAUDE_VERSION="2.9.0"
 FLEET_MODE="${ORCA_FLEET_MODE:-docker-fleet}"
 SINGLE_ENV_NAME="${ORCA_SINGLE_ENV_NAME:-us-claude-1}"
 INSTANCE_PREFIX="${ORCA_INSTANCE_PREFIX:-${INSTANCE_PREFIX:-orca}}"
@@ -307,6 +305,32 @@ journal_add() {
 }
 
 usage() {
+  if [ "$FLEET_MODE" = "docker-fleet" ]; then
+    cat <<'FLEET_HELP'
+Usage: us-claude <command> [options]
+  capabilities --json     Print supported operations.
+  status [--fresh]        Show admission and quotas. --fresh requests current samples.
+  doctor [--json]         Require verified policy, sidecar, status and tunnels.
+  board                   Show the current fleet and recent jobs.
+  egress-check            Verify the active host network policy.
+  pick [--prefer NODE]    Preview one eligible worker.
+  run "task"              Start one locked job on one node, with no transfer.
+  dispatch --spec "task"  Use the same locked job entrypoint.
+  work|go DIR "task"      Submit tracked files. Use --include PATH and --review for a scoped report.
+  fanout DIR -t A -t B    Submit explicit independent jobs to distinct idle nodes.
+  push DIR                Upload a checked immutable snapshot.
+  pull DIR --run-id ID    Rebuild only this receipt, without checking it out.
+  repos                   List this device's snapshots.
+  runs                    List this device's results.
+  result --run-id ID      Retrieve a saved report for this device.
+  tunnels status          Check configured loopback ports.
+  handoff                 Disabled. Retrieve the assigned job by run ID.
+  pair, add-node, cooldown, mux and policy changes are administrator operations.
+Options include --review, --wip, --stream, --suite, --no-pull, --dry-run and --json.
+Managed tasks require a protected isolated.json profile and Python 3.9+.
+FLEET_HELP
+    return
+  fi
   cat <<'EOF'
 Usage: us-claude <command> [args]
        us-claude [run-options] "<prompt>"    (shorthand for `us-claude run ...`)
@@ -1608,6 +1632,13 @@ cmd_capabilities() {
     *) CUR_MODE="docker-fleet" ;;
   esac
 
+  if [ "$CUR_MODE" = "docker-fleet" ] && [ "$JSON_MODE" -eq 1 ]; then
+    local driver
+    driver="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fleet_client.py"
+    [ -f "$driver" ] || driver="$CONFIG_DIR/lib/fleet_client.py"
+    python3 -I -B "$driver" capabilities --json
+    return
+  fi
   if [ "${JSON_MODE}" -eq 1 ]; then
     cat <<EOF
 {
@@ -1841,8 +1872,8 @@ except Exception:
 if not d:
     st, det, hint = "FAIL", "could not query fleet-status.sh on VPS", "Verify /opt/orca-fleet/bin/fleet-status.sh"
 else:
-    ks = d.get("killswitch")
-    ks_ok = (ks is True) or (str(ks).upper() in ("ON", "ACTIVE", "TRUE", "1"))
+    ks = d.get("killswitch_active")
+    ks_ok = ks is True
     mih = str(d.get("mihomo") or d.get("mihomo_status") or "").lower()
     mih_ok = mih in ("running", "up", "ok", "active")
     insts = d.get("instances") or []
@@ -1850,13 +1881,13 @@ else:
     ready = 0
     drifted = []
     for it in insts:
-        if it.get("ready") or str(it.get("status", "")).upper() == "READY":
+        if it.get("eligible") is True:
             ready += 1
         cd = str(it.get("cooldown_reason") or it.get("cooldown") or "")
         if "egress_drift" in cd:
             drifted.append(it.get("instance") or it.get("name") or "?")
     det = f"KillSwitch={'ON' if ks_ok else 'OFF'}, Mihomo={mih or 'unknown'}, Ready={ready}/{total}, egress_drift={len(drifted)}"
-    if (not ks_ok) or (not mih_ok) or (total > 0 and ready == 0):
+    if (not ks_ok) or (not mih_ok) or ready == 0 or any(type(it.get("eligible")) is not bool for it in insts):
         st = "FAIL"
         hint = "Check `orca-claude status` and VPS `orca-killswitch.service` / `orca-mihomo`"
     elif drifted:
@@ -1986,6 +2017,85 @@ PY
       "Once connected, run: orca-claude egress-check --preflight"
   fi
 
+  # Sanitize any sensitive auth/challenge/callback/about:neterror URLs in doctor output
+  python3 - "${CHECKS_TSV}" "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" "${CONFIG_DIR}/lib" <<'PY'
+import pathlib, re, sys
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+tsv = pathlib.Path(sys.argv[1])
+if not tsv.is_file():
+    sys.exit(0)
+redact_fn = None
+for d in (sys.argv[2], sys.argv[3]):
+    if d and (pathlib.Path(d) / "fleet_snapshot.py").is_file():
+        sys.path.insert(0, d)
+        try:
+            from fleet_snapshot import redact_sensitive_urls as redact_fn
+            break
+        except Exception:
+            pass
+if redact_fn is None:
+    _HOSTS = frozenset({"claude.ai", "claude.com", "console.anthropic.com", "platform.claude.com"})
+    _PATHS = ("/magic-link", "/cai/magic-link", "/api/challenge_redirect", "/oauth", "/login", "/authorize", "/auth", "/api/auth", "/api/oauth", "/api/login", "/sso", "/callback")
+    _KEYS = frozenset({"code", "state", "token", "key", "secret", "ticket", "session", "session_key", "access_token", "refresh_token", "id_token", "api_key", "nonce", "verifier", "code_verifier", "code_challenge", "sig", "signature", "auth", "password"})
+    _LOCAL = frozenset({"localhost", "127.0.0.1", "::1"})
+    _RX = re.compile(r"(?:https?://(?:\[[0-9a-fA-F:]+\]|[^\s\"'<>)\]]+)|about:(?:neterror|certerror)\b)[^\s\"'<>)\]]*", re.I)
+    def _is_sens(u, d=0):
+        if not u or d > 2:
+            return False
+        s = u.strip()
+        if s.lower().startswith(("about:neterror", "about:certerror")):
+            qi, fi = s.find("?"), s.find("#")
+            if qi < 0 and fi < 0:
+                return False
+            qp = s[qi + 1:(fi if fi > qi else len(s))] if qi >= 0 else ""
+            fp = s[fi + 1:] if fi >= 0 else ""
+            for qs in (qp, fp):
+                for k, v in parse_qsl(qs, keep_blank_values=True):
+                    if k.lower() in _KEYS:
+                        return True
+                    if k.lower() == "u" or v.lower().startswith(("http://", "https://", "http%3a", "https%3a")):
+                        c = v
+                        for _ in range(2):
+                            if _is_sens(c, d + 1):
+                                return True
+                            dec = unquote(c)
+                            if dec == c:
+                                break
+                            c = dec
+            return False
+        try:
+            p = urlsplit(s)
+        except ValueError:
+            return False
+        if p.scheme.lower() not in ("http", "https") or not (p.query or p.fragment):
+            return False
+        h = (p.hostname or "").lower().rstrip(".")
+        if h in _LOCAL:
+            return True
+        pl = (p.path or "/").lower()
+        ah = h in _HOSTS or any(h.endswith("." + x) for x in _HOSTS)
+        if ah and (any(pl == x or pl.startswith(x + "/") for x in _PATHS) or any(k.lower() in _KEYS for k, _ in parse_qsl(p.query, keep_blank_values=True) + parse_qsl(p.fragment, keep_blank_values=True))):
+            return True
+        return "/cai/magic-link" in pl or "/api/challenge_redirect" in pl
+    def redact_fn(txt):
+        def _rep(m):
+            raw = m.group(0)
+            tail = ""
+            while raw and raw[-1] in ".,;:!":
+                tail = raw[-1] + tail
+                raw = raw[:-1]
+            if not _is_sens(raw):
+                return m.group(0)
+            qi, fi = raw.find("?"), raw.find("#")
+            if qi >= 0 and (fi < 0 or qi < fi):
+                return raw[:qi] + "?<REDACTED>" + tail
+            return raw[:fi] + "#<REDACTED>" + tail if fi >= 0 else m.group(0)
+        return _RX.sub(_rep, str(txt))
+
+tsv.write_text(redact_fn(tsv.read_text(encoding="utf-8")), encoding="utf-8")
+PY
+
   if [ "${JSON_MODE}" -eq 1 ]; then
     python3 - "${CHECKS_TSV}" "${FLEET_MODE}" "${PASS_C}" "${WARN_C}" "${FAIL_C}" "${SKIP_C}" <<'PY'
 import json, sys
@@ -2032,6 +2142,37 @@ PY
 # ---------------------------------------------------------------------------
 # Main dispatch table
 # ---------------------------------------------------------------------------
+case "$FLEET_MODE" in
+  single|docker-fleet) ;;
+  *) echo "Unknown fleet mode" >&2; exit 2 ;;
+esac
+# A fleet profile never falls back to a shell, another worktree or a shared relay.
+if [ "$FLEET_MODE" = "docker-fleet" ]; then
+  ORCA_ISOLATED_CONFIG="${ORCA_ISOLATED_CONFIG:-$CONFIG_DIR/isolated.json}"
+  export ORCA_ISOLATED_CONFIG
+  case "${1:-status}" in
+    -h|--help|help) usage; exit 0 ;;
+    capabilities) cmd_capabilities "$@"; exit 0 ;;
+    *) ;;
+  esac
+  if [ -f "$ORCA_ISOLATED_CONFIG" ] || [[ " $* " = *" --dry-run "* ]] || [ "${1:-status}" = "handoff" ]; then
+    DRIVER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fleet_client.py"
+    [ -f "$DRIVER" ] || DRIVER="$CONFIG_DIR/lib/fleet_client.py"
+    [ -f "$DRIVER" ] || { echo "Missing fleet_client.py" >&2; exit 2; }
+    exec python3 -I -B "$DRIVER" "$@"
+  fi
+  case "${1:-status}" in
+    doctor|status)
+      if [ -z "$REMOTE_HOST" ]; then
+        echo "Managed fleet requires isolated.json. ORCA_FLEET_HOST alone cannot authenticate." >&2
+      else
+        echo "Managed fleet requires isolated.json. Run the per-device bundle installer." >&2
+      fi
+      exit 2 ;;
+    *) echo "Fleet commands require isolated.json. Legacy task submission is disabled." >&2; exit 2 ;;
+  esac
+fi
+
 if [ $# -eq 0 ]; then
   CMD="status"
 else

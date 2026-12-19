@@ -668,7 +668,7 @@ setTimeout(() => {
   }
 });
 
-test("fleet-quota-bridge: splitExecTemplate, claudeStreamJsonToQuotaEntry, and stale-token fallback recover live 5H/7D quotas", async () => {
+test("fleet-quota-bridge: splitExecTemplate, claudeStreamJsonToQuotaEntry, and stale-token never triggers inference", async () => {
   // 1. Quote-aware template splitting keeps `bash -lc '...'` intact and scrubs EGRESS_PROXY_URL
   const argv = scrubExecArgv(
     splitExecTemplate(
@@ -718,7 +718,7 @@ test("fleet-quota-bridge: splitExecTemplate, claudeStreamJsonToQuotaEntry, and s
   });
   assert.equal(claudeStreamJsonToQuotaEntry("not json\n{}\n"), null);
 
-  // 3. End-to-end refreshFleetQuotas falls back when primary orca-ide returns stale-token
+  // 3. A stale primary must not execute a caller-supplied fallback
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cuh-fb-"));
   try {
     const primaryScript = path.join(tmpDir, "primary.mjs");
@@ -727,11 +727,8 @@ test("fleet-quota-bridge: splitExecTemplate, claudeStreamJsonToQuotaEntry, and s
       primaryScript,
       `console.log(JSON.stringify({ ok: true, result: { rateLimits: { claude: { status: "error", planType: "pro", usageMetadata: { failureKind: "stale-token" } } } } }));\n`,
     );
-    fs.writeFileSync(
-      fallbackScript,
-      `const node = process.argv[2]; const u = node === "claude-1" ? 0.04 : 0.12;\n` +
-        `console.log(JSON.stringify({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: { five_hour: { utilization: u, resetsAt: 1797402600, status: "allowed" }, seven_day: { utilization: 0.25, resetsAt: 1797418800, status: "allowed" } } } }));\n`,
-    );
+    const marker = path.join(tmpDir,"must-not-exist");
+    fs.writeFileSync(fallbackScript, 'import fs from "node:fs"; fs.writeFileSync('+ JSON.stringify(marker)+',"unsafe");');
     const stateDir = path.join(tmpDir, "state");
     const res = await refreshFleetQuotas({
       stateDir,
@@ -741,16 +738,36 @@ test("fleet-quota-bridge: splitExecTemplate, claudeStreamJsonToQuotaEntry, and s
       timeoutMs: 5000,
       fallbackTimeoutMs: 5000,
     });
-    assert.equal(res.ok, true);
-    assert.equal(res.nodes, 2);
-    assert.equal(res.accounts, 2);
-    assert.deepEqual(res.failed, []);
-    const merged = JSON.parse(fs.readFileSync(path.join(stateDir, "quota.json"), "utf8"));
-    assert.equal(merged["claude-1"].five_hour_pct, 4);
-    assert.equal(merged["claude-2"].five_hour_pct, 12);
-    assert.equal(merged["claude-1"].seven_day_pct, 25);
-    assert.equal(merged["claude-1"].plan_type, "pro");
+    assert.equal(res.ok, false);
+    assert.equal(res.nodes, 0);
+    assert.equal(res.accounts, 0);
+    assert.equal(res.failed.length, 2);
+    assert.equal(fs.existsSync(marker), false);
+    const merged = JSON.parse(fs.readFileSync(path.join(stateDir,"quota.json"),"utf8"));
+    assert.deepEqual(merged,{});
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("summary mode rejects combined dashboard/ingest identity and forged fleet data",async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"summary-auth-"));
+  try {
+    assert.throws(()=>createUsageHubServer({dbPath:path.join(dir,"fail.db"),summaryDir:dir,
+      dashboardToken:TOKEN,ingestToken:TOKEN}),/distinct/);
+    const hub=await startHub({summaryDir:dir,dashboardToken:TOKEN+"management",fleetExpectedNodes:2});
+    try {
+      const send=(url,body)=>fetch(hub.base+url,{method:"POST",headers:hub.auth,body:JSON.stringify(body)});
+      for(const url of ["/api/v1/tokens","/api/v1/quotas"]) {
+        const p=await fetch(hub.base+url,{headers:hub.auth});
+        assert.equal(p.status,403);
+      }
+      for(const [url,body] of [
+        ["/api/v1/quotas/ingest",{source:"us_fleet",quotas:[],snapshot:true}],
+        ["/api/v1/ingest",{device:{device_id:"us-claude-2"},events:[]}],
+        ["/api/v1/events/ingest",{events:[{source_type:"us_fleet"}]}],
+      ]) assert.equal((await send(url,body)).status,403);
+      assert.equal((await send("/api/v1/ingest",{device:{device_id:"laptop"},events:[]})).status,200);
+    } finally {await hub.close();}
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
