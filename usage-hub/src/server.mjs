@@ -508,6 +508,8 @@ export function createUsageHubServer(opts = {}) {
     dbPath,
     workspaceRoot: opts.workspaceRoot,
     sessionLockFile: opts.sessionLockFile,
+    singleNodeMode,
+    singleConfPath: opts.singleConfPath,
     egressLockFiles: opts.egressLockFiles,
     claudeBin: opts.claudeBin,
     pythonBin: opts.pythonBin,
@@ -2372,6 +2374,8 @@ export const STANDALONE_SCRUB_ENV_KEYS = Object.freeze([
   "LOCAL_CLAUDE_PROJECTS_DIR",
   "PUBLIC_URL",
   "ORCA_IDE_BIN",
+  "ORCA_SESSION_LOCK_FILE",
+  "ORCA_SINGLE_CONF",
   "TRUST_PROXY",
   "COOKIE_SECURE",
 ]);

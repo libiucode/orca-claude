@@ -754,6 +754,168 @@ describe("workspace backend: cross-process POSIX fcntl.flock() lock interoperabi
       await h.closeAll();
     }
   });
+
+  test("P1-6: real server/single/single-run.sh <-> UsageHub Web Workspace bidirectional flock mutual exclusion", async () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+    const singleRunScript = path.join(repoRoot, "server", "single", "single-run.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cuh-single-lock-"));
+    const sharedLock = path.join(tmpDir, "fleet-control", "session.lock");
+    const singleConf = path.join(tmpDir, "single.conf");
+    const cliWs = path.join(tmpDir, "cli-ws");
+    const cliClaude = path.join(tmpDir, "cli-mock-claude");
+    const readyFile = path.join(tmpDir, "cli.ready");
+    const releaseFile = path.join(tmpDir, "cli.release");
+
+    fs.writeFileSync(
+      singleConf,
+      [
+        'ORCA_SINGLE_ENV_NAME="single-e2e"',
+        `ORCA_SESSION_LOCK_FILE="${sharedLock}"`,
+        `SINGLE_WORKSPACE_DIR="${cliWs}"`,
+        `FLEET_ROOT="${path.join(tmpDir, "fleet")}"`,
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    fs.writeFileSync(
+      cliClaude,
+      `#!/usr/bin/env bash
+set -euo pipefail
+PROMPT="$(cat)"
+if [ "\${PROMPT}" = "CLI_HOLD_UNTIL_RELEASE" ]; then
+  : > "${readyFile}"
+  for _ in $(seq 1 100); do
+    [ -f "${releaseFile}" ] && break
+    sleep 0.05
+  done
+  echo "CLI_RELEASED_OK"
+  exit 0
+fi
+echo "CLI_QUICK_OK:\${PROMPT}"
+`,
+      { mode: 0o755 },
+    );
+
+    // Start UsageHub WITHOUT explicit sessionLockFile — must resolve ORCA_SESSION_LOCK_FILE from single.conf
+    const hub = await startWorkspaceHub({
+      sessionLockFile: undefined,
+      singleNodeMode: true,
+      singleConfPath: singleConf,
+    });
+    let cliProc = null;
+    try {
+      const { session } = await (
+        await fetch(`${hub.base}/api/v1/workspace/sessions`, {
+          method: "POST",
+          headers: JAUTH,
+          body: JSON.stringify({ project: "default" }),
+        })
+      ).json();
+
+      // --- Direction A: CLI single-run.sh holds lock -> Web status=busy & chat=409 ---
+      cliProc = spawn("bash", [singleRunScript, "--prompt-stdin", "--stream", "--quiet"], {
+        env: {
+          ...process.env,
+          ORCA_SINGLE_CONF: singleConf,
+          ORCA_CLAUDE_BIN: cliClaude,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      cliProc.stdin.end("CLI_HOLD_UNTIL_RELEASE");
+
+      // Wait until CLI mock claude is actively running under flock
+      const deadline = Date.now() + 8000;
+      while (!fs.existsSync(readyFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.equal(fs.existsSync(readyFile), true, "single-run.sh must start mock claude under flock");
+
+      const stCliBusy = await (await fetch(`${hub.base}/api/v1/workspace/status`, { headers: AUTH })).json();
+      assert.equal(stCliBusy.lockBusy, true, "UsageHub status must report lockBusy=true while single-run.sh holds lock");
+
+      const webBlocked = await fetch(`${hub.base}/api/v1/workspace/chat`, {
+        method: "POST",
+        headers: JAUTH,
+        body: JSON.stringify({ sessionId: session.id, message: "blocked by single-run.sh" }),
+      });
+      assert.equal(webBlocked.status, 409, "UsageHub chat must reject with 409 while single-run.sh holds lock");
+      assert.equal((await webBlocked.json()).error, "session_busy");
+      assert.equal(hub.readCalls().length, 0);
+
+      // Signal CLI to finish & wait for lock release
+      fs.writeFileSync(releaseFile, "go\n");
+      const cliExit = await new Promise((resolve) => cliProc.once("close", resolve));
+      cliProc = null;
+      assert.equal(cliExit, 0);
+
+      const stAfterCli = await (await fetch(`${hub.base}/api/v1/workspace/status`, { headers: AUTH })).json();
+      assert.equal(stAfterCli.lockBusy, false, "UsageHub status must report lockBusy=false after single-run.sh exits");
+
+      // --- Direction B: Web Workspace holds lock -> CLI single-run.sh exits 3 (account_busy) ---
+      const slowResp = await fetch(`${hub.base}/api/v1/workspace/chat`, {
+        method: "POST",
+        headers: JAUTH,
+        body: JSON.stringify({ sessionId: session.id, message: "SLOW_ABORT_TEST" }),
+      });
+      assert.equal(slowResp.status, 200);
+      const reader = slowResp.body.getReader();
+      const dec = new TextDecoder();
+      let sseBuf = "";
+      while (!sseBuf.includes("Partial reply before abort")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += dec.decode(value, { stream: true });
+      }
+
+      const cliBlocked = spawnSync("bash", [singleRunScript, "--prompt-stdin", "--json", "--quiet"], {
+        input: "blocked-by-web",
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ORCA_SINGLE_CONF: singleConf,
+          ORCA_CLAUDE_BIN: cliClaude,
+        },
+        timeout: 8000,
+      });
+      assert.equal(cliBlocked.status, 3, `single-run.sh must exit 3 while Web holds lock (stderr=${cliBlocked.stderr})`);
+      const cliBlockedJson = JSON.parse(cliBlocked.stdout.trim());
+      assert.equal(cliBlockedJson.ok, false);
+      assert.equal(cliBlockedJson.error, "account_busy");
+
+      // Abort Web turn so lock releases, then verify CLI succeeds immediately
+      const abortRes = await fetch(`${hub.base}/api/v1/workspace/abort`, {
+        method: "POST",
+        headers: JAUTH,
+        body: JSON.stringify({ sessionId: session.id }),
+      });
+      assert.equal(abortRes.status, 200);
+      for (;;) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+
+      const cliAfterWeb = spawnSync("bash", [singleRunScript, "--prompt-stdin", "--json", "--quiet"], {
+        input: "after-web-release",
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ORCA_SINGLE_CONF: singleConf,
+          ORCA_CLAUDE_BIN: cliClaude,
+        },
+        timeout: 8000,
+      });
+      assert.equal(cliAfterWeb.status, 0, `single-run.sh must succeed after Web releases lock (stderr=${cliAfterWeb.stderr})`);
+      const cliOkJson = JSON.parse(cliAfterWeb.stdout.trim());
+      assert.equal(cliOkJson.ok, true);
+      assert.match(cliOkJson.result, /CLI_QUICK_OK:after-web-release/);
+    } finally {
+      if (cliProc) {
+        try { cliProc.kill("SIGKILL"); } catch {}
+      }
+      await hub.closeAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 // =========================================================================
@@ -2335,6 +2497,8 @@ describe("RBAC least-privilege hardening, 30s single-use OTC redeem, and two-tur
       "USAGE_HUB_CLAUDE_BIN",
       "USAGE_HUB_SESSION_LOCK_FILE",
       "USAGE_HUB_EGRESS_LOCK_FILES",
+      "ORCA_SESSION_LOCK_FILE",
+      "ORCA_SINGLE_CONF",
       "SINGLE_NODE_MODE",
       "FLEET_SUMMARY_DIR",
     ];
@@ -2359,6 +2523,8 @@ describe("RBAC least-privilege hardening, 30s single-use OTC redeem, and two-tur
       USAGE_HUB_CLAUDE_BIN: "/opt/claude-code/claude",
       USAGE_HUB_SESSION_LOCK_FILE: "/run/fleet-control/session.lock",
       USAGE_HUB_EGRESS_LOCK_FILES: "/run/fleet-control/egress-mismatch.lock",
+      ORCA_SESSION_LOCK_FILE: "/run/fleet-control/session.lock",
+      ORCA_SINGLE_CONF: "/etc/orca-single/single.conf",
       SINGLE_NODE_MODE: "1",
       FLEET_SUMMARY_DIR: "/srv/summary",
       RANDOM_UNLISTED_SECRET: "must-not-pass",

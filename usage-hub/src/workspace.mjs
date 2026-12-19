@@ -186,19 +186,24 @@ const NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const PYTHON_LOCK_HOLD_SCRIPT = [
   "import fcntl, os, signal, sys",
   "p = sys.argv[1]",
+  "nofollow = getattr(os, 'O_NOFOLLOW', 0)",
   "writable = False",
   "try:",
-  "    fd = os.open(p, os.O_RDONLY)",
+  "    fd = os.open(p, os.O_RDONLY | nofollow)",
   "except FileNotFoundError:",
   "    try:",
-  "        os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)",
+  "        os.makedirs(os.path.dirname(os.path.abspath(p)), mode=0o755, exist_ok=True)",
   "    except OSError:",
   "        pass",
   "    try:",
-  "        fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o644)",
+  "        fd = os.open(p, os.O_CREAT | os.O_RDWR | nofollow, 0o644)",
   "        writable = True",
+  "        try:",
+  "            os.fchmod(fd, 0o644)",
+  "        except OSError:",
+  "            pass",
   "    except PermissionError:",
-  "        fd = os.open(p, os.O_RDONLY)",
+  "        fd = os.open(p, os.O_RDONLY | nofollow)",
   "try:",
   "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
   "except BlockingIOError:",
@@ -226,8 +231,9 @@ const PYTHON_LOCK_HOLD_SCRIPT = [
 const PYTHON_LOCK_PROBE_SCRIPT = [
   "import fcntl, os, sys",
   "p = sys.argv[1]",
+  "nofollow = getattr(os, 'O_NOFOLLOW', 0)",
   "try:",
-  "    fd = os.open(p, os.O_RDONLY)",
+  "    fd = os.open(p, os.O_RDONLY | nofollow)",
   "except FileNotFoundError:",
   "    sys.exit(0)",
   "try:",
@@ -559,6 +565,27 @@ function classifyPreviewKind(name, size) {
   return "none";
 }
 
+function readSingleConfLockFile(confPath = "/etc/orca-single/single.conf") {
+  if (!confPath) return "";
+  try {
+    const text = fs.readFileSync(confPath, "utf8");
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const m = /^(?:export\s+)?ORCA_SESSION_LOCK_FILE=(.+)$/.exec(line);
+      if (!m) continue;
+      let val = m[1].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (val) return val.trim();
+    }
+  } catch {
+    // single.conf absent or unreadable
+  }
+  return "";
+}
+
 /**
  * Create the native Claude Workspace engine bound to a store and filesystem paths.
  */
@@ -567,6 +594,8 @@ export function createWorkspaceEngine({
   dbPath,
   workspaceRoot,
   sessionLockFile,
+  singleNodeMode,
+  singleConfPath,
   egressLockFiles,
   claudeBin,
   pythonBin,
@@ -624,16 +653,43 @@ export function createWorkspaceEngine({
     fs.mkdirSync(defaultProj, { recursive: true, mode: 0o700 });
   }
 
-  // Resolve session lock file: explicit -> /run/fleet-control/session.lock (if dir exists) -> <dataDir>/session.lock
-  let lockFile = String(sessionLockFile ?? process.env.USAGE_HUB_SESSION_LOCK_FILE ?? "").trim();
+  // Resolve session lock file:
+  //   1. Explicit option / USAGE_HUB_SESSION_LOCK_FILE / ORCA_SESSION_LOCK_FILE
+  //   2. Single-mode config (/etc/orca-single/single.conf or ORCA_SINGLE_CONF) ORCA_SESSION_LOCK_FILE
+  //   3. /run/fleet-control/session.lock when /run/fleet-control exists and lock is readable or dir is writable
+  //   4. <dataDir>/session.lock fallback
+  const isSingleNode = Boolean(
+    singleNodeMode ?? /^(1|true|yes|on)$/i.test(String(process.env.SINGLE_NODE_MODE ?? "").trim()),
+  );
+  let lockFile = String(
+    sessionLockFile ??
+      process.env.USAGE_HUB_SESSION_LOCK_FILE ??
+      process.env.ORCA_SESSION_LOCK_FILE ??
+      "",
+  ).trim();
+  if (!lockFile && (isSingleNode || singleConfPath || process.env.ORCA_SINGLE_CONF)) {
+    lockFile = readSingleConfLockFile(singleConfPath ?? process.env.ORCA_SINGLE_CONF ?? "/etc/orca-single/single.conf");
+  }
   if (!lockFile) {
-    let hasFleetRun = false;
+    let canUseFleetRun = false;
     try {
-      hasFleetRun = fs.existsSync("/run/fleet-control") && fs.statSync("/run/fleet-control").isDirectory();
+      if (fs.existsSync("/run/fleet-control") && fs.statSync("/run/fleet-control").isDirectory()) {
+        try {
+          fs.accessSync("/run/fleet-control/session.lock", fs.constants.R_OK);
+          canUseFleetRun = true;
+        } catch {
+          try {
+            fs.accessSync("/run/fleet-control", fs.constants.W_OK);
+            canUseFleetRun = true;
+          } catch {
+            canUseFleetRun = false;
+          }
+        }
+      }
     } catch {
-      hasFleetRun = false;
+      canUseFleetRun = false;
     }
-    lockFile = hasFleetRun ? "/run/fleet-control/session.lock" : path.join(dataDir, "session.lock");
+    lockFile = canUseFleetRun ? "/run/fleet-control/session.lock" : path.join(dataDir, "session.lock");
   }
   lockFile = path.resolve(lockFile);
 

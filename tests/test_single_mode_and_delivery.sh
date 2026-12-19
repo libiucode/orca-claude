@@ -36,9 +36,11 @@ check "single dry-run renders orca-single.service" "[ -f '${DRY_OUT}/orca-single
 check "orca-single.service binds strictly 127.0.0.1 and disables autoupdater" \
   "grep -q -- '--bind 127.0.0.1 --port 16768 --pairing-address 127.0.0.1' '${DRY_OUT}/orca-single.service' && grep -q 'DISABLE_AUTOUPDATER=1' '${DRY_OUT}/orca-single.service' && grep -q 'Restart=always' '${DRY_OUT}/orca-single.service' && grep -q 'EnvironmentFile=-/etc/orca-single/proxy.env' '${DRY_OUT}/orca-single.service'"
 check "orca-single.service runs as non-root coder with NoNewPrivileges" \
-  "grep -q '^User=coder$' '${DRY_OUT}/orca-single.service' && grep -q 'NoNewPrivileges=true' '${DRY_OUT}/orca-single.service'"
+  "grep -q '^User=coder$' '${DRY_OUT}/orca-single.service' && grep -q 'NoNewPrivileges=true' '${DRY_OUT}/orca-single.service' && grep -q 'ORCA_SESSION_LOCK_FILE=/run/fleet-control/session.lock' '${DRY_OUT}/orca-single.service' && grep -q '^ExecStartPre=+' '${DRY_OUT}/orca-single.service'"
+check "single dry-run renders unified ORCA_SESSION_LOCK_FILE in single.conf and tmpfiles" \
+  "grep -q 'ORCA_SESSION_LOCK_FILE=\"/run/fleet-control/session.lock\"' '${DRY_OUT}/single.conf' && [ -f '${DRY_OUT}/orca-single-tmpfiles.conf' ] && grep -q 'f /run/fleet-control/session.lock 0644 root root -' '${DRY_OUT}/orca-single-tmpfiles.conf'"
 check "single dry-run renders pure-Node orca-usage-hub-native.service" \
-  "[ -f '${DRY_OUT}/orca-usage-hub-native.service' ] && grep -q 'HOST=127.0.0.1' '${DRY_OUT}/orca-usage-hub-native.service' && grep -q 'PORT=18790' '${DRY_OUT}/orca-usage-hub-native.service' && grep -q 'src/server.mjs' '${DRY_OUT}/orca-usage-hub-native.service'"
+  "[ -f '${DRY_OUT}/orca-usage-hub-native.service' ] && grep -q 'HOST=127.0.0.1' '${DRY_OUT}/orca-usage-hub-native.service' && grep -q 'PORT=18790' '${DRY_OUT}/orca-usage-hub-native.service' && grep -q 'ORCA_SESSION_LOCK_FILE=/run/fleet-control/session.lock' '${DRY_OUT}/orca-usage-hub-native.service' && grep -q 'USAGE_HUB_SESSION_LOCK_FILE=/run/fleet-control/session.lock' '${DRY_OUT}/orca-usage-hub-native.service' && grep -q 'src/server.mjs' '${DRY_OUT}/orca-usage-hub-native.service'"
 
 FLEET_DRY="$(bash "${ROOT}/server/setup-server.sh" --mode docker-fleet --config "${ROOT}/server/stack.example.env" --dry-run 2>&1)"
 check "setup-server.sh --mode docker-fleet --dry-run rc0" "[ $? -eq 0 ] && grep -q 'DRY_RUN_OK' <<< \"\$FLEET_DRY\""
@@ -261,6 +263,106 @@ SINGLE_RUN_OUT="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/single.env" ORCA_CLAUDE_SSH
 SINGLE_PAIR_OUT="$(ORCA_CLAUDE_CONFIG="${DOC_CFG_DIR}/single.env" ORCA_CLAUDE_SSH="${MOCK_DIR}/mock-ssh.sh" MOCK_SSH_LOG="${SSH_LOG}" bash "${CLI}" pair)"
 check "single-mode run & pair invoke single-run.sh / single-pair-code.sh (zero docker)" \
   "grep -q 'SINGLE_STREAM_OK' <<< \"\$SINGLE_RUN_OUT\" && grep -q 'single-run.sh' '${SSH_LOG}' && grep -q 'single-pair-code.sh' '${SSH_LOG}' && ! grep -q 'docker ' '${SSH_LOG}'"
+
+# ---------------------------------------------------------------------------
+# 3g. Real single-run.sh execution (JSON, stream, timeout, 0444 lock, concurrency)
+# ---------------------------------------------------------------------------
+check "single-run.sh never passes bash function to timeout or uses eval/export -f" \
+  "! grep -v '^[[:space:]]*#' '${ROOT}/server/single/single-run.sh' | grep -nE 'timeout[[:space:]].*run_as_coder|export[[:space:]]+-f|\beval\b'"
+
+SR_DIR="$T/single-run-real"
+mkdir -p "${SR_DIR}/bin" "${SR_DIR}/ws" "${SR_DIR}/fleet"
+cat > "${SR_DIR}/bin/claude" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+PROMPT="$(cat)"
+if [ "${PROMPT}" = "SLEEP_FOREVER" ]; then
+  sleep 30
+  exit 0
+fi
+if [ "${PROMPT}" = "HOLD_LOCK_BRIEF" ]; then
+  [ -n "${READY_MARKER:-}" ] && : > "${READY_MARKER}"
+  sleep 1.5
+  echo "LOCK_HELD_DONE"
+  exit 0
+fi
+printf 'MOCK_CLAUDE_OK prompt=%s args=%s\n' "${PROMPT}" "$*"
+EOF
+chmod 755 "${SR_DIR}/bin/claude"
+
+SR_LOCK="${SR_DIR}/shared/session.lock"
+SR_CONF="${SR_DIR}/single.conf"
+cat > "${SR_CONF}" <<EOF
+ORCA_SINGLE_ENV_NAME="test-single-1"
+ORCA_SESSION_LOCK_FILE="${SR_LOCK}"
+SINGLE_WORKSPACE_DIR="${SR_DIR}/ws"
+FLEET_ROOT="${SR_DIR}/fleet"
+EOF
+
+# JSON mode with shell metacharacters in prompt (must never execute or exit 127)
+SR_JSON_OUT="$(printf 'hello $(echo SHELL_INJECTED) `uname`' | \
+  ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+  bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --json --model sonnet --quiet)"
+SR_JSON_RC=$?
+check "single-run.sh real JSON execution rc0 & zero shell injection" \
+  "[ ${SR_JSON_RC} -eq 0 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is True and \"SHELL_INJECTED\" in d[\"result\"] and \"\$(echo SHELL_INJECTED)\" in d[\"result\"] and \"--model sonnet\" in d[\"result\"]' \"\$SR_JSON_OUT\""
+
+# Stream mode execution
+SR_STREAM_OUT="$(printf 'stream-check-payload' | \
+  ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+  bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --stream --quiet)"
+SR_STREAM_RC=$?
+check "single-run.sh real stream execution rc0 (no Exit 127)" \
+  "[ ${SR_STREAM_RC} -eq 0 ] && grep -q 'MOCK_CLAUDE_OK prompt=stream-check-payload' <<< \"\$SR_STREAM_OUT\""
+
+# Timeout trigger in JSON mode (must exit 124, not 127)
+SR_TO_JSON="$(printf 'SLEEP_FOREVER' | \
+  ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+  bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --json --timeout-sec 1 --quiet)"
+SR_TO_JSON_RC=$?
+check "single-run.sh timeout (JSON) exits 124 with error=timeout (not 127)" \
+  "[ ${SR_TO_JSON_RC} -eq 124 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is False and d[\"error\"]==\"timeout\" and d[\"exit_code\"]==124' \"\$SR_TO_JSON\""
+
+# Timeout trigger in stream mode (must exit 124, not 127)
+printf 'SLEEP_FOREVER' | \
+  ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+  bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --stream --timeout-sec 1 --quiet >/dev/null 2>&1
+SR_TO_STREAM_RC=$?
+check "single-run.sh timeout (stream) exits 124 (not 127)" "[ ${SR_TO_STREAM_RC} -eq 124 ]"
+
+# Read-only 0444 shared lock file works without EACCES (simulating 0644 root:root for non-root coder)
+chmod 444 "${SR_LOCK}"
+SR_RO_OUT="$(printf 'readonly-lock-ok' | \
+  ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+  bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --stream --quiet)"
+SR_RO_RC=$?
+chmod 644 "${SR_LOCK}"
+check "single-run.sh locks 0444 read-only session.lock via O_RDONLY without EACCES" \
+  "[ ${SR_RO_RC} -eq 0 ] && grep -q 'readonly-lock-ok' <<< \"\$SR_RO_OUT\""
+
+# Real concurrent single-run.sh exclusion via shared flock
+SR_MARKER="${SR_DIR}/holder.ready"
+rm -f "${SR_MARKER}"
+(
+  printf 'HOLD_LOCK_BRIEF' | \
+    READY_MARKER="${SR_MARKER}" ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+    bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --stream --quiet >/dev/null 2>&1
+) &
+SR_HOLDER_PID=$!
+for _ in $(seq 1 40); do
+  [ -f "${SR_MARKER}" ] && break
+  sleep 0.1
+done
+SR_BUSY_JSON="$(printf 'blocked-concurrent' | \
+  ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+  bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --json --quiet || true)"
+printf 'blocked-concurrent' | \
+  ORCA_SINGLE_CONF="${SR_CONF}" ORCA_CLAUDE_BIN="${SR_DIR}/bin/claude" \
+  bash "${ROOT}/server/single/single-run.sh" --prompt-stdin --json --quiet >/dev/null 2>&1
+SR_BUSY_RC=$?
+wait "${SR_HOLDER_PID}" || true
+check "single-run.sh rejects concurrent run with rc3 & account_busy while lock held" \
+  "[ ${SR_BUSY_RC} -eq 3 ] && python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is False and d[\"error\"]==\"account_busy\"' \"\$SR_BUSY_JSON\""
 
 # ---------------------------------------------------------------------------
 # 4. GHCR workflow YAML structural & content validation
